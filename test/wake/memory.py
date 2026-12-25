@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """Is a machine's memory right after a wake? Run on the server, as root, with vx set up: memory.py [rounds]
 
-A test machine holds files of random bytes in its memory (/dev/shm: each command has mounts of its own), and their checksums. After each wake they are checked at
-once, while the memory still arrives, and written over in part before the next sleep. Then the machine is put to
-sleep again before its memory is whole, and checked after that wake too.
+A test machine holds files of random bytes in its memory (/dev/shm: each command has mounts of its own), and their
+checksums. After each wake they are checked at once, while the memory still arrives, and written over in part before
+the next sleep. Then the machine is put to sleep again before its memory is whole, and checked after that wake too.
 """
 import sys, time
 
 from virtax import done, forget_files, journal, machine, sh, sleep, tag, vx, wake
 
 rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 3
-CHECK = "cd /dev/shm && sha256sum -c sums >/tmp/said 2>&1 && echo right || { cat /tmp/said; echo WRONG; }"
-MARK = "cd /dev/shm && sha256sum [0-9]* >sums"
+CHECK = "cd /dev/shm && md5sum -c sums >/tmp/said 2>&1 && echo right || { cat /tmp/said; echo WRONG; }"
+MARK = "cd /dev/shm && md5sum [0-9]* >sums"
 
 
 def check(it, what, began=None):
