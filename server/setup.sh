@@ -1,11 +1,12 @@
 #!/bin/bash
 # Installs virtax on the Ubuntu 26.04 server it runs on, then tests it with one small machine.
 # Vultr runs it once, as root, on the server's first start (Cloud-Init User Data).
+# It also upgrades: run a newer one while no machine runs. An hour later the version before can not come back.
 # To run it again: bash /root/virtax/setup.sh      To follow it: tail -f /root/virtax/setup.log
 set -euo pipefail
 
 export HOME=/root DEBIAN_FRONTEND=noninteractive
-VERSION=0.1.20
+VERSION=0.1.21
 RELEASES=https://storage.googleapis.com/virtax-releases
 WORK=/root/virtax            # cluster.toml and the cluster's secrets: keep it private
 STATUS=$WORK/status

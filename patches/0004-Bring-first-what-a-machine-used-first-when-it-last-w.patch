@@ -301,11 +301,11 @@ index 0000000000000000000000000000000000000000..d9a1433ac0c30cab0d5d6fa202bc34cc
 +    }
 +}
 diff --git a/worker/bin/src/link.rs b/worker/bin/src/link.rs
-index aa5db3a6b413f3c5f0c707a887e3076a28fe6c6e..0624a4fc5cf7a98f417d7f9a41ea81eff7f7987d 100644
+index 607f3b5e48fd2ae768137220337462cc58d6da39..8b88e7f0184e1569d962c37dff5f2ab03786f8a1 100644
 --- a/worker/bin/src/link.rs
 +++ b/worker/bin/src/link.rs
-@@ -55,7 +55,12 @@ pub enum Order {
-         live: LayerName,
+@@ -59,7 +59,12 @@ pub enum Order {
+         if_written: bool,
      },
      Save(MemoryLayerName),
 -    Bring(Vec<MemoryLayerName>),
@@ -318,8 +318,8 @@ index aa5db3a6b413f3c5f0c707a887e3076a28fe6c6e..0624a4fc5cf7a98f417d7f9a41ea81ef
      Keep {
          point: PointId,
          state: Saved,
-@@ -172,8 +177,15 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
-                 live: live.0,
+@@ -188,8 +193,15 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
+                 if_written,
              }),
              Order::Save(layer) => O::Save(wire::OrderSave { layer: layer.0 }),
 -            Order::Bring(layers) => O::Bring(wire::OrderBring {
@@ -335,7 +335,7 @@ index aa5db3a6b413f3c5f0c707a887e3076a28fe6c6e..0624a4fc5cf7a98f417d7f9a41ea81ef
              }),
              Order::Keep { point, state, seen } => O::Keep(wire::OrderKeep {
                  point: point.0,
-@@ -283,6 +295,15 @@ fn local_layers(layers: Vec<wire::AnyLayer>) -> Result<Vec<LocalLayer>, ()> {
+@@ -303,6 +315,15 @@ fn local_layers(layers: Vec<wire::AnyLayer>) -> Result<Vec<LocalLayer>, ()> {
      layers.into_iter().map(LocalLayer::try_from).collect()
  }
  
@@ -351,8 +351,8 @@ index aa5db3a6b413f3c5f0c707a887e3076a28fe6c6e..0624a4fc5cf7a98f417d7f9a41ea81ef
  impl TryFrom<wire::Ordered> for Order {
      type Error = ();
  
-@@ -296,7 +317,17 @@ impl TryFrom<wire::Ordered> for Order {
-                 live: freeze.live.into(),
+@@ -317,7 +338,17 @@ impl TryFrom<wire::Ordered> for Order {
+                 if_written: freeze.if_written,
              },
              O::Save(save) => Order::Save(save.layer.into()),
 -            O::Bring(bring) => Order::Bring(bring.layers.into_iter().map(Into::into).collect()),
@@ -370,7 +370,7 @@ index aa5db3a6b413f3c5f0c707a887e3076a28fe6c6e..0624a4fc5cf7a98f417d7f9a41ea81ef
              O::Keep(keep) => Order::Keep {
                  point: keep.point.into(),
                  state: Saved(keep.state),
-@@ -659,7 +690,7 @@ impl Order {
+@@ -709,7 +740,7 @@ impl Order {
              | Order::WarmHeld(_)
              | Order::Freeze { .. }
              | Order::Save(_)
@@ -379,7 +379,7 @@ index aa5db3a6b413f3c5f0c707a887e3076a28fe6c6e..0624a4fc5cf7a98f417d7f9a41ea81ef
              | Order::Keep { .. }
              | Order::Fetch { .. }
              | Order::Drop { .. }
-@@ -705,7 +736,7 @@ impl Order {
+@@ -757,7 +788,7 @@ impl Order {
              | Order::Delete(_) => true,
              Order::Freeze { .. }
              | Order::Save(_)
@@ -388,7 +388,7 @@ index aa5db3a6b413f3c5f0c707a887e3076a28fe6c6e..0624a4fc5cf7a98f417d7f9a41ea81ef
              | Order::Grow { .. }
              | Order::KnownStore { .. }
              | Order::Forget(_)
-@@ -719,13 +750,14 @@ impl Order {
+@@ -771,13 +802,14 @@ impl Order {
      /// started again is not carrying out, and which skips a layer whole or
      /// held already.
      fn is_given_again(&self) -> bool {
@@ -404,7 +404,7 @@ index aa5db3a6b413f3c5f0c707a887e3076a28fe6c6e..0624a4fc5cf7a98f417d7f9a41ea81ef
              _ => self == other,
          }
      }
-@@ -1202,7 +1234,7 @@ impl Link {
+@@ -1297,7 +1329,7 @@ impl Link {
              }),
              Order::Freeze { .. }
              | Order::Save(_)
@@ -413,7 +413,7 @@ index aa5db3a6b413f3c5f0c707a887e3076a28fe6c6e..0624a4fc5cf7a98f417d7f9a41ea81ef
              | Order::Keep { .. }
              | Order::Grow { .. }
              | Order::KnownStore { .. }
-@@ -1476,7 +1508,14 @@ async fn hear<C: Cluster>(
+@@ -1578,7 +1610,14 @@ async fn hear<C: Cluster>(
                          }
                          heard.failed.push((order, failed.why));
                      });
@@ -429,7 +429,7 @@ index aa5db3a6b413f3c5f0c707a887e3076a28fe6c6e..0624a4fc5cf7a98f417d7f9a41ea81ef
                  }
                  _ if unknown => {
                      let releases = heard.unanswered(&|order| matches!(order, Order::Release(_)));
-@@ -1923,7 +1962,7 @@ async fn hear<C: Cluster>(
+@@ -2078,7 +2117,7 @@ async fn hear<C: Cluster>(
                              }
                              Change::Here { layer: here, .. } => {
                                  heard.answered(|order| match order {
@@ -439,7 +439,7 @@ index aa5db3a6b413f3c5f0c707a887e3076a28fe6c6e..0624a4fc5cf7a98f417d7f9a41ea81ef
                                          layers.is_empty()
                                      }
 diff --git a/worker/bin/src/main.rs b/worker/bin/src/main.rs
-index b851951548d1e58f4e2df723197d045d99aba735..62ed59901b910deaa1e1be10acdea0a2c1a21b7d 100644
+index 5d3aab957d5c0cb965edd7bf2e4973895cde8fc1..657f150ffb0cdb3ec34a5f2187d3805fa51b7fbf 100644
 --- a/worker/bin/src/main.rs
 +++ b/worker/bin/src/main.rs
 @@ -7,6 +7,7 @@ mod dns;
@@ -488,7 +488,7 @@ index f36a84db8e18d49d446952c9bbaeace13f12274a..41136b443175ee90c4cbb68a459af0ea
          control()?.give_up(&layer(name)?)??;
          Ok(())
 diff --git a/worker/bin/src/work.rs b/worker/bin/src/work.rs
-index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38c5729bd7 100644
+index 22ad5807514429dc4f15b6cdd8b5a6c4beb24c7a..c2ee7ccd7d62d294a8f91b8af5f97f1fa2e5e6b7 100644
 --- a/worker/bin/src/work.rs
 +++ b/worker/bin/src/work.rs
 @@ -14,7 +14,8 @@ use virtax_vmm as vmm;
@@ -501,7 +501,7 @@ index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38
  use crate::maker::{ClusterHooks, Maker, Readability};
  use crate::memory::{Memory, Outcome, Received};
  use crate::names::*;
-@@ -348,13 +349,13 @@ fn brought(
+@@ -359,13 +360,13 @@ fn brought(
  
  /// How much of the layers a bring brings is waited for.
  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -518,7 +518,7 @@ index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38
  }
  
  /// How long the rest of layers a machine runs on already is ordered again
-@@ -1101,8 +1102,12 @@ struct Shared<C, P> {
+@@ -1145,8 +1146,12 @@ struct Shared<C, P> {
      untapped: Mutex<Option<virtax_network::TapName>>,
      called_off: Mutex<BTreeMap<MachineId, PointId>>,
      bringing: Mutex<BTreeMap<MemoryLayerName, Instant>>,
@@ -531,7 +531,7 @@ index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38
      merge_failed: Mutex<BTreeMap<MachineId, Instant>>,
      receiving: tokio::sync::Mutex<BTreeMap<MachineId, Receiving>>,
      /// When this worker's view showed each machine whose last came straight
-@@ -2907,7 +2912,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
+@@ -3043,7 +3048,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
                  untapped: Mutex::default(),
                  called_off: Mutex::default(),
                  bringing: Mutex::default(),
@@ -541,7 +541,7 @@ index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38
                  merge_failed: Mutex::default(),
                  receiving: tokio::sync::Mutex::default(),
                  arrivals: Mutex::default(),
-@@ -3011,6 +3018,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
+@@ -3148,6 +3155,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
          self
      }
  
@@ -556,7 +556,7 @@ index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38
      /// How machines move away from this worker: straight, in rounds, unless
      /// given.
      /// Shares with whoever else asks this worker of its machines which ones
-@@ -5374,7 +5389,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+@@ -5643,7 +5658,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
              .until_cluster(
                  BRINGING,
                  "its memory to come from the pool",
@@ -565,7 +565,7 @@ index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38
                  |_| {
                      // One the cluster let go of meanwhile is not waited for.
                      layers.iter().all(|layer| {
-@@ -5506,8 +5521,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+@@ -5775,8 +5790,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
          self.forget_if_unlisted(layers).await;
      }
  
@@ -576,7 +576,7 @@ index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38
      fn order_rest(&self, mut rest: Vec<MemoryLayerName>) {
          {
              let mut bringing = lock(&self.bringing);
-@@ -5515,9 +5530,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+@@ -5784,9 +5799,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                  bringing.insert(layer.clone(), Instant::now());
              }
          }
@@ -591,7 +591,7 @@ index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38
          }
      }
  
-@@ -6030,7 +6048,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+@@ -6299,7 +6317,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                  let unanswered = heard.unanswered(&of);
                  let silence = match unanswered
                      .iter()
@@ -600,7 +600,7 @@ index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38
                  {
                      true => self.silences.saving,
                      false => self.silences.any,
-@@ -7015,7 +7033,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+@@ -7284,7 +7302,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
              if let Some(expected) = lock(&self.expecting).get_mut(id) {
                  expected.layers.extend(ordered.iter().cloned());
              }
@@ -612,7 +612,7 @@ index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38
          }
          Ok(lacking)
      }
-@@ -7505,7 +7526,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+@@ -7774,7 +7795,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
              .parts
              .link
              .heard
@@ -623,7 +623,7 @@ index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38
              .is_empty()
      }
  }
-@@ -8910,7 +8933,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+@@ -9307,7 +9330,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
          &mut self,
          id: Option<&MachineId>,
          layers: &[MemoryLayerName],
@@ -632,7 +632,7 @@ index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38
          until: Instant,
      ) -> anyhow::Result<()> {
          let node = self.node();
-@@ -8977,7 +9000,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+@@ -9374,7 +9397,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
          &mut self,
          id: Option<&MachineId>,
          layers: &[MemoryLayerName],
@@ -641,7 +641,7 @@ index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38
      ) -> anyhow::Result<()> {
          let node = self.node();
          self.uses(layers.iter().cloned());
-@@ -9039,10 +9062,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+@@ -9436,10 +9459,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
              ordered.push(layer.clone());
          }
          if !ordered.is_empty() {
@@ -661,7 +661,7 @@ index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38
                  tokio::select! {
                      biased;
                      brought = self.until_brought(&names) => brought,
-@@ -9259,6 +9289,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+@@ -9656,6 +9686,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
          let mut adopted = None;
          let mut prepared = None;
          let mut mapped: Option<Mapped> = None;
@@ -669,7 +669,7 @@ index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38
          let from = match &wanted.from {
              Some(point) => {
                  self.in_cluster(Some(id), &format!("point {point} to be taken"), || {
-@@ -9291,6 +9322,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+@@ -9688,6 +9719,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                      }
                      None => {}
                  }
@@ -683,7 +683,7 @@ index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38
                  Some(taken)
              }
              None => None,
-@@ -9387,7 +9425,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+@@ -9784,7 +9822,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
          let held = match adopted {
              Some(held) => held,
              None => {
@@ -692,7 +692,7 @@ index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38
                      .await?
              }
          };
-@@ -9507,6 +9545,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+@@ -9904,6 +9942,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
          id: &MachineId,
          wanted: &Machine,
          from: Option<&Taken>,
@@ -700,7 +700,7 @@ index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38
          keeping: durable::Keeping,
          window: &mut Option<durable::Window>,
      ) -> anyhow::Result<HeldMachine> {
-@@ -9526,8 +9565,24 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+@@ -9923,8 +9962,24 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                  .iter()
                  .flat_map(|region| region.layers.iter().cloned())
                  .collect();
@@ -727,7 +727,7 @@ index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38
          }
          match self.make(id, wanted, &regions, keeping) {
              Ok(held) => Ok(held),
-@@ -10190,9 +10245,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+@@ -10703,9 +10758,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
              HeldFor::Point => durable::Keeping::Synced,
          });
          waited?;
@@ -743,7 +743,7 @@ index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38
              memory: held
                  .regions
                  .iter()
-@@ -10252,6 +10312,37 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+@@ -10765,6 +10825,37 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
          Ok(taken)
      }
  
@@ -781,7 +781,7 @@ index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38
      async fn capture(&mut self, point: &PointId, found: &Point) -> anyhow::Result<Taken> {
          self.held_still(&found.of, point, &found.kept, HeldFor::Point)
              .await
-@@ -10329,7 +10420,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+@@ -10853,7 +10944,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                      None => {
                          let stopping = self.stopping.clone();
                          match unless_stopped(&stopping, self.state_again()).await {
@@ -799,7 +799,7 @@ index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38
                              Err(error) if stopping.is_cancelled() => return Err(error),
                              Err(error) => return self.call_off(state, id, &point, &error).await,
                          }
-@@ -10494,7 +10594,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+@@ -11032,7 +11132,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
              bail!("no state was taken for it");
          }
          let kept = self.fetch_whole(Some(id), point).await?;
@@ -810,7 +810,7 @@ index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38
              bail!(
                  "what the pool keeps for its point {point} is {} bytes, not the {} bytes saved",
                  kept.0.len(),
-@@ -11666,6 +11768,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+@@ -12216,6 +12318,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
      }
  
      async fn give_up_machine(&mut self, id: &MachineId, leaving: Leaving) -> anyhow::Result<()> {
@@ -819,7 +819,7 @@ index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38
          match &self.still {
              Some(still) => still.may_end()?,
 diff --git a/worker/bin/src/work/tests/hibernation.rs b/worker/bin/src/work/tests/hibernation.rs
-index 853b36dc388a9ffe1d11fb9f79ee52793fea6761..061375fe9762c2d2664c14e305e6be633db1a044 100644
+index da6a81ae9d6e004423221c9fecad86c1a0de69fe..b3edf77e77846e24f2d9dd14b2db44e3b05b3686 100644
 --- a/worker/bin/src/work/tests/hibernation.rs
 +++ b/worker/bin/src/work/tests/hibernation.rs
 @@ -108,6 +108,8 @@ struct Kept {
@@ -1009,10 +1009,10 @@ index 853b36dc388a9ffe1d11fb9f79ee52793fea6761..061375fe9762c2d2664c14e305e6be63
      staged.hibernate("mch-whole").await;
      staged
 diff --git a/worker/bin/src/work/tests/two_workers.rs b/worker/bin/src/work/tests/two_workers.rs
-index 21186b05e60e5231101f50868850c435c315b1c7..fdb9edf3839b8e779890b294a5f754e297ddebcc 100644
+index 9ff0280c01c3ec175596436ddf8e2e53573b3fda..48cbcfe3967aa76b771e624aa13e031017496674 100644
 --- a/worker/bin/src/work/tests/two_workers.rs
 +++ b/worker/bin/src/work/tests/two_workers.rs
-@@ -575,6 +575,7 @@ impl Side {
+@@ -580,6 +580,7 @@ impl Side {
          )
          .unwrap();
          let memories = Memories::default();
@@ -1458,10 +1458,10 @@ index 59471d782d351d2d608b9513819168f61db8577b..3ae7a37fcf05dfed7399ab22816505fc
      kernel.lock.holdBucket(region.table, bucket);
      if (arrived(region, bucket, index, fault, current != null)) |answer| return answer;
 diff --git a/worker/storage/proto/virtax/storage/storage.proto b/worker/storage/proto/virtax/storage/storage.proto
-index 3386c1a777413f8038aa112bc03060651daa5571..e999c773ac98a97f23d60af275961a4ecc0d77ca 100644
+index 194f6d91dcd545f46cffb602610ffc864ae56a5c..30323d9faf33b2fbbd37d794d3fe8f99edb4aabc 100644
 --- a/worker/storage/proto/virtax/storage/storage.proto
 +++ b/worker/storage/proto/virtax/storage/storage.proto
-@@ -470,6 +470,15 @@ message OrderSave {
+@@ -520,6 +520,15 @@ message OrderSave {
  
  message OrderBring {
    repeated string layers = 1;
@@ -1478,7 +1478,7 @@ index 3386c1a777413f8038aa112bc03060651daa5571..e999c773ac98a97f23d60af275961a4e
  
  message OrderKeep {
 diff --git a/worker/storage/src/engine/memory.rs b/worker/storage/src/engine/memory.rs
-index 1a27164433c4e6e999469e59d7955e8f871168ff..0553c32d36c4bffb3757f5488ef20377eb5afa4e 100644
+index b47cf72e1d28436c1e93d7e387262ae5bbc199aa..8740d045bdbcfef8a8a147144329bcb9fff29538 100644
 --- a/worker/storage/src/engine/memory.rs
 +++ b/worker/storage/src/engine/memory.rs
 @@ -22,6 +22,8 @@ use super::{EngineError, PageSink, PageSource};
@@ -1646,7 +1646,7 @@ index 1a27164433c4e6e999469e59d7955e8f871168ff..0553c32d36c4bffb3757f5488ef20377
              ahead,
              from,
              "a layer of memory was brought"
-@@ -1208,3 +1269,38 @@ fn one_answer(
+@@ -1209,3 +1270,38 @@ fn one_answer(
          }
      }
  }
@@ -1686,7 +1686,7 @@ index 1a27164433c4e6e999469e59d7955e8f871168ff..0553c32d36c4bffb3757f5488ef20377
 +    }
 +}
 diff --git a/worker/storage/src/orders.rs b/worker/storage/src/orders.rs
-index eb79d25d21b8719ebdfd61f9afd2c1fd175dd530..8c8e9def748ad376a2b3af876fc20e7fd692c27e 100644
+index 8467cd2acc15a430421cfdd2e6162cbea7fae287..4096e022dc822ac164ff114a32f7d4a35c6e4d43 100644
 --- a/worker/storage/src/orders.rs
 +++ b/worker/storage/src/orders.rs
 @@ -13,7 +13,7 @@ use crate::engine::{
@@ -1698,8 +1698,8 @@ index eb79d25d21b8719ebdfd61f9afd2c1fd175dd530..8c8e9def748ad376a2b3af876fc20e7f
  
  /// How often the places of an order to delete still running are said
  /// again to the worker: well within the bound it holds them by (600 s).
-@@ -59,7 +59,7 @@ enum Job {
-         live: LayerName,
+@@ -64,7 +64,7 @@ enum Job {
+         layers: Vec<LayerName>,
      },
      Save(MemoryLayerName),
 -    Bring(MemoryLayerName),
@@ -1707,7 +1707,7 @@ index eb79d25d21b8719ebdfd61f9afd2c1fd175dd530..8c8e9def748ad376a2b3af876fc20e7f
      Keep {
          point: PointId,
          state: Vec<u8>,
-@@ -132,7 +132,9 @@ impl Job {
+@@ -138,7 +138,9 @@ impl Job {
              | Self::TakeOver { volume, .. }
              | Self::Unfollow(volume)
              | Self::KeepLog { volume, .. } => Subject::Volume(volume.clone()),
@@ -1718,7 +1718,7 @@ index eb79d25d21b8719ebdfd61f9afd2c1fd175dd530..8c8e9def748ad376a2b3af876fc20e7f
              Self::Keep { point, .. } | Self::Fetch { point, .. } => Subject::Point(point.clone()),
              Self::Forget(_) | Self::Local | Self::KnownStore { .. } => Subject::Local,
          }
-@@ -157,8 +159,9 @@ impl Job {
+@@ -175,8 +177,9 @@ impl Job {
                  Self::Save(layer) => crate::ordered::Order::Save(crate::OrderSave {
                      layer: layer.as_str().to_owned(),
                  }),
@@ -1730,7 +1730,7 @@ index eb79d25d21b8719ebdfd61f9afd2c1fd175dd530..8c8e9def748ad376a2b3af876fc20e7f
                  }),
                  Self::Keep { point, state, seen } => {
                      crate::ordered::Order::Keep(crate::OrderKeep {
-@@ -742,7 +745,7 @@ impl Orders {
+@@ -788,7 +791,7 @@ impl Orders {
                          .refused(Job::Forget(kept).ordered(), in_use(&refused));
                  }
              }
@@ -1739,7 +1739,7 @@ index eb79d25d21b8719ebdfd61f9afd2c1fd175dd530..8c8e9def748ad376a2b3af876fc20e7f
                  let sink = match self.module.incoming(layer) {
                      Ok(sink) => sink,
                      Err(refused)
-@@ -755,7 +758,8 @@ impl Orders {
+@@ -801,7 +804,8 @@ impl Orders {
                      }
                      Err(refused) => return Err(Failed::Module(refused)),
                  };
@@ -1749,7 +1749,7 @@ index eb79d25d21b8719ebdfd61f9afd2c1fd175dd530..8c8e9def748ad376a2b3af876fc20e7f
                  tracing::info!(%layer, "brought");
                  self.link.tell(Told::Here(layer.clone()));
              }
-@@ -964,7 +968,10 @@ mod tests {
+@@ -1010,7 +1014,10 @@ mod tests {
          ));
          let orders = Orders::new(engine, link.clone(), Arc::new(HeldWhole), blocks);
          let layer = MemoryLayerName::try_from("mem_here".to_owned()).unwrap();
@@ -1762,10 +1762,10 @@ index eb79d25d21b8719ebdfd61f9afd2c1fd175dd530..8c8e9def748ad376a2b3af876fc20e7f
          while !link.said_here(&layer) {
              assert!(
 diff --git a/worker/storage/src/wire.rs b/worker/storage/src/wire.rs
-index 3fce91cb28574dac0d4b2b7f9ae0ab56dd55c55f..4051c902f34f9c5b5e8da66634d555a6453c2ae6 100644
+index a120358af7e4af98e759fd16d5cc1d9915297d82..206f13e5ff59627c52bb9b5143a4be468494a6ef 100644
 --- a/worker/storage/src/wire.rs
 +++ b/worker/storage/src/wire.rs
-@@ -444,6 +444,14 @@ pub fn told(told: &Told) -> crate::Told {
+@@ -473,6 +473,14 @@ pub fn told(told: &Told) -> crate::Told {
      }
  }
  
@@ -1780,8 +1780,8 @@ index 3fce91cb28574dac0d4b2b7f9ae0ab56dd55c55f..4051c902f34f9c5b5e8da66634d555a6
  #[derive(Debug, Clone, PartialEq, Eq)]
  pub enum Order {
      /// Layers and points' states to keep whole on this worker's disk.
-@@ -459,7 +467,7 @@ pub enum Order {
-         live: LayerName,
+@@ -496,7 +504,7 @@ pub enum Order {
+         if_written: bool,
      },
      Save(MemoryLayerName),
 -    Bring(Vec<MemoryLayerName>),
@@ -1789,7 +1789,7 @@ index 3fce91cb28574dac0d4b2b7f9ae0ab56dd55c55f..4051c902f34f9c5b5e8da66634d555a6
      Keep {
          point: PointId,
          state: Vec<u8>,
-@@ -536,7 +544,18 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
+@@ -582,7 +590,18 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
          Some(crate::ordered::Order::Bring(bring)) => bring
              .layers
              .into_iter()
@@ -1847,10 +1847,10 @@ index 5b8901e05a4d9a151d449b96806492da6747c84e..613dc9a685154311b9ec3994e628e833
 +    }
 +}
 diff --git a/worker/storage/tests/server.rs b/worker/storage/tests/server.rs
-index 7ed8f0d7dde2f74b320c5c09f78998ad70089d88..b2fb31c5e68beed2bd9020b6666bc9d07128c877 100644
+index 3e925ad0080a826e12be294c96ee85ecb3f3fbee..e816ae1691565674712b014ff38bf74223cfdd66 100644
 --- a/worker/storage/tests/server.rs
 +++ b/worker/storage/tests/server.rs
-@@ -721,6 +721,7 @@ async fn a_saved_layer_of_memory_is_told_whole_and_a_brought_one_is_handed_in_an
+@@ -723,6 +723,7 @@ async fn a_saved_layer_of_memory_is_told_whole_and_a_brought_one_is_handed_in_an
  
      worker.order(ordered::Order::Bring(virtax_storage::OrderBring {
          layers: vec!["point-1".to_owned()],
@@ -1858,7 +1858,7 @@ index 7ed8f0d7dde2f74b320c5c09f78998ad70089d88..b2fb31c5e68beed2bd9020b6666bc9d0
      }));
      let asked = worker.asked().await;
      assert_eq!(
-@@ -1305,6 +1306,7 @@ async fn a_layer_of_memory_goes_from_the_module_to_the_pool_and_back_into_the_mo
+@@ -1307,6 +1308,7 @@ async fn a_layer_of_memory_goes_from_the_module_to_the_pool_and_back_into_the_mo
      control.receive(&shared, size).unwrap().unwrap();
      worker.order(ordered::Order::Bring(virtax_storage::OrderBring {
          layers: vec![shared.as_str().to_owned()],
@@ -1866,7 +1866,7 @@ index 7ed8f0d7dde2f74b320c5c09f78998ad70089d88..b2fb31c5e68beed2bd9020b6666bc9d0
      }));
      assert_eq!(
          worker.told().await,
-@@ -1476,6 +1478,7 @@ async fn a_layer_of_memory_and_a_frozen_layer_of_a_disk_go_into_the_pool_and_mem
+@@ -1478,6 +1480,7 @@ async fn a_layer_of_memory_and_a_frozen_layer_of_a_disk_go_into_the_pool_and_mem
              let started = tokio::time::Instant::now();
              worker.order(ordered::Order::Bring(virtax_storage::OrderBring {
                  layers: vec![layer.clone()],
@@ -1875,10 +1875,10 @@ index 7ed8f0d7dde2f74b320c5c09f78998ad70089d88..b2fb31c5e68beed2bd9020b6666bc9d0
              assert_eq!(
                  worker.told().await,
 diff --git a/worker/try/stand-in/src/link.rs b/worker/try/stand-in/src/link.rs
-index 831f08410c8d7ad910eb1499bf948a6d38a7a66c..243c66c90246ed640bb48f9c1cbeb141772b79c3 100644
+index e090bc72d622efd413a4e987625bf68285f20deb..97766cebb09f0f4357a3986a74f54ecba5ae30e8 100644
 --- a/worker/try/stand-in/src/link.rs
 +++ b/worker/try/stand-in/src/link.rs
-@@ -40,6 +40,7 @@ impl From<Order> for wire::Ordered {
+@@ -41,6 +41,7 @@ impl From<Order> for wire::Ordered {
                  Order::Save(layer) => O::Save(wire::OrderSave { layer: layer.0 }),
                  Order::Bring(layers) => O::Bring(wire::OrderBring {
                      layers: layers.into_iter().map(|layer| layer.0).collect(),

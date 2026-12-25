@@ -360,7 +360,7 @@ index 48a0d9dd6d72d9b606ab382577be6f4be2201e36..3c35e348cec2e9031600e1162d68f9f3
      extern fn virtax_arrivals_stalled(of: *Arrivals) bool;
      extern fn virtax_arrivals_ask(of: *Arrivals, index: u64) void;
 diff --git a/worker/storage/src/engine/memory.rs b/worker/storage/src/engine/memory.rs
-index 5998f0aa0b44b22688c6a750e933a9f6d361230b..1a27164433c4e6e999469e59d7955e8f871168ff 100644
+index a5fecbe7e56f3b2c30924862834943ad22848a10..b47cf72e1d28436c1e93d7e387262ae5bbc199aa 100644
 --- a/worker/storage/src/engine/memory.rs
 +++ b/worker/storage/src/engine/memory.rs
 @@ -1,4 +1,4 @@
@@ -695,10 +695,10 @@ index ba47f51f999161ef4414f0fc423b8abb9c417015..0863786e6d81dc07c705ed966e3c1010
  }
  
 diff --git a/worker/storage/tests/engine.rs b/worker/storage/tests/engine.rs
-index 18d128d18e046ec8f843395935fab739b5a76ed8..d057b4134c7a543c492145a6f5dfc2a76bf787ca 100644
+index bf436e8d2eddd7555fbc57aac46e7742fcc6ce19..0984112199999d7cbaf08dc0a2ea8e12beed9081 100644
 --- a/worker/storage/tests/engine.rs
 +++ b/worker/storage/tests/engine.rs
-@@ -4968,6 +4968,9 @@ mod bucket_bench;
+@@ -5025,6 +5025,9 @@ mod bucket_bench;
  #[path = "engine/shared_layer.rs"]
  mod shared_layer;
  

@@ -30,7 +30,7 @@ strip -o "$stripped" "$target/release/virtax-worker"
 # In parts, since GitHub takes no file over 100 MB.
 zstd -19 -T0 -qc "$stripped" | split -b 45M - "$out/virtax-worker.zst."
 packages=$(mktemp -d)
-release/build-host-dkms "0.1.20+himbernate.$(git rev-list --count HEAD ^29f53836).$commit" "$packages" >/dev/null
+release/build-host-dkms "0.1.21+himbernate.$(git rev-list --count HEAD ^defc4b89).$commit" "$packages" >/dev/null
 mv "$packages"/*.deb "$out/"
 rm -rf "$packages"
 (cd "$out" && sha256sum virtax-worker.zst.* virtax-host-dkms_*.deb >SHA256SUMS)

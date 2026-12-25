@@ -15,6 +15,18 @@ On our server: Vultr VX1 in Tokyo, 2 CPUs, 8 GB of memory, Ubuntu 26.04, kernel 
 
 *Wake* is until virtax says the machine runs, *first answer* until a command in it (for Redis, a read of one key) succeeds. The parts with 3 GiB in use and with cached files did not run: the server had no room for the machine.
 
+## Baseline: virtax v0.1.21 as released, 25 December 2026
+
+The same server, script and machine, after the upgrade; worker `009c5ea5e0be`. Medians of 3 sleeps and wakes, in `run/wake-0.1.21`. This is the baseline to compare with from here on.
+
+| Machine | Sleep | Wake | First answer | of which loading | Loaded |
+|---|---:|---:|---:|---:|---:|
+| Nothing in use | 338 | 459 | 621 | 341 | 250 MiB |
+| 1 GiB in use | 316 | 2,163 | 2,366 | 1,972 | 1,336 MiB |
+| Redis with 2 million keys | 427 | 2,991 | 3,281 | 2,866 | 2,409 MiB |
+
+The single wakes of Redis took 2,675, 2,991 and 3,486 ms, so a difference of a few hundred ms says nothing. With 2 GiB in use the server had no room to wake the machine, and the parts with 3 GiB and with cached files did not run.
+
 ## How much memory Redis needs for its first answers
 
 Measured on 25 December 2026 in a cloud container, without virtax: 2 million keys of 1,000 bytes, 2,168 MiB in memory. Pages touched, by clearing `/proc/<pid>/clear_refs` and reading `Referenced`.

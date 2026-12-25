@@ -11,10 +11,13 @@ if [ ! -e config.sh ]; then
     echo "$sha256  runner.tar.gz" | sha256sum --check --quiet
     tar xzf runner.tar.gz
     rm runner.tar.gz
-    ./bin/installdependencies.sh >/dev/null
+    DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l ./bin/installdependencies.sh >/dev/null
 fi
-read -rsp "Paste the token, then press Enter (it stays hidden): " token </dev/tty
-echo
+token=
+until [ -n "$token" ]; do
+    read -rsp "Paste the token, then press Enter (it stays hidden): " token </dev/tty
+    echo
+done
 export RUNNER_ALLOW_RUNASROOT=1
 ./config.sh --unattended --replace --url https://github.com/pimcabanlit/himbernate --token "$token" --name virtax-1 --labels himbernate
 ./svc.sh install root
