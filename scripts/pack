@@ -4,7 +4,7 @@
 #   scripts/pack <directory>           as a release is built, about 20 minutes on 4 CPUs
 #   scripts/pack --fast <directory>    quicker to build, for trying things; never for a number we quote
 #
-# To hand it over, push the directory's contents as a branch build/<name>, which goes before the repo is public.
+# scripts/hand-over takes it to the server.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 target="target"

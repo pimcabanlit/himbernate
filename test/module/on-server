@@ -1,0 +1,22 @@
+#!/bin/bash
+# Runs virtax's kernel module tests in a virtual machine under KVM, on the server. The machine comes from the cloud:
+#
+#   test/module/in-emulated-vm --pack DIR [name]     there, then scripts/hand-over
+#   test/module/on-server DIR                        here, as root
+#
+# It takes 3 GB of memory, so no virtax machine should run meanwhile. The machine started is as in virtax's own
+# worker/kernel/try/in-vm.
+set -euo pipefail
+from=$(cd "${1:?which directory?}" && pwd)
+command -v qemu-system-x86_64 >/dev/null || {
+    DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y -qq --no-install-recommends qemu-system-x86 >/dev/null
+}
+work=$(mktemp -d /var/tmp/module-test.XXXX)
+trap 'rm -rf "$work"' EXIT
+truncate -s 4096M "$work/disk"
+mkfs.ext4 -q -F "$work/disk"
+timeout "${TEST_SECONDS:-3000}" qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 3072 -nographic -no-reboot \
+    -kernel "$from/vmlinuz" -initrd "$from/module-initramfs.gz" \
+    -drive "file=$work/disk,if=virtio,format=raw,cache=none,aio=native" \
+    -append "console=ttyS0 rdinit=/init panic=-1 quiet" </dev/null | tee "$work/log"
+grep -q "virtax-try: the test passed" "$work/log" && grep -q "virtax-try: unloaded" "$work/log"

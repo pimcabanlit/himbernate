@@ -1,0 +1,27 @@
+#!/bin/bash
+# Hands a built directory to the server, as the only commit of a branch build/<name>, and takes it there:
+#
+#   scripts/hand-over push DIRECTORY NAME     in the cloud
+#   scripts/hand-over fetch NAME DIRECTORY    in a job on the server (server/job)
+#
+# The branches go before the repo is public (docs/setup.md).
+set -euo pipefail
+case ${1:-} in
+push)
+    from=$(cd "${2:?which directory?}" && pwd)
+    cd "$(dirname "$0")/.."
+    index=$(mktemp -u)
+    trap 'rm -f "$index"' EXIT
+    export GIT_INDEX_FILE=$index
+    git --work-tree="$from" add --all --force "$from"
+    commit=$(git -c user.name=Claude -c user.email=noreply@anthropic.com commit-tree "$(git write-tree)" -m "Built files: ${3:?which name?}")
+    git push --quiet --force origin "$commit:refs/heads/build/$3"
+    echo "hand-over: build/$3 has $(git ls-tree -r --name-only "$commit" | wc -l) files"
+    ;;
+fetch)
+    mkdir -p "${3:?which directory?}"
+    git fetch --quiet --depth 1 origin "build/${2:?which name?}"
+    git archive FETCH_HEAD | tar -x -C "$3"
+    ;;
+*) sed -n '2,7p' "$0"; exit 2 ;;
+esac
