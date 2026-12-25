@@ -27,6 +27,13 @@ virtax says this itself. Its post [It's all my faults](https://virtax.dev/blog/i
 5. **The worker starts the machine** when each layer is whole or expected, and leaves the rest arriving.
 6. **Later: remember what a wake touched.** The module already keeps a *touched* bit per page. Saved with the sleeping memory, it lets the next wake load those pieces first, before anything faults on them.
 
+Steps 1 to 3, and the module's side of 4, are in `patches/0001`. As built:
+
+- Storage tells the list with `Incoming::expect` and hears what is asked with `Incoming::wanted`. A layer takes pages only from its list, only whole, and never lays over one that is here.
+- A page is asked for by the fault that needs it, also by one that may not wait (KVM's asynchronous page fault asks, then tries again).
+- Looking first whether a page is still missing, and only then for the page, is what makes a page that arrives in between safe. Keep that order.
+- A wait ends with the page, with the death of the task, or with an error: the worker gives the layer up (`Control::give_up`), or nobody has handed it in for 120 seconds (the module's `arriving_seconds`).
+
 ## What could go wrong
 
 | Risk | What we do about it |
