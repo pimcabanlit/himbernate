@@ -13,7 +13,7 @@ from kinds import Node
 from virtax import answers, caller, done, forget_files, journal, machine, sh, sleep, tag, vx
 
 scene, way = sys.argv[1], sys.argv[2]
-COLUMNS, ROWS = 78, 22
+COLUMNS, ROWS = {"request": (54, 19)}.get(scene, (78, 18))
 events, began = [], time.monotonic()
 
 
@@ -67,7 +67,7 @@ def run(command, env=(), within=None):
 def request():
     """A web request to a machine that sleeps, from a small machine elsewhere."""
     node, name, nets, host = Node(), "shop.example.com", [], None
-    ask = "curl -sk https://shop.example.com/%d -w '\\n%%{http_code} after %%{time_total} s\\n'"
+    ask = "curl -sk https://shop.example.com/%d -w '%%{http_code}, %%{time_total} s\\n'"
     try:
         nets += [json.loads(vx("network", "create", "--name", f"{tag}-{end}", "--json").stdout)["id"] for end in "ab"]
         client = caller(nets[1], name)
