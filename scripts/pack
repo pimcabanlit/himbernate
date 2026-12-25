@@ -22,6 +22,7 @@ cd upstream
 commit=$(git rev-parse --short=8 HEAD)
 : "${VIRTAX_KERNEL_HEADERS:=$(find /usr/src -maxdepth 1 -name 'linux-headers-*-gcp' | sort -V | tail -1)}"
 export VIRTAX_KERNEL_HEADERS CARGO_TARGET_DIR=$target
+(cd worker/images && GOTOOLCHAIN=local go mod download)
 cargo build --locked --release -p virtax-worker --bin virtax-worker
 
 rm -f "$out"/virtax-worker.zst.* "$out"/virtax-host-dkms_*.deb "$out/SHA256SUMS"
