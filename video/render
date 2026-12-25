@@ -1,0 +1,61 @@
+#!/usr/bin/env node
+// Makes the video from the recordings, in the cloud container:
+//
+//   video/render OUT.mp4 [from] [to]      all of it, or from one second to another
+//   video/render --still SECOND OUT.png   one picture, to look at
+//
+// The page is asked for each picture by its time, so a slow computer makes the same video as a quick one, and the
+// recordings play at the speed they had.
+const { spawn, execFileSync } = require('child_process');
+const path = require('path');
+const { chromium } = require(require.resolve('playwright', { paths: [execFileSync('npm', ['root', '-g']).toString().trim(), __dirname] }));
+const RATE = 30, SHARES = 4;
+
+async function open(browser) {
+  const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
+  page.on('pageerror', (error) => { console.error(error); process.exit(1); });
+  await page.goto('file://' + path.join(__dirname, 'page.html'));
+  await page.evaluate(() => document.fonts.ready);
+  return page;
+}
+
+async function part(browser, out, from, to) {
+  const page = await open(browser);
+  const film = spawn('ffmpeg', ['-y', '-loglevel', 'error', '-f', 'image2pipe', '-framerate', String(RATE), '-c:v', 'mjpeg', '-i', '-',
+    '-c:v', 'libx264', '-preset', 'medium', '-crf', '17', '-pix_fmt', 'yuv420p', out], { stdio: ['pipe', 'inherit', 'inherit'] });
+  const over = new Promise((done) => film.on('close', done));
+  let last = null, picture = null;
+  for (let nth = from; nth < to; nth++) {
+    const state = await page.evaluate((time) => window.seek(time), nth / RATE);
+    if (state !== last) picture = await page.screenshot({ type: 'jpeg', quality: 95 });
+    last = state;
+    if (!film.stdin.write(picture)) await new Promise((more) => film.stdin.once('drain', more));
+  }
+  film.stdin.end();
+  await over;
+}
+
+(async () => {
+  const browser = await chromium.launch();
+  const words = process.argv.slice(2);
+  if (words[0] === '--still') {
+    const page = await open(browser);
+    await page.evaluate((time) => window.seek(time), Number(words[1]));
+    await page.screenshot({ path: words[2] });
+  } else {
+    const page = await open(browser);
+    const length = await page.evaluate(() => window.filmLength);
+    const from = Math.round(Number(words[1] || 0) * RATE), to = Math.round(Math.min(Number(words[2] || length), length) * RATE);
+    const step = Math.ceil((to - from) / SHARES), files = [];
+    await Promise.all([...Array(SHARES).keys()].map((nth) => {
+      files.push(`${words[0]}.${nth}.mp4`);
+      return part(browser, files[nth], from + nth * step, Math.min(to, from + (nth + 1) * step));
+    }));
+    const list = `${words[0]}.list`;
+    require('fs').writeFileSync(list, files.map((file) => `file '${path.resolve(file)}'`).join('\n'));
+    execFileSync('ffmpeg', ['-y', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', '-movflags', '+faststart', words[0]]);
+    for (const file of [...files, list]) require('fs').unlinkSync(file);
+    console.log(`${words[0]}: ${((to - from) / RATE).toFixed(1)} s`);
+  }
+  await browser.close();
+})();
