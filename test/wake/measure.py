@@ -24,10 +24,10 @@ def cycle(it, label, probe=("true",)):
 
 def ramp():
     it = machine("docker.io/library/busybox:1.37", "sleep", "86400")
-    sh(it, "mkdir -p /fill; mount -t tmpfs -o size=3300m tmpfs /fill")
+    sh(it, "mount -o remount,size=3300m /dev/shm")
     for gib in range(4):
         if gib:
-            sh(it, f"dd if=/dev/urandom of=/fill/{gib} bs=1M count=1024 2>/dev/null")
+            sh(it, f"dd if=/dev/urandom of=/dev/shm/{gib} bs=1M count=1024 2>/dev/null")
         for _ in range(3):
             cycle(it, f"{gib} GiB in use")
     return it

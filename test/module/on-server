@@ -4,6 +4,8 @@
 #   test/module/in-emulated-vm --pack DIR [name]     there, then scripts/hand-over
 #   test/module/on-server DIR                        here, as root
 #
+# With four processors, also on a server with fewer: faults_scale_across_threads_and_memories writes only as many
+# memories as there are processors, and then expects all four written.
 # It takes 3 GB of memory, so no virtax machine should run meanwhile. The machine started is as in virtax's own
 # worker/kernel/try/in-vm.
 set -euo pipefail
@@ -15,7 +17,7 @@ work=$(mktemp -d /var/tmp/module-test.XXXX)
 trap 'rm -rf "$work"' EXIT
 truncate -s 4096M "$work/disk"
 mkfs.ext4 -q -F "$work/disk"
-timeout "${TEST_SECONDS:-3000}" qemu-system-x86_64 -enable-kvm -cpu "${TEST_CPU:-host}" -smp "${TEST_CPUS:-2}" -m 3072 -nographic -no-reboot \
+timeout "${TEST_SECONDS:-3000}" qemu-system-x86_64 -enable-kvm -cpu "${TEST_CPU:-host}" -smp "${TEST_CPUS:-4}" -m 3072 -nographic -no-reboot \
     -kernel "$from/vmlinuz" -initrd "$from/module-initramfs.gz" \
     -drive "file=$work/disk,if=virtio,format=raw,cache=none,aio=native" \
     -append "console=ttyS0 rdinit=/init panic=-1 quiet" </dev/null | tee "$work/log"

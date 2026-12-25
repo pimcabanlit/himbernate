@@ -13,6 +13,8 @@ On our server: Vultr VX1 in Tokyo, 2 CPUs, 8 GB of memory, Ubuntu 26.04, kernel 
 | 2 GiB in use | 1,763 | 3,807 | 4,017 | 3,661 | 2,431 MiB |
 | Redis with 2 million keys | 1,947 | 2,682 | 2,939 | 2,542 | 2,407 MiB |
 
+The rows with 1 and 2 GiB in use hold a file of random bytes in the machine's file cache: the script meant to keep it in a file system in memory, but each command in a virtax machine has its own mounts.
+
 *Wake* is until virtax says the machine runs, *first answer* until a command in it (for Redis, a read of one key) succeeds. The parts with 3 GiB in use and with cached files did not run: the server had no room for the machine.
 
 ## Baseline: virtax v0.1.21 as released, 25 December 2026
@@ -25,7 +27,7 @@ The same server, script and machine, after the upgrade; worker `009c5ea5e0be`. M
 | 1 GiB in use | 316 | 2,163 | 2,366 | 1,972 | 1,336 MiB |
 | Redis with 2 million keys | 427 | 2,991 | 3,281 | 2,866 | 2,409 MiB |
 
-The single wakes of Redis took 2,675, 2,991 and 3,486 ms, so a difference of a few hundred ms says nothing. With 2 GiB in use the server had no room to wake the machine, and the parts with 3 GiB and with cached files did not run.
+The row with 1 GiB in use is a cached file here too. The single wakes of Redis took 2,675, 2,991 and 3,486 ms, so a difference of a few hundred ms says nothing. With 2 GiB in use the server had no room to wake the machine, and the parts with 3 GiB and with cached files did not run.
 
 ## How much memory Redis needs for its first answers
 
