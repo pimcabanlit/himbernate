@@ -53,9 +53,27 @@ What it says:
 
 - The first answer comes 5.6 (Redis), 4.1 (PostgreSQL) and 3.5 times (Node) as soon as on virtax as released, and the hundred and first 1.8, 2.5 and 1.8 times.
 - All of the memory is here about as soon as before: 6% sooner for PostgreSQL, 10% later for Node and 16% later for Redis.
-- **Learning adds little here**, with a disk in the same server: the first answers of PostgreSQL and Node come 11% and 15% sooner with it. Redis, asked for a random key each time, gets nothing from it: 4% later, as what is loaded first competes with the start. *See the slower disk below.*
+- **Learning adds little here**, with a disk in the same server: the first answers of PostgreSQL and Node come 11% and 15% sooner with it. Redis, asked for a random key each time, gets nothing from it: 4% later, as what is loaded first competes with the start. *See the slower disk below*, where it adds more.
 - One of Node's wakes with learning took 4.8 s for its hundred answers. We don't know why; virtax's own took up to 3.2 s.
 - Putting a machine to sleep takes 0.4 to 0.6 s, 0.04 to 0.12 s of it more than on virtax as released.
+
+### On a slower disk, 26 December 2026
+
+virtax keeps sleeping memory in a pool, which on a bigger cluster is often reached over a network. So here the storage server may read no more than 200 MB a second from its disk, for all three ways alike. Worker `5501a4f366b7`, our build with all eight patches, in `run/slow-3`; the same programs and machines as above, one machine for each row, 5 wakes of which the first does not count, so each row is the median of 4 wakes, and the least and most.
+
+| Program | Way | Running | First right answer | 100 more answers | All memory here |
+|---|---|---:|---:|---:|---:|
+| Redis, 2 million keys | released | 12,655 (12,586 to 13,015) | 12,934 (12,905 to 13,385) | 13,681 (13,623 to 14,560) | 12,655 |
+| | early | 185 (173 to 295) | 966 (864 to 1,069) | 3,452 (3,324 to 3,471) | 12,466 |
+| | learning | 178 (144 to 432) | 742 (596 to 806) | 3,059 (2,965 to 3,279) | 12,461 |
+| PostgreSQL, 10 million rows | released | 16,674 (16,517 to 17,125) | 17,453 (17,264 to 18,100) | 17,922 (17,776 to 18,580) | 16,674 |
+| | early | 227 (208 to 259) | 2,514 (2,356 to 3,000) | 4,109 (3,999 to 4,746) | 16,832 |
+| | learning | 268 (157 to 326) | 2,484 (2,292 to 2,527) | 3,689 (3,536 to 3,797) | 16,695 |
+
+- The first answer comes 17 (Redis) and 7 times (PostgreSQL) as soon as on virtax as released, and the hundred and first 4.5 and 4.9 times.
+- All of the memory is here as soon as before: within 2% either way.
+- Learning helps more here than on the fast disk: 23% on the first answer of Redis, and 10 to 11% on the hundred and first of both. The first answer of PostgreSQL gets nothing from it.
+- Reading a piece of memory in parts (patch 8) is most of what is new since `run/slow-2`, the same test on the sixth build (`a60bc77b9b00`): there the first answer took 1,127 ms for Redis and 3,357 for PostgreSQL, and the hundred and first 5,000 and 6,219, all with learning. Patch 7 is between the two builds as well, and we did not measure it alone.
 
 ### What a first touch costs on this server
 
@@ -87,4 +105,10 @@ On our server, with `test/wake/hard.py`: a machine of 1.5 GiB with 768 MiB of ra
 
 After a kill the files were read and right 23 to 29 s later. Most of that is not ours: systemd waits longer before each restart of a service that was killed often, 11 s the sixth time, and reading 768 MiB for the first time after a wake takes 14 s on this server with virtax as released too.
 
+With the server nearly full it works too: machines holding 4.0 to 4.7 GiB of random files, on this server of 8 GB, with about 1.5 GiB free before each wake and mostly 250 to 590 MiB after it. 10 wakes, every byte right, the first answer after 664 to 1,487 ms (`hard.py full 10`, `run/full-1`, worker `a60bc77b9b00`).
+
 The 101 tests of the kernel module, 9 of them ours, all pass in a virtual machine with 4 processors on the server (`run/mod-6`).
+
+## What virtax says of its own wakes
+
+Not measured by us, and on far bigger servers (32 cores, a pool over NVMe/TCP), so not to be set beside our times. In [virtax's page on performance](https://github.com/boxd-sh/virtax/blob/f85b0ff05152321069ddb6eea0c3642dff36ffbe/docs/performance.md) of December 2026, no longer on its site, a 2 GiB machine wakes in 93 ms and an 8 GiB machine with 6 GiB written in 637 ms. [Its documentation](https://docs.virtax.dev/build/hibernate.md) says that a wake on a worker without the machine's memory "takes as long as bringing the memory there from the pool".

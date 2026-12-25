@@ -6,10 +6,11 @@
     hard.py storage         the storage server killed before a machine's memory is whole
     hard.py worker          the worker killed before a machine's memory is whole
     hard.py full [wakes]    wakes while the server's memory is nearly full
+    hard.py swap BUILD      asleep on our build (a directory from scripts/pack) and awake on virtax as released, and back
 
 Every byte the machine holds is compared with its checksum afterwards. A wrong one ends the test at once.
 """
-import json, random, subprocess, sys, time
+import json, os, random, subprocess, sys, time
 
 from virtax import (answers, done, forget_files, journal, machine, made_disks, made_machines, remove, sh, sleep, tag,
                     vx, wake)
@@ -180,6 +181,26 @@ def full(wakes):
               f"first answer {woke['answered']:.0f} ms{'' if ended is None else '; THE HOLDER WAS ENDED, out of memory'}", flush=True)
 
 
+def swap(build, rounds=3):
+    """A machine sleeps on our build and wakes on virtax as released, and the other way round."""
+    it = filled()
+    turns = check(it, "before")
+    for at in range(1, 2 * rounds + 1):
+        sleep(it)
+        way = "released" if at % 2 else "learning"
+        subprocess.run([os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../server/way"), way, build],
+                       check=True, stdout=subprocess.DEVNULL)
+        forget_files()
+        woke = wake(it)
+        now = check(it, f"wake {at}")
+        if now < turns:
+            raise SystemExit(f"  wake {at}: WRONG: the count went back from {turns} to {now}")
+        turns = now
+        change(it, at)
+        print(f"  wake {at}: on {'virtax as released' if at % 2 else 'our build'}, saved by the other; every byte is right, "
+              f"first answer {woke['answered']:.0f} ms", flush=True)
+
+
 print("test:", tag, " ".join(sys.argv[1:]), flush=True)
 random.seed(5)
 try:
@@ -190,6 +211,8 @@ try:
         full(int(sys.argv[2]) if len(sys.argv) > 2 else 10)
     elif what == "copy":
         copy()
+    elif what == "swap":
+        swap(sys.argv[2])
     else:
         killed({"storage": "virtax-storage", "worker": "virtax-worker"}[what])
     print("RIGHT")

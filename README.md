@@ -9,19 +9,22 @@
 | Redis, 2 million keys | 3,982 ms | **705 ms** | 5.6 times as soon |
 | PostgreSQL, 10 million rows | 5,605 ms | **1,379 ms** | 4.1 times |
 | Node, 2.5 million objects | 2,172 ms | **614 ms** | 3.5 times |
+| **On a slower disk,** 200 MB a second: Redis | 12,934 ms | **742 ms** | 17 times |
+| PostgreSQL | 17,453 ms | **2,484 ms** | 7 times |
 
-Medians of 10 to 14 wakes, with 2.3 to 3.1 GiB in use, on a server with 2 CPUs and a local disk. [How this was measured, and what is not better](docs/results.md).
+Medians of 4 to 14 wakes, with 2.3 to 3.1 GiB in use, on a server with 2 CPUs. [How this was measured, and what is not better](docs/results.md).
 
 ## What it does
 
-A virtax machine that sleeps (hibernates) frees its server. But when it wakes, it waits until every page it had in memory is read back, though a Redis with 2.2 GiB of data touches about 4 MiB of it to answer one question.
+A virtax machine that sleeps (hibernates) frees its server. But waking it on a worker without its memory "takes as long as bringing the memory there from the pool", in the words of [virtax's documentation](https://docs.virtax.dev/build/hibernate.md): all of it, though a Redis with 2.2 GiB of data touches about 4 MiB to answer one question. The more a machine holds and the slower the storage, the longer it is away.
 
 Himbernate changes virtax itself, so that:
 
 1. **The machine runs at once.** virtax's kernel module knows which pages are still to come. When the machine touches one, it waits for that page alone, and storage fetches it before anything else.
 2. **It learns.** The module notes what a machine touches first after a wake. That is kept with the sleeping machine, and the next wake loads it first. A copy of the machine starts with what its parent learned.
-3. **It stays out of the way.** The rest of the memory loads behind the running machine, and steps back whenever the machine wants a processor.
-4. **It never hands over a wrong byte.** Each piece's checksum is checked before the machine can see it. Kill the storage server or the worker halfway, put the machine back to sleep halfway, or copy it halfway: it goes on, with the right memory. If a page can never come, the machine fails loudly, and its sleeping copy stays as it was.
+3. **It reads only what is needed.** Each 16 KiB of a sleeping machine's memory has a checksum of its own, so a page the machine waits for no longer costs reading the whole 1 MiB around it. What we save is laid out so that virtax as released can still read it, and we read what it saved.
+4. **It stays out of the way.** The rest of the memory loads behind the running machine, and steps back whenever the machine wants a processor.
+5. **It never hands over a wrong byte.** Each checksum is checked before the machine can see it. Kill the storage server or the worker halfway, put the machine back to sleep halfway, or copy it halfway: it goes on, with the right memory. If a page can never come, the machine fails loudly, and its sleeping copy stays as it was.
 
 ```mermaid
 sequenceDiagram
@@ -44,7 +47,7 @@ sequenceDiagram
 
 ## How it is built
 
-Six patches on virtax v0.1.21, in [`patches/`](patches/): about 5,700 lines, a third of them tests.
+Eight patches on virtax v0.1.21, in [`patches/`](patches/): about 6,700 new lines, nearly a third of them tests.
 
 | Patch | Where in virtax |
 |---|---|
@@ -54,6 +57,8 @@ Six patches on virtax v0.1.21, in [`patches/`](patches/): about 5,700 lines, a t
 | [4. Bring first what a machine used first when it last woke](patches/0004-Bring-first-what-a-machine-used-first-when-it-last-w.patch) | All three |
 | [5. Keep memory that does not come from harming its machine or others](patches/0005-Keep-memory-that-does-not-come-from-harming-its-mach.patch) | All three |
 | [6. Bring what a machine waits for at once, and leave it the processors](patches/0006-Bring-what-a-machine-waits-for-at-once-and-leave-it-.patch) | Module and storage engine |
+| [7. Read what a machine waits for once, and little ahead of it on a slow pool](patches/0007-Read-what-a-machine-waits-for-once-and-little-ahead-.patch) | Storage engine |
+| [8. Read of a piece of memory what a machine needs, not all of it](patches/0008-Read-of-a-piece-of-memory-what-a-machine-needs-not-a.patch) | Storage engine |
 
 What we did to break it, on a real server: 120 sleeps and wakes in a row, a program writing all the while; 6 copies made halfway; the storage server and the worker killed halfway, 8 times each. No byte was wrong. virtax's own tests for its module, storage and worker pass too. [All of it](docs/results.md).
 
@@ -84,8 +89,11 @@ python3 test/wake/programs.py himbernate 5 redis
 | To | Run |
 |---|---|
 | compare virtax as released, early start alone, and with learning, in turns | `test/wake/compare /root/himbernate-build redis` |
-| try to break it: many wakes, copies, killed servers | `python3 test/wake/hard.py many 100` (or `copy`, `storage`, `worker`) |
+| try to break it: many wakes, copies, killed servers | `python3 test/wake/hard.py many 100` (or `copy`, `storage`, `worker`, `full`) |
+| go back to virtax as released and forth again, with a sleeping machine | `python3 test/wake/hard.py swap /root/himbernate-build` |
 | virtax's own random walk of sleeps, wakes, points and stops, every page checked | `test/soak 20` |
+
+Not tried: moving a machine to another server while its memory is still arriving (we have one server; a move waits for all of it first), a pool in a bucket, and virtax's `put_away`, which is off unless set. virtax [fixed a bug in that](https://github.com/boxd-sh/virtax/commit/9830280d5c436207023d5d884723897212602b8f) after v0.1.21, which this build does not have.
 
 ## What is new, and what is not ours
 
