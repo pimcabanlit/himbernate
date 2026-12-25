@@ -10,7 +10,7 @@ import base64, json, os, pty, random, select, sys, time, zlib
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../test/wake"))
 from kinds import Node
-from virtax import answers, caller, done, forget_files, journal, sleep, tag, vx
+from virtax import answers, caller, done, forget_files, journal, machine, sh, sleep, tag, vx
 
 scene, way = sys.argv[1], sys.argv[2]
 COLUMNS, ROWS = 78, 22
@@ -108,8 +108,28 @@ def request():
             vx("network", "remove", net, check=False)
 
 
+def killed():
+    """The storage server ends while a machine that runs still misses most of its memory."""
+    it = machine("docker.io/library/busybox:1.37", "sleep", "86400", memory="1536M")
+    sh(it, "mount -o remount,size=1100m /dev/shm; cd /dev/shm; for i in 1 2 3 4; do dd if=/dev/urandom of=file-$i bs=1M "
+           "count=192 2>/dev/null; done; md5sum file-* >sums")
+    vx("machine", "hibernate", it, "--wait")
+    time.sleep(3)
+    forget_files()
+    events.clear()
+    globals()["began"] = time.monotonic()
+    since, env = time.time(), {"M": it}
+    run("vx machine wake $M --wait; systemctl kill -s KILL virtax-storage", env)
+    whole = any("the rest of the memory the machine started on is here" in line for line in journal(since))
+    print("killed", "after its memory was whole" if whole else "halfway", flush=True)
+    time.sleep(1)
+    run("vx machine exec $M -- sh -c 'cd /dev/shm && md5sum -c sums'", env)
+    time.sleep(1)
+    mark("end")
+
+
 try:
-    {"request": request}[scene]()
+    {"request": request, "killed": killed}[scene]()
 finally:
     done()
 recording = {"scene": scene, "way": way, "columns": COLUMNS, "rows": ROWS, "events": events}
