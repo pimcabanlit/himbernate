@@ -280,11 +280,11 @@ index d9a1433ac0c30cab0d5d6fa202bc34cca4b72316..67055a4edfe94250934a3829b152a0b1
 -    }
  }
 diff --git a/worker/bin/src/link.rs b/worker/bin/src/link.rs
-index 0624a4fc5cf7a98f417d7f9a41ea81eff7f7987d..0b255a653754fc46f09befbca7df337de33c3b41 100644
+index 8b88e7f0184e1569d962c37dff5f2ab03786f8a1..9a1aa3e34d2396ff75ce4e8e93cfa0b7e4160070 100644
 --- a/worker/bin/src/link.rs
 +++ b/worker/bin/src/link.rs
-@@ -55,11 +55,12 @@ pub enum Order {
-         live: LayerName,
+@@ -59,11 +59,12 @@ pub enum Order {
+         if_written: bool,
      },
      Save(MemoryLayerName),
 -    /// Brings layers of memory from the pool, with what to begin with; that
@@ -299,8 +299,8 @@ index 0624a4fc5cf7a98f417d7f9a41ea81eff7f7987d..0b255a653754fc46f09befbca7df337d
      },
      Keep {
          point: PointId,
-@@ -177,13 +178,15 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
-                 live: live.0,
+@@ -193,13 +194,15 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
+                 if_written,
              }),
              Order::Save(layer) => O::Save(wire::OrderSave { layer: layer.0 }),
 -            Order::Bring { layers, first } => O::Bring(wire::OrderBring {
@@ -318,7 +318,7 @@ index 0624a4fc5cf7a98f417d7f9a41ea81eff7f7987d..0b255a653754fc46f09befbca7df337d
                      })
                      .collect(),
              }),
-@@ -297,11 +300,18 @@ fn local_layers(layers: Vec<wire::AnyLayer>) -> Result<Vec<LocalLayer>, ()> {
+@@ -317,11 +320,18 @@ fn local_layers(layers: Vec<wire::AnyLayer>) -> Result<Vec<LocalLayer>, ()> {
  
  /// What a machine used first of its memory as it last woke, in order: what
  /// to bring first of each of `layers`, which lie on each other.
@@ -340,7 +340,7 @@ index 0624a4fc5cf7a98f417d7f9a41ea81eff7f7987d..0b255a653754fc46f09befbca7df337d
  }
  
  impl TryFrom<wire::Ordered> for Order {
-@@ -319,14 +329,16 @@ impl TryFrom<wire::Ordered> for Order {
+@@ -340,14 +350,16 @@ impl TryFrom<wire::Ordered> for Order {
              O::Save(save) => Order::Save(save.layer.into()),
              O::Bring(bring) => Order::Bring {
                  layers: bring.layers.into_iter().map(Into::into).collect(),
@@ -365,7 +365,7 @@ index 0624a4fc5cf7a98f417d7f9a41ea81eff7f7987d..0b255a653754fc46f09befbca7df337d
              },
              O::Keep(keep) => Order::Keep {
                  point: keep.point.into(),
-@@ -1130,7 +1142,8 @@ impl Hearing {
+@@ -1225,7 +1237,8 @@ impl Hearing {
          self.answered(|waiting| cut.iter().any(|order| waiting.same(order)));
      }
  
@@ -375,7 +375,7 @@ index 0624a4fc5cf7a98f417d7f9a41ea81eff7f7987d..0b255a653754fc46f09befbca7df337d
      fn still_unanswered(
          &self,
          sent: &[(Order, Option<virtax_program::TraceContext>)],
-@@ -1139,10 +1152,25 @@ impl Hearing {
+@@ -1234,10 +1247,25 @@ impl Hearing {
              .unanswered
              .lock()
              .expect("the unanswered orders are not poisoned");
@@ -405,7 +405,7 @@ index 0624a4fc5cf7a98f417d7f9a41ea81eff7f7987d..0b255a653754fc46f09befbca7df337d
      }
  
      pub fn take_local(&self) -> Option<Vec<LocalLayer>> {
-@@ -2559,6 +2587,68 @@ mod tests {
+@@ -2723,6 +2751,68 @@ mod tests {
      use crate::cluster::Local;
      use crate::state::{Boot, Kept, Point, Shape, State};
  
@@ -475,10 +475,10 @@ index 0624a4fc5cf7a98f417d7f9a41ea81eff7f7987d..0b255a653754fc46f09befbca7df337d
      async fn a_question_about_a_point_not_known_yet_is_answered_once_it_is() {
          let directory = tempfile::tempdir().unwrap();
 diff --git a/worker/bin/src/work.rs b/worker/bin/src/work.rs
-index b4d1525585921a8bd1bd012608ea4e38c5729bd7..c1cd0eed8b2f5a12c68e391e059484cc73219fdc 100644
+index c2ee7ccd7d62d294a8f91b8af5f97f1fa2e5e6b7..36906f2eab27e1ffc119f55e2bd151ae1dd91c7f 100644
 --- a/worker/bin/src/work.rs
 +++ b/worker/bin/src/work.rs
-@@ -363,7 +363,18 @@ enum Enough<'a> {
+@@ -374,7 +374,18 @@ enum Enough<'a> {
  #[cfg(not(test))]
  const SEEN_THROUGH: Duration = Duration::from_secs(60);
  #[cfg(test)]
@@ -498,7 +498,7 @@ index b4d1525585921a8bd1bd012608ea4e38c5729bd7..c1cd0eed8b2f5a12c68e391e059484cc
  
  /// How many layers the host module lets a region of memory have under it.
  const MOST_LAYERS: usize = 64;
-@@ -5447,6 +5458,15 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+@@ -5716,6 +5727,15 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
          matches!(self.parts.memory.stands(layer), Ok(Standing::Arriving))
      }
  
@@ -514,7 +514,7 @@ index b4d1525585921a8bd1bd012608ea4e38c5729bd7..c1cd0eed8b2f5a12c68e391e059484cc
      /// Whether what is missing of `layer` is being brought: ordered and not
      /// answered, however long ago.
      fn still_comes(&self, layer: &MemoryLayerName) -> bool {
-@@ -5466,18 +5486,29 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+@@ -5735,18 +5755,29 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
      /// Sees the rest of `layers` through, which machine `id` runs on already:
      /// what is refused is ordered again, and once nothing more comes for
      /// [`SEEN_THROUGH`] it is given up, so that what waits for it fails
@@ -548,7 +548,7 @@ index b4d1525585921a8bd1bd012608ea4e38c5729bd7..c1cd0eed8b2f5a12c68e391e059484cc
                  {
                      anyhow!("the cluster no longer waits for it")
                  }
-@@ -5489,38 +5520,74 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+@@ -5758,38 +5789,74 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
              };
              let rest: Vec<MemoryLayerName> = layers
                  .iter()
@@ -638,7 +638,7 @@ index b4d1525585921a8bd1bd012608ea4e38c5729bd7..c1cd0eed8b2f5a12c68e391e059484cc
      /// Orders those of `rest` brought that are not here yet, but for what a
      /// bring under way has yet to answer.
      fn order_rest(&self, mut rest: Vec<MemoryLayerName>) {
-@@ -5530,12 +5597,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+@@ -5799,12 +5866,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                  bringing.insert(layer.clone(), Instant::now());
              }
          }
@@ -653,7 +653,7 @@ index b4d1525585921a8bd1bd012608ea4e38c5729bd7..c1cd0eed8b2f5a12c68e391e059484cc
          }
      }
  
-@@ -5576,7 +5640,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+@@ -5845,7 +5909,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
                      .collect();
                  let layers = layers
                      .into_iter()
@@ -662,7 +662,7 @@ index b4d1525585921a8bd1bd012608ea4e38c5729bd7..c1cd0eed8b2f5a12c68e391e059484cc
                      .cloned()
                      .collect::<Vec<_>>();
                  (id.clone(), layers)
-@@ -7033,10 +7097,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+@@ -7302,10 +7366,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
              if let Some(expected) = lock(&self.expecting).get_mut(id) {
                  expected.layers.extend(ordered.iter().cloned());
              }
@@ -674,7 +674,7 @@ index b4d1525585921a8bd1bd012608ea4e38c5729bd7..c1cd0eed8b2f5a12c68e391e059484cc
          }
          Ok(lacking)
      }
-@@ -9045,31 +9106,25 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+@@ -9442,31 +9503,25 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                  tracing::info!(%layer, "a layer of memory is being brought already; it is waited for, not ordered again");
                  continue;
              }
@@ -712,7 +712,7 @@ index b4d1525585921a8bd1bd012608ea4e38c5729bd7..c1cd0eed8b2f5a12c68e391e059484cc
          }
          match (enough, id) {
              (Enough::ToRun(_), Some(id)) if self.start_early => {
-@@ -9571,7 +9626,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+@@ -9968,7 +10023,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                      let region = regions.iter().find(|region| region.at == learned.at)?;
                      Some(First {
                          layers: region.layers.clone(),
@@ -721,7 +721,7 @@ index b4d1525585921a8bd1bd012608ea4e38c5729bd7..c1cd0eed8b2f5a12c68e391e059484cc
                      })
                  })
                  .collect();
-@@ -10288,8 +10343,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+@@ -10801,8 +10856,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
              .memory
              .iter()
              .flat_map(|region| &region.layers)
@@ -733,7 +733,7 @@ index b4d1525585921a8bd1bd012608ea4e38c5729bd7..c1cd0eed8b2f5a12c68e391e059484cc
              .collect::<BTreeSet<_>>()
          {
              self.parts.cluster.register(Change::Here {
-@@ -11151,6 +11207,30 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+@@ -11701,6 +11757,30 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
          })
      }
  
@@ -764,7 +764,7 @@ index b4d1525585921a8bd1bd012608ea4e38c5729bd7..c1cd0eed8b2f5a12c68e391e059484cc
      /// The move's rounds: the machine's memory goes straight to `to` while it
      /// runs. One freeze first, of its memory and disks, so that round 0 can
      /// send what it had of its own up to then and the switch's last freeze
-@@ -11207,7 +11287,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+@@ -11757,7 +11837,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
              }
          }
          let mut runs = module_calls::holding(&memory, layers).await?;
@@ -787,10 +787,10 @@ index 6829e862f33fdbaa3a3580d4ad72194bd84d5fe6..e3db7110c941d9310694866436ededcc
              .regions
              .iter()
 diff --git a/worker/bin/src/work/tests.rs b/worker/bin/src/work/tests.rs
-index 0338180e110ddbe4b087cf88152bee7ed9a9cfd8..31a4014064800284e331d40ad101102ca086962f 100644
+index 60a05800791478ba902d1f7c6f8ec87255e95137..b1a5d91d24915b5deae0438b17675397ac7f4ac0 100644
 --- a/worker/bin/src/work/tests.rs
 +++ b/worker/bin/src/work/tests.rs
-@@ -522,6 +522,8 @@ struct Module {
+@@ -525,6 +525,8 @@ struct Module {
      /// What these layers hold, as runs, in place of `own_holds` for any of
      /// them that is a region's own and of nothing for any other.
      layer_holds: BTreeMap<MemoryLayerName, Vec<(u64, u64)>>,
@@ -799,7 +799,7 @@ index 0338180e110ddbe4b087cf88152bee7ed9a9cfd8..31a4014064800284e331d40ad101102c
      /// How the module answers what its regions are.
      listing: Listing,
      /// Layers `held` fails for, as an ask that fails does, whether or not the
-@@ -640,6 +642,12 @@ impl FakeMemory {
+@@ -643,6 +645,12 @@ impl FakeMemory {
  }
  
  impl Memory for FakeMemory {
@@ -813,7 +813,7 @@ index 0338180e110ddbe4b087cf88152bee7ed9a9cfd8..31a4014064800284e331d40ad101102c
          &self,
          _: u64,
 diff --git a/worker/bin/src/work/tests/hibernation.rs b/worker/bin/src/work/tests/hibernation.rs
-index 061375fe9762c2d2664c14e305e6be633db1a044..05a7d35942a8dcef9166ce3d229d4fbe48774b49 100644
+index b3edf77e77846e24f2d9dd14b2db44e3b05b3686..d58b08b4b1fade7351c6179558ad2f566d82d8e5 100644
 --- a/worker/bin/src/work/tests/hibernation.rs
 +++ b/worker/bin/src/work/tests/hibernation.rs
 @@ -413,6 +413,7 @@ impl PageSink for Incoming {
@@ -1422,10 +1422,10 @@ index b78fa64b1defe3096b5a081ed6008c296fc20870..435f590c8f5d31bb5d412312dd863854
      return 0;
  }
 diff --git a/worker/storage/proto/virtax/storage/storage.proto b/worker/storage/proto/virtax/storage/storage.proto
-index e999c773ac98a97f23d60af275961a4ecc0d77ca..81194109ee6538c7c5130d1ee3d441e1db98878d 100644
+index 30323d9faf33b2fbbd37d794d3fe8f99edb4aabc..331c71eda2848551c52c7f99ccbbb3f9a8027503 100644
 --- a/worker/storage/proto/virtax/storage/storage.proto
 +++ b/worker/storage/proto/virtax/storage/storage.proto
-@@ -471,6 +471,10 @@ message OrderSave {
+@@ -521,6 +521,10 @@ message OrderSave {
  message OrderBring {
    repeated string layers = 1;
    repeated First first = 2;
@@ -1437,7 +1437,7 @@ index e999c773ac98a97f23d60af275961a4ecc0d77ca..81194109ee6538c7c5130d1ee3d441e1
  
  // What a machine used first of its memory as it last woke, which lay on
 diff --git a/worker/storage/src/engine/memory.rs b/worker/storage/src/engine/memory.rs
-index 0553c32d36c4bffb3757f5488ef20377eb5afa4e..6f0cffe771b23e89c2a0d0d66c16eb2f39438dd1 100644
+index 8740d045bdbcfef8a8a147144329bcb9fff29538..d4822e24a769d6cda406f7de53aaf6ce81fda6d3 100644
 --- a/worker/storage/src/engine/memory.rs
 +++ b/worker/storage/src/engine/memory.rs
 @@ -757,16 +757,26 @@ impl Engine {
@@ -1521,7 +1521,7 @@ index 0553c32d36c4bffb3757f5488ef20377eb5afa4e..6f0cffe771b23e89c2a0d0d66c16eb2f
              let learned = turns.learned.len();
              let mut issued = 0u64;
 diff --git a/worker/storage/src/engine/state.rs b/worker/storage/src/engine/state.rs
-index d555a20742c8d2cbf59bb84f8a2446a7a7c3284e..e724358d714e611709e226b38ff1de2972f1595f 100644
+index 78a8b13043a45619729bc5d4f68ecec236bf04fe..0ccb8272440b5182e87f989633b0eafc31fff82f 100644
 --- a/worker/storage/src/engine/state.rs
 +++ b/worker/storage/src/engine/state.rs
 @@ -11,6 +11,7 @@ use super::format::{AssetsPart, BLOCK, BLOCK_U64, SegmentKind, StateHeader, data
@@ -1755,11 +1755,11 @@ index 0000000000000000000000000000000000000000..5f1ec61a48be3bfd9bab9ae4427b22fa
 +    }
 +}
 diff --git a/worker/storage/src/lib.rs b/worker/storage/src/lib.rs
-index 922b08225fae599acaeb674945c650da6197a430..790848f3be8b49fe9cd3ec1f27aba2e9f77f5ae8 100644
+index f6cde572d76744911b6553c05d9bf238369f146d..5add923c62a2467505806bcbfba03150237e274b 100644
 --- a/worker/storage/src/lib.rs
 +++ b/worker/storage/src/lib.rs
-@@ -3,6 +3,7 @@ pub use virtax_bucket as bucket;
- pub mod config;
+@@ -4,6 +4,7 @@ pub mod config;
+ pub mod durable;
  pub mod engine;
  pub mod identity;
 +pub mod learned;
@@ -1767,10 +1767,10 @@ index 922b08225fae599acaeb674945c650da6197a430..790848f3be8b49fe9cd3ec1f27aba2e9
  pub mod memory;
  mod metered;
 diff --git a/worker/storage/src/orders.rs b/worker/storage/src/orders.rs
-index 8c8e9def748ad376a2b3af876fc20e7fd692c27e..6549cd8f6763debe59983f8b42526a821918fd45 100644
+index 4096e022dc822ac164ff114a32f7d4a35c6e4d43..a97bc9e06d567f7a7acaf88088168a389819717c 100644
 --- a/worker/storage/src/orders.rs
 +++ b/worker/storage/src/orders.rs
-@@ -162,6 +162,7 @@ impl Job {
+@@ -180,6 +180,7 @@ impl Job {
                  Self::Bring(brought) => crate::ordered::Order::Bring(crate::OrderBring {
                      layers: vec![brought.layer.as_str().to_owned()],
                      first: Vec::new(),
@@ -1778,7 +1778,7 @@ index 8c8e9def748ad376a2b3af876fc20e7fd692c27e..6549cd8f6763debe59983f8b42526a82
                  }),
                  Self::Keep { point, state, seen } => {
                      crate::ordered::Order::Keep(crate::OrderKeep {
-@@ -745,7 +746,7 @@ impl Orders {
+@@ -791,7 +792,7 @@ impl Orders {
                          .refused(Job::Forget(kept).ordered(), in_use(&refused));
                  }
              }
@@ -1787,7 +1787,7 @@ index 8c8e9def748ad376a2b3af876fc20e7fd692c27e..6549cd8f6763debe59983f8b42526a82
                  let sink = match self.module.incoming(layer) {
                      Ok(sink) => sink,
                      Err(refused)
-@@ -758,8 +759,13 @@ impl Orders {
+@@ -804,8 +805,13 @@ impl Orders {
                      }
                      Err(refused) => return Err(Failed::Module(refused)),
                  };
@@ -1803,7 +1803,7 @@ index 8c8e9def748ad376a2b3af876fc20e7fd692c27e..6549cd8f6763debe59983f8b42526a82
                  tracing::info!(%layer, "brought");
                  self.link.tell(Told::Here(layer.clone()));
              }
-@@ -970,7 +976,7 @@ mod tests {
+@@ -1016,7 +1022,7 @@ mod tests {
          let layer = MemoryLayerName::try_from("mem_here".to_owned()).unwrap();
          orders.order(Order::Bring(vec![Brought {
              layer: layer.clone(),
@@ -2714,10 +2714,10 @@ index bc91eae4c1f8371224ae0d0960149c15d5a953fe..0a1d61184e932fd2b17f357b73a86ac2
  /// worker's disk is short of room: taken after the gate was forced, it is
  /// sent all the same once the queue stops taking, so the base is answered,
 diff --git a/worker/storage/src/wire.rs b/worker/storage/src/wire.rs
-index 4051c902f34f9c5b5e8da66634d555a6453c2ae6..7ca3326a86c5a67983a66c56f8b449e4e49146d9 100644
+index 206f13e5ff59627c52bb9b5143a4be468494a6ef..0f391d71462734ca4467adc0b8be6a5a4c392c99 100644
 --- a/worker/storage/src/wire.rs
 +++ b/worker/storage/src/wire.rs
-@@ -444,12 +444,58 @@ pub fn told(told: &Told) -> crate::Told {
+@@ -473,12 +473,58 @@ pub fn told(told: &Told) -> crate::Told {
      }
  }
  
@@ -2779,8 +2779,8 @@ index 4051c902f34f9c5b5e8da66634d555a6453c2ae6..7ca3326a86c5a67983a66c56f8b449e4
  }
  
  #[derive(Debug, Clone, PartialEq, Eq)]
-@@ -541,23 +587,7 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
-             live: layer_name(freeze.live)?,
+@@ -587,23 +633,7 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
+             if_written: freeze.if_written,
          }),
          Some(crate::ordered::Order::Save(save)) => memory_layer_name(save.layer).map(Order::Save),
 -        Some(crate::ordered::Order::Bring(bring)) => bring
@@ -2804,8 +2804,8 @@ index 4051c902f34f9c5b5e8da66634d555a6453c2ae6..7ca3326a86c5a67983a66c56f8b449e4
          Some(crate::ordered::Order::Keep(keep)) => Ok(Order::Keep {
              point: point_id(keep.point)?,
              state: keep.state,
-@@ -706,6 +736,34 @@ mod tests {
-         ]
+@@ -826,6 +856,34 @@ mod tests {
+         assert_eq!(unchained.layers, vec!["v-1", "v-3"]);
      }
  
 +    #[test]
@@ -2840,10 +2840,10 @@ index 4051c902f34f9c5b5e8da66634d555a6453c2ae6..7ca3326a86c5a67983a66c56f8b449e4
      fn the_local_layers_and_the_orders_about_them_cross_the_wire_whole() {
          let kept_here: Vec<AnyLayer> = kept().into_iter().map(AnyLayer::from).collect();
 diff --git a/worker/storage/tests/engine.rs b/worker/storage/tests/engine.rs
-index d057b4134c7a543c492145a6f5dfc2a76bf787ca..0bc12de4edc6dd1e6e8450a1c55b72de0c7b41b1 100644
+index 0984112199999d7cbaf08dc0a2ea8e12beed9081..8537a1773543bb41bde8d043197c1333a140c96f 100644
 --- a/worker/storage/tests/engine.rs
 +++ b/worker/storage/tests/engine.rs
-@@ -2843,6 +2843,24 @@ fn a_kept_state_is_fetched_whole_on_another_worker_and_kept_only_once() {
+@@ -2900,6 +2900,24 @@ fn a_kept_state_is_fetched_whole_on_another_worker_and_kept_only_once() {
          Err(EngineError::Invalid(_))
      ));
  
@@ -2945,10 +2945,10 @@ index 613dc9a685154311b9ec3994e628e833c7101fb3..7a39b94ebd2e71a078084ca8fed2d9f0
 +    assert!(*sink.0.lock().expect("sink") == memory);
 +}
 diff --git a/worker/storage/tests/server.rs b/worker/storage/tests/server.rs
-index b2fb31c5e68beed2bd9020b6666bc9d07128c877..4724df51575e3de213288bedd304a92f64eac0a8 100644
+index e816ae1691565674712b014ff38bf74223cfdd66..42c6929c3e13f5d3eec3486e7e2db7cc699341c5 100644
 --- a/worker/storage/tests/server.rs
 +++ b/worker/storage/tests/server.rs
-@@ -722,6 +722,7 @@ async fn a_saved_layer_of_memory_is_told_whole_and_a_brought_one_is_handed_in_an
+@@ -724,6 +724,7 @@ async fn a_saved_layer_of_memory_is_told_whole_and_a_brought_one_is_handed_in_an
      worker.order(ordered::Order::Bring(virtax_storage::OrderBring {
          layers: vec!["point-1".to_owned()],
          first: Vec::new(),
@@ -2956,7 +2956,7 @@ index b2fb31c5e68beed2bd9020b6666bc9d07128c877..4724df51575e3de213288bedd304a92f
      }));
      let asked = worker.asked().await;
      assert_eq!(
-@@ -1307,6 +1308,7 @@ async fn a_layer_of_memory_goes_from_the_module_to_the_pool_and_back_into_the_mo
+@@ -1309,6 +1310,7 @@ async fn a_layer_of_memory_goes_from_the_module_to_the_pool_and_back_into_the_mo
      worker.order(ordered::Order::Bring(virtax_storage::OrderBring {
          layers: vec![shared.as_str().to_owned()],
          first: Vec::new(),
@@ -2964,7 +2964,7 @@ index b2fb31c5e68beed2bd9020b6666bc9d07128c877..4724df51575e3de213288bedd304a92f
      }));
      assert_eq!(
          worker.told().await,
-@@ -1479,6 +1481,7 @@ async fn a_layer_of_memory_and_a_frozen_layer_of_a_disk_go_into_the_pool_and_mem
+@@ -1481,6 +1483,7 @@ async fn a_layer_of_memory_and_a_frozen_layer_of_a_disk_go_into_the_pool_and_mem
              worker.order(ordered::Order::Bring(virtax_storage::OrderBring {
                  layers: vec![layer.clone()],
                  first: Vec::new(),
@@ -2973,10 +2973,10 @@ index b2fb31c5e68beed2bd9020b6666bc9d07128c877..4724df51575e3de213288bedd304a92f
              assert_eq!(
                  worker.told().await,
 diff --git a/worker/try/stand-in/src/link.rs b/worker/try/stand-in/src/link.rs
-index 243c66c90246ed640bb48f9c1cbeb141772b79c3..4535355465cf20c46e33dac11d93a990914ec90a 100644
+index 97766cebb09f0f4357a3986a74f54ecba5ae30e8..540f3430e408cdcc651e84bde813fa85823ec425 100644
 --- a/worker/try/stand-in/src/link.rs
 +++ b/worker/try/stand-in/src/link.rs
-@@ -41,6 +41,7 @@ impl From<Order> for wire::Ordered {
+@@ -42,6 +42,7 @@ impl From<Order> for wire::Ordered {
                  Order::Bring(layers) => O::Bring(wire::OrderBring {
                      layers: layers.into_iter().map(|layer| layer.0).collect(),
                      first: Vec::new(),

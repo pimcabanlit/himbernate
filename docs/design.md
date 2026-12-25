@@ -1,6 +1,6 @@
 # Design: wake first, load the rest behind it
 
-Written on 25 December 2026 from the source of virtax v0.1.20 (`29f53836`). Paths are in virtax's repo. What is marked *to check* has not been tried yet.
+Written on 25 December 2026 from the source of virtax v0.1.20 (`29f53836`); our patches are on v0.1.21 (`defc4b89`) since that evening, and nothing here changed with it. Paths are in virtax's repo. What is marked *to check* has not been tried yet.
 
 ## The problem
 

@@ -12,8 +12,8 @@ This is being built. [How it works](docs/design.md), [what we measured](docs/res
 
 ## How to run it
 
-You need a server that can run [virtax](https://docs.virtax.dev/). [`server/setup.sh`](server/setup.sh) installs virtax 0.1.20 on a fresh Ubuntu 26.04 server and tests it with one small machine. We ran it on a Vultr VX1 server (2 CPUs, 8 GB of memory, 120 GB disk) as its Cloud-Init User Data. More in [docs/setup.md](docs/setup.md).
+You need a server that can run [virtax](https://docs.virtax.dev/). [`server/setup.sh`](server/setup.sh) installs virtax 0.1.21 on a fresh Ubuntu 26.04 server and tests it with one small machine. We ran it on a Vultr VX1 server (2 CPUs, 8 GB of memory, 120 GB disk) as its Cloud-Init User Data. More in [docs/setup.md](docs/setup.md).
 
 ## What is new
 
-Everything in this repo was made during the hackathon. Our changes to virtax are the files in [`patches/`](patches/), on top of its release v0.1.20; the rest of virtax is by [its team](https://github.com/boxd-sh/virtax), under its own licences. Starting a machine before its memory has arrived is not our idea: Firecracker, QEMU and Cloud Hypervisor do it. Doing it inside virtax is what is new.
+Everything in this repo was made during the hackathon. Our changes to virtax are the files in [`patches/`](patches/), on top of its release v0.1.21; the rest of virtax is by [its team](https://github.com/boxd-sh/virtax), under its own licences. Starting a machine before its memory has arrived is not our idea: Firecracker, QEMU and Cloud Hypervisor do it. Doing it inside virtax is what is new.
