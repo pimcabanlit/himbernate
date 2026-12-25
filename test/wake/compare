@@ -3,6 +3,7 @@
 # server's own speed changes from hour to hour. Run on the server as root, with vx set up and no machine running:
 #
 #   test/wake/compare BUILD PROGRAM [rounds] [wakes]     a program of programs.py, a directory from scripts/pack
+#   test/wake/compare BUILD request [rounds] [requests]  web requests that wake a machine (request.py)
 #
 # With POOL_SPEED=200M the storage server may read no more than that in a second from its disk, as from a network volume.
 #
@@ -22,7 +23,10 @@ for ((round = 0; round < rounds; round++)); do
     for turn in 0 1 2; do
         way=${ways[(round + turn) % 3]}
         server/way "$way" "$build"
-        python3 test/wake/programs.py "$way" "$wakes" "$program"
+        case $program in
+        request) python3 test/wake/request.py "$way" "$wakes" ;;
+        *) python3 test/wake/programs.py "$way" "$wakes" "$program" ;;
+        esac
         server/tidy
     done
 done

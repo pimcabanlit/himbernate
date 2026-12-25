@@ -1,5 +1,5 @@
 #!/bin/bash
-# Removes the machines and disks of a test (test/wake) that was ended before it could. Run as root with vx set up.
+# Removes the machines, disks and the like of a test (test/wake) that was ended before it could. Run as root with vx set up.
 set -uo pipefail
 vx machine list | awk '/waketest-/ { print $1 }' | while read -r machine; do
     vx machine stop "$machine" --force </dev/null >/dev/null 2>&1
@@ -11,5 +11,10 @@ vx point list | awk '/waketest-/ { print $1 }' | while read -r point; do
 done
 vx disk list | awk '/waketest-/ { print $1 }' | while read -r disk; do
     vx disk remove "$disk" </dev/null && echo "tidy: disk $disk"
+done
+for kind in host network; do
+    vx "$kind" list | awk '/waketest-/ { print $1 }' | while read -r it; do
+        vx "$kind" remove "$it" </dev/null && echo "tidy: $kind $it"
+    done
 done
 exit 0
