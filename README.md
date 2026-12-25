@@ -8,7 +8,7 @@ Team demidemi's entry for the [virtax holiday hackathon](https://virtax.dev/hack
 
 Himbernate lets big virtax machines sleep when they are idle and wake almost at once. Today a waking machine waits until all the memory it had is loaded again. With Himbernate it runs as soon as the memory it needs first is there, and the rest arrives behind it.
 
-This is being built. [How it works](docs/design.md), [what we measured](docs/results.md) and [the plan](docs/plan.md).
+This is being built. [How it works](docs/design.md), [what we measured](docs/results.md) and [the plan](docs/build-plan.md).
 
 ## How to run it
 
