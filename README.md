@@ -85,6 +85,7 @@ python3 test/wake/programs.py himbernate 5 redis
 |---|---|
 | compare virtax as released, early start alone, and with learning, in turns | `test/wake/compare /root/himbernate-build redis` |
 | try to break it: many wakes, copies, killed servers | `python3 test/wake/hard.py many 100` (or `copy`, `storage`, `worker`) |
+| virtax's own random walk of sleeps, wakes, points and stops, every page checked | `test/soak 20` |
 
 ## What is new, and what is not ours
 
