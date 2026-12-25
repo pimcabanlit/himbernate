@@ -1,0 +1,1320 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 22:03:08 +0000
+Subject: [PATCH] Read of a piece of memory what a machine needs, not all of it
+
+A layer of memory was read in pieces of 1 MiB, each with one checksum, so a
+machine that waited for one page waited for 256 to be read, and what it used
+first when it last woke, some 64 MiB in stretches of 64 KiB, took up to
+sixteen times as much of the pool's time as it had bytes.
+
+A save now writes a checksum for each 16 KiB as well, behind the layer's
+data, and says so in bytes of the index's first block that no build before
+looked at: those builds read the layer as they always did, and a layer they
+saved is brought in whole pieces. While machines run on a layer, what one
+waits for and what it will need soon is read in parts, unless it wants most
+of a piece, reads on from one part to the next, or comes back a fourth time.
+Pools that answer each read only after a while, buckets, are still read in
+whole pieces.
+---
+ worker/storage/src/engine/format.rs     |  53 +++++
+ worker/storage/src/engine/memory.rs     | 263 ++++++++++++++++++++----
+ worker/storage/src/engine/pool.rs       |  38 +++-
+ worker/storage/src/engine/turns.rs      | 154 ++++++++++++--
+ worker/storage/tests/engine/arriving.rs | 176 +++++++++++++---
+ worker/storage/tests/engine/through.rs  |   8 +
+ 6 files changed, 601 insertions(+), 91 deletions(-)
+
+diff --git a/worker/storage/src/engine/format.rs b/worker/storage/src/engine/format.rs
+index 5efe6afbe8ffe78ca7cb0ac279c3a980cddd68fa..4a46ad0adadfa9ffec8307f5662024d9613317fb 100644
+--- a/worker/storage/src/engine/format.rs
++++ b/worker/storage/src/engine/format.rs
+@@ -501,11 +501,49 @@ pub fn decode_extents(header: &MapHeader, body: &[u8]) -> Result<Vec<Extent>, Fo
+ 
+ pub const PIECE: u64 = 1 << 20;
+ 
++/// What a piece can be read in parts of: each has a checksum of its own.
++pub const SLICE: u64 = 16 << 10;
++
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub struct MemoryIndex {
+     pub tag: u64,
+     pub pages: Vec<Pages>,
+     pub crcs: Vec<u32>,
++    pub slices: Option<Slices>,
++}
++
++/// The checksum of each [`SLICE`] of a layer's data, which lie behind the
++/// data. The index has all that a build before them reads, and where they are
++/// in bytes that build does not look at: it reads the layer as it always did.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Slices {
++    pub at: u64,
++    /// Of the checksums themselves.
++    pub crc: u32,
++}
++
++impl Slices {
++    /// How many bytes the checksums of `data_bytes` take.
++    pub fn bytes(data_bytes: u64) -> u64 {
++        data_bytes.div_ceil(SLICE) * 4
++    }
++
++    pub fn encode(sums: &[u32]) -> Vec<u8> {
++        sums.iter().flat_map(|sum| sum.to_le_bytes()).collect()
++    }
++
++    pub fn decode(self, body: &[u8]) -> Result<Vec<u32>, FormatError> {
++        if crc(body) != self.crc {
++            return Err(FormatError::Checksum);
++        }
++        let sums = body.as_chunks().0.iter().copied();
++        Ok(sums.map(u32::from_le_bytes).collect())
++    }
++}
++
++/// The checksum of each slice of `data`.
++pub fn slice_crcs(data: &[u8]) -> impl Iterator<Item = u32> + '_ {
++    data.chunks(SLICE as usize).map(crc)
+ }
+ 
+ impl MemoryIndex {
+@@ -541,6 +579,11 @@ impl MemoryIndex {
+         put.u64(32, PIECE);
+         put.u64(40, Self::data_at(&self.pages));
+         put.u32(48, crc(&body));
++        if let Some(slices) = self.slices {
++            put.u64(56, SLICE);
++            put.u64(64, slices.at);
++            put.u32(72, slices.crc);
++        }
+         sealed_block(&mut block);
+         block.extend_from_slice(&body);
+         block.resize(Self::data_at(&self.pages) as usize, 0);
+@@ -556,6 +599,13 @@ impl MemoryIndex {
+             data_bytes: get.u64(24)?,
+             data_at: get.u64(40)?,
+             crc: get.u32(48)?,
++            slices: match get.u64(56)? {
++                SLICE => Some(Slices {
++                    at: get.u64(64)?,
++                    crc: get.u32(72)?,
++                }),
++                _ => None,
++            },
+         };
+         if get.u64(32)? != PIECE {
+             return Err(FormatError::Invalid(
+@@ -598,6 +648,7 @@ impl MemoryIndex {
+             tag: header.tag,
+             pages,
+             crcs,
++            slices: header.slices,
+         })
+     }
+ }
+@@ -609,6 +660,7 @@ pub struct MemoryHeader {
+     pub data_bytes: u64,
+     pub data_at: u64,
+     pub crc: u32,
++    pub slices: Option<Slices>,
+ }
+ 
+ impl MemoryHeader {
+@@ -1024,6 +1076,7 @@ mod tests {
+         let index = MemoryIndex {
+             tag: tag("m"),
+             crcs: vec![1, 2, 3, 4],
++            slices: None,
+             pages: pages.clone(),
+         };
+         let stream = index.encode();
+diff --git a/worker/storage/src/engine/memory.rs b/worker/storage/src/engine/memory.rs
+index d941782fde8e632dd44a0f494ff7f1ee924af8b4..34e6c392cb4c92b38585efde215d0eb900a60c03 100644
+--- a/worker/storage/src/engine/memory.rs
++++ b/worker/storage/src/engine/memory.rs
+@@ -11,8 +11,8 @@ use virtax_host_module::Pages;
+ use super::cluster::{AnyLayer, Asking, MemoryLayerName, PoolName, Segment, Told};
+ use super::engine::{Engine, InUse};
+ use super::format::{
+-    BLOCK, BLOCK_U64, MemoryHeader, MemoryIndex, PIECE, Saving, SavingPlace, SegmentKind, data_crc,
+-    tag,
++    BLOCK, BLOCK_U64, MemoryHeader, MemoryIndex, PIECE, SLICE, Saving, SavingPlace, SegmentKind,
++    Slices, data_crc, slice_crcs, tag,
+ };
+ use super::pace::Pace;
+ use super::pin::Said;
+@@ -210,10 +210,41 @@ impl Runs {
+     }
+ }
+ 
++/// What a turn that nobody waits for reads.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Reading {
++    Piece,
++    Part,
++    /// Nothing: it was read for another turn.
++    Kept,
++}
++
++impl Reading {
++    fn of(turn: &Turn) -> Self {
++        match (turn.kept, turn.part) {
++            (true, _) => Self::Kept,
++            (_, true) => Self::Part,
++            _ => Self::Piece,
++        }
++    }
++
++    /// How much of what may be on its way at once it takes, a piece being
++    /// [`Self::SHARES`].
++    fn shares(self) -> u64 {
++        match self {
++            Self::Piece => Self::SHARES,
++            Self::Part => 1,
++            Self::Kept => 0,
++        }
++    }
++
++    const SHARES: u64 = 4;
++}
++
+ /// What a bring hears as it goes on.
+ enum Word {
+-    /// A turn is over; whether one of [`Turns::keep`].
+-    Landed(Result<(), EngineError>, bool),
++    /// A turn that nobody waited for is over.
++    Landed(Result<(), EngineError>, Reading),
+     /// A turn taken because a machine waited is over.
+     Answered(Result<(), EngineError>),
+ }
+@@ -488,6 +519,7 @@ impl Engine {
+         let sum = Saving::pages_sum(&pages);
+         let runs = Runs::new(pages);
+         let data_at = MemoryIndex::data_at(&runs.pages);
++        let slices_at = data_at + runs.total;
+         let layout = Stream {
+             segment: self.shared.segment,
+         };
+@@ -496,7 +528,9 @@ impl Engine {
+         let knows_all = resumed.is_none() && begun.is_empty();
+         let (mut done, mut places) = resumed.unwrap_or_else(|| (0, begun.clone()));
+         done = done.min(runs.total) / PIECE * PIECE;
+-        for ordinal in 0..layout.segments_for(data_at + runs.total) {
++        let needed = layout.segments_for(slices_at);
++        let mut sliced = true;
++        for ordinal in 0..layout.segments_for(slices_at + Slices::bytes(runs.total)) {
+             if let std::collections::btree_map::Entry::Vacant(vacant) = places.entry(ordinal) {
+                 let place = match strays.pop() {
+                     Some(stray) => {
+@@ -514,7 +548,17 @@ impl Engine {
+                         }
+                     }
+                     None => {
+-                        let segment = self.shared.segment_written_once(any.clone())?;
++                        let segment = match self.shared.segment_written_once(any.clone()) {
++                            Ok(segment) => segment,
++                            // The layer is whole without the checksums of its
++                            // slices: a machine sleeps where virtax's own does.
++                            Err(error) if ordinal >= needed => {
++                                tracing::info!(%layer, %error, "a layer of memory is saved without the checksums of its slices: the pool gives no room for them");
++                                sliced = false;
++                                break;
++                            }
++                            Err(error) => return Err(error.into()),
++                        };
+                         let granted = self.shared.pools.place(&segment)?;
+                         match self
+                             .shared
+@@ -534,6 +578,7 @@ impl Engine {
+         }
+         let pieces = runs.total.div_ceil(PIECE);
+         let mut crcs = vec![0u32; pieces as usize];
++        let mut slices = Vec::with_capacity(runs.total.div_ceil(SLICE) as usize);
+         let resumed = done / PIECE;
+         let pieces_held = &self.shared.pieces;
+         let stopped = || self.shared.is_stopped();
+@@ -549,6 +594,7 @@ impl Engine {
+                     break;
+                 }
+                 crcs[piece as usize] = data_crc(&buffer[..len]);
++                slices.extend(slice_crcs(&buffer[..len]));
+             }
+             pieces_held.give(buffer);
+             summed?;
+@@ -605,6 +651,7 @@ impl Engine {
+                     return Err(error);
+                 }
+                 crcs[piece as usize] = data_crc(&data);
++                slices.extend(slice_crcs(&data));
+                 let data = bytes::Bytes::from(data);
+                 let mut offset = 0usize;
+                 let mut issued = Ok(());
+@@ -668,10 +715,27 @@ impl Engine {
+             return Err(error);
+         }
+         let mark = self.shared.pools.mark();
++        let mut sums = Slices::encode(&slices);
++        let slices = Slices {
++            at: slices_at,
++            crc: data_crc(&sums),
++        };
++        // They tell by themselves whether they are whole, so nothing waits
++        // for them to be safe, and the layer is whole without them.
++        sums.resize(sums.len().next_multiple_of(BLOCK), 0);
++        let slices = sliced.then_some(slices).filter(|_| {
++            let written = layout.write(&places, slices_at, &sums, SegmentKind::Memory);
++            written
++                .inspect_err(|error| {
++                    tracing::warn!(%layer, %error, "the checksums of a layer of memory's slices were not written: it is saved without them");
++                })
++                .is_ok()
++        });
+         let index = MemoryIndex {
+             tag: tag(layer.as_str()),
+             pages: runs.pages.clone(),
+             crcs,
++            slices,
+         };
+         layout.write(&places, 0, &index.encode(), SegmentKind::Memory)?;
+         flush_all(&places.values().collect::<Vec<_>>(), mark)?;
+@@ -829,16 +893,51 @@ impl Engine {
+             false => Vec::new(),
+         };
+         let learned = first.len();
+-        let turns = Mutex::new(Turns::new(runs.total, first));
++        let slices = match behind {
++            true => self.slices_of(layer, places, &header),
++            false => None,
++        };
++        let turns = Mutex::new(Turns::new(runs.total, first, slices.is_some()));
+         let turns = || turns.lock().unwrap_or_else(PoisonError::into_inner);
+-        // Hands in what `turn` does of its piece, all of whose bytes are
++        // From which byte of its piece on `turn` reads, and how many.
++        let reach = |turn: &Turn| {
++            let len = runs.piece_len(turn.piece);
++            let parts = match turn.part {
++                true => turn.order(&runs.parts(turn.piece * PIECE, len)),
++                false => Vec::new(),
++            };
++            let from = parts.iter().map(|(_, offset, _)| *offset as u64).min();
++            let end = parts.iter().map(|(_, offset, part)| (offset + part) as u64);
++            match (from, end.max()) {
++                (Some(from), Some(end)) => {
++                    let from = from / SLICE * SLICE;
++                    (from, end.next_multiple_of(SLICE).min(len) - from)
++                }
++                _ => (0, len),
++            }
++        };
++        // Whether `data`, from byte `at` of `piece` on, is what was saved.
++        let is_right = |piece: u64, at: u64, data: &[u8]| {
++            if data.len() as u64 == runs.piece_len(piece) {
++                return data_crc(data) == crcs[piece as usize];
++            }
++            let first = ((piece * PIECE + at) / SLICE) as usize;
++            let saved = slices.as_ref().and_then(|slices| slices.get(first..));
++            saved.is_some_and(|saved| {
++                let count = data.len().div_ceil(SLICE as usize);
++                saved
++                    .get(..count)
++                    .is_some_and(|saved| slice_crcs(data).eq(saved.iter().copied()))
++            })
++        };
++        // Hands in what `turn` does of its piece, whose bytes from `at` on are
+         // `data`, unless the bring has failed.
+-        let hand_in = |turn: &Turn, data: &[u8]| {
++        let hand_in = |turn: &Turn, at: u64, data: &[u8]| {
+             let piece = turn.piece;
+             if given_up.load(Ordering::Acquire) {
+                 return Ok(());
+             }
+-            if data_crc(data) != crcs[piece as usize] {
++            if !is_right(piece, at, data) {
+                 return Err(EngineError::Corrupt(
+                     any.clone(),
+                     format!("its piece {piece} does not match its checksum"),
+@@ -851,8 +950,20 @@ impl Engine {
+                 false => PIECE as usize,
+             };
+             let _place = (behind && !turn.ahead).then(|| shared.bring_the_rest.enter());
+-            for (from, offset, part) in turn.order(&runs.parts(piece * PIECE, data.len() as u64)) {
+-                for (nth, bytes) in data[offset..offset + part].chunks(step).enumerate() {
++            for (from, offset, part) in
++                turn.order(&runs.parts(piece * PIECE, runs.piece_len(piece)))
++            {
++                let bytes = (offset as u64).checked_sub(at).and_then(|offset| {
++                    let offset = offset as usize;
++                    data.get(offset..offset + part)
++                });
++                let bytes = bytes.ok_or_else(|| {
++                    EngineError::Invalid(format!(
++                        "{part} bytes at {offset} of piece {piece} of {any} are handed in, and {} at {at} were read",
++                        data.len()
++                    ))
++                })?;
++                for (nth, bytes) in bytes.chunks(step).enumerate() {
+                     let from = from + (nth * step) as u64;
+                     sink.write(from, bytes).map_err(|source| EngineError::Io {
+                         what: format!("handing in {} bytes at {from} of {any}", bytes.len()),
+@@ -864,10 +975,11 @@ impl Engine {
+         };
+         // Reads and hands in, on this thread, what a machine waits for.
+         let answer_into = |turn: &Turn, aside: &mut Aside| {
+-            let len = runs.piece_len(turn.piece);
++            let (at, len) = reach(turn);
+             let data = aside.room(len as usize);
+             let mut offset = 0;
+-            for (ordinal, within, span) in layout.spans(header.data_at + turn.piece * PIECE, len) {
++            let from = header.data_at + turn.piece * PIECE + at;
++            for (ordinal, within, span) in layout.spans(from, len) {
+                 let place = places
+                     .get(&ordinal)
+                     .ok_or_else(|| EngineError::NotWhole(any.clone()))?;
+@@ -877,7 +989,7 @@ impl Engine {
+                     .read_wanted(place.at + within, &mut data[offset..end])?;
+                 offset = end;
+             }
+-            hand_in(turn, data)
++            hand_in(turn, at, data)
+         };
+         let answer = |turn: &Turn, aside: &mut Aside| match given_up.load(Ordering::Acquire) {
+             true => Ok(()),
+@@ -917,12 +1029,12 @@ impl Engine {
+                         let handing = Instant::now();
+                         let written = data.and_then(|data| match data {
+                             Data::Pooled(data) => {
+-                                let handed = hand_in(&turn, &data);
++                                let handed = hand_in(&turn, 0, &data);
+                                 shared.pieces.give(data);
+                                 handed
+                             }
+                             Data::Aside(held) => {
+-                                let handed = hand_in(&turn, held.data.read());
++                                let handed = hand_in(&turn, held.from, held.data.read());
+                                 shared.pieces.give(held.data.into_buffer());
+                                 handed
+                             }
+@@ -936,7 +1048,8 @@ impl Engine {
+                         if written.is_err() {
+                             give_up();
+                         }
+-                        if done.send(Word::Landed(written, turn.kept)).is_err() {
++                        let landed = Word::Landed(written, Reading::of(&turn));
++                        if done.send(landed).is_err() {
+                             return;
+                         }
+                         if let Some(pace) = &mut pace {
+@@ -984,14 +1097,14 @@ impl Engine {
+                                         ahead: true,
+                                         ..Turn::default()
+                                     };
+-                                    let handed = hand_in(&now, held.data.read());
++                                    let handed = hand_in(&now, held.from, held.data.read());
+                                     lanes.back(rest, held);
+                                     handed
+                                 }
+                                 Some(Asked::All(turn, held)) => {
+-                                    let handed = hand_in(&turn, held.data.read());
++                                    let handed = hand_in(&turn, held.from, held.data.read());
+                                     shared.pieces.give(held.data.into_buffer());
+-                                    let landed = Word::Landed(Ok(()), turn.kept);
++                                    let landed = Word::Landed(Ok(()), Reading::of(&turn));
+                                     if done.send(landed).is_err() {
+                                         return;
+                                     }
+@@ -999,16 +1112,21 @@ impl Engine {
+                                 }
+                                 Some(Asked::Read(turn)) => buffer().and_then(|mut data| {
+                                     let handed = answer(&turn, &mut data);
+-                                    // The rest of the piece is not read again,
+-                                    // unless much is kept already.
+-                                    let kept = (handed.is_ok() && turn.only)
++                                    // The rest of a piece all of which was read
++                                    // is not read again, unless much is kept
++                                    // already.
++                                    let kept = (handed.is_ok() && turn.only && !turn.part)
+                                         .then(|| shared.bring_kept.enter_now())
+                                         .flatten()
+                                         .and_then(|place| Some((turns().keep(piece)?, place)));
+                                     match kept {
+                                         Some((rest, place)) => {
+                                             let place = Some(place);
+-                                            let held = Held { data, place };
++                                            let held = Held {
++                                                data,
++                                                from: 0,
++                                                place,
++                                            };
+                                             lanes.arrived(rest, Ok(Data::Aside(held)));
+                                         }
+                                         None => shared.pieces.give(data.into_buffer()),
+@@ -1030,21 +1148,29 @@ impl Engine {
+             drop(done);
+             let mut issued = 0u64;
+             let mut landed = 0u64;
++            // Of what may be on its way at once.
++            let mut taken = 0u64;
+             let mut kept = 0u64;
+             let mut answered = 0u64;
+             let reads = Arc::new(Reads::default());
+             let mut window = Window::of(ahead + rest);
+             let mut failure = None;
+             loop {
++                // Each takes a buffer, however little it reads.
++                let (most, reads_most) = match behind {
++                    true => (window.now, Window::MOST),
++                    false => (BRING_IN_FLIGHT, BRING_IN_FLIGHT),
++                };
+                 while failure.is_none()
+-                    && issued - landed < if behind { window.now } else { BRING_IN_FLIGHT }
++                    && taken < most * Reading::SHARES
++                    && issued - landed < reads_most
+                 {
+                     let Some(turn) = turns().take() else {
+                         break;
+                     };
+-                    let piece = turn.piece;
+-                    let len = runs.piece_len(piece);
+-                    let spans = layout.spans(header.data_at + piece * PIECE, len);
++                    let (at, len) = reach(&turn);
++                    let spans = layout.spans(header.data_at + turn.piece * PIECE + at, len);
++                    let reading = Reading::of(&turn);
+                     if behind {
+                         let (lanes, shared) = (Arc::clone(&lanes), Arc::clone(shared));
+                         // Those who hand pieces in never wait for a buffer,
+@@ -1061,20 +1187,28 @@ impl Engine {
+                         if let [(ordinal, within, span)] = spans[..]
+                             && let Some(place) = places.get(&ordinal)
+                         {
+-                            let reads = Arc::clone(&reads);
+-                            let (of, began) = (reads.begin(), Instant::now());
++                            // How long a part takes says little.
++                            let timed = (reading == Reading::Piece)
++                                .then(|| (Arc::clone(&reads), reads.begin(), Instant::now()));
+                             place.pool.read_behind_then(
+                                 place.at + within,
+                                 span as usize,
+                                 into,
+                                 turn.ahead,
+                                 Box::new(move |read| {
+-                                    reads.end(of, began.elapsed(), len == PIECE);
++                                    if let Some((reads, of, began)) = timed {
++                                        reads.end(of, began.elapsed(), len == PIECE);
++                                    }
+                                     if read.is_err() {
+                                         shared.pieces.lost();
+                                     }
+-                                    let read =
+-                                        read.map(|data| Data::Aside(Held { data, place: None }));
++                                    let read = read.map(|data| {
++                                        Data::Aside(Held {
++                                            data,
++                                            from: at,
++                                            place: None,
++                                        })
++                                    });
+                                     lanes.arrived(turn, read.map_err(EngineError::from));
+                                 }),
+                             );
+@@ -1082,15 +1216,16 @@ impl Engine {
+                             lanes.arrived(turn, Ok(Data::Unread(into)));
+                         }
+                         issued += 1;
++                        taken += reading.shares();
+                         continue;
+                     }
+                     if let [(ordinal, within, span)] = spans[..]
+                         && let Some(place) = places.get(&ordinal)
+                     {
+                         let waited = Instant::now();
+-                        let taken = shared.pieces.take(span as usize, &stopped);
++                        let into = shared.pieces.take(span as usize, &stopped);
+                         buffers.since(waited);
+-                        let Some(into) = taken else {
++                        let Some(into) = into else {
+                             failure = Some(EngineError::Stopped);
+                             break;
+                         };
+@@ -1109,12 +1244,13 @@ impl Engine {
+                             }),
+                         );
+                         issued += 1;
++                        taken += reading.shares();
+                         continue;
+                     }
+                     let waited = Instant::now();
+-                    let taken = shared.pieces.take(len as usize, &stopped);
++                    let whole = shared.pieces.take(len as usize, &stopped);
+                     buffers.since(waited);
+-                    let Some(whole) = taken else {
++                    let Some(whole) = whole else {
+                         failure = Some(EngineError::Stopped);
+                         break;
+                     };
+@@ -1186,6 +1322,7 @@ impl Engine {
+                         offset += span as usize;
+                     }
+                     issued += 1;
++                    taken += reading.shares();
+                 }
+                 if failure.is_some() {
+                     give_up();
+@@ -1198,12 +1335,15 @@ impl Engine {
+                     }
+                 }
+                 match finished.recv() {
+-                    Ok(Word::Landed(outcome, was_kept)) => {
+-                        if was_kept {
+-                            kept += 1;
+-                        } else {
+-                            landed += 1;
+-                            window.landed(lanes.held(), &reads);
++                    Ok(Word::Landed(outcome, reading)) => {
++                        taken -= reading.shares();
++                        match reading {
++                            Reading::Kept => kept += 1,
++                            Reading::Part => landed += 1,
++                            Reading::Piece => {
++                                landed += 1;
++                                window.landed(lanes.held(), &reads);
++                            }
+                         }
+                         if let Err(error) = outcome {
+                             failure.get_or_insert(error);
+@@ -1246,6 +1386,7 @@ impl Engine {
+             yielded_ms = yielded.ms(rest),
+             behind,
+             learned,
++            in_parts = slices.is_some(),
+             asked,
+             kept,
+             // What each took from being heard of to being handed in.
+@@ -1257,6 +1398,40 @@ impl Engine {
+     }
+ }
+ 
++impl Engine {
++    /// The checksums of the slices of `layer`, by which part of a piece can be
++    /// read without the rest: none if it was saved without them, if where it
++    /// lies does not read small parts well, or if they do not read right, as
++    /// all of its pieces can be read without.
++    fn slices_of(
++        &self,
++        layer: &MemoryLayerName,
++        places: &BTreeMap<u32, PoolPlace>,
++        header: &MemoryHeader,
++    ) -> Option<Vec<u32>> {
++        let slices = header.slices?;
++        let small = |place: &PoolPlace| place.pool.reads_small_parts_well();
++        if !places.values().all(small) {
++            return None;
++        }
++        let layout = Stream {
++            segment: self.shared.segment,
++        };
++        let len = Slices::bytes(header.data_bytes) as usize;
++        let mut body = vec![0; len.next_multiple_of(BLOCK)];
++        let read = layout.read(places, slices.at, &mut body);
++        let read = read.map_err(|error| error.to_string());
++        let sums = read.and_then(|()| {
++            let sums = slices.decode(&body[..len]);
++            sums.map_err(|error| error.to_string())
++        });
++        sums.inspect_err(|error| {
++            tracing::warn!(%layer, %error, "the checksums of a layer of memory's slices do not read right: it is brought in whole pieces");
++        })
++        .ok()
++    }
++}
++
+ /// How much of a pinned layer of memory is read from the pool at once.
+ const COPIED_AT_ONCE: u64 = 16 << 20;
+ 
+diff --git a/worker/storage/src/engine/pool.rs b/worker/storage/src/engine/pool.rs
+index 3d4376fc4a91095bc06792474a2f5ab3dcf6fb31..37036b2fb2276f742590e37206c145b259aa4188 100644
+--- a/worker/storage/src/engine/pool.rs
++++ b/worker/storage/src/engine/pool.rs
+@@ -213,17 +213,41 @@ pub trait PoolIo: Send + Sync {
+     /// otherwise behind everything someone waits on. As with
+     /// [`PoolIo::read_wanted`], it need not be kept in this host's cache.
+     fn read_behind_then(&self, at: u64, len: usize, into: Aside, ahead: bool, done: AsideDone) {
+-        let mut held = into.held;
+-        held.resize(len, 0);
+-        let done: ReadDone = Box::new(move |read| {
+-            done(read.map(|held| Aside { held, from: 0, len }));
+-        });
++        let mut into = into;
++        let (held, done): (_, ReadDone) = match len * 2 <= into.held.len() {
++            // Cut to so little, the buffer would be filled up again for the
++            // next to use it: that costs more than copying the little.
++            true => (
++                vec![0; len],
++                Box::new(move |read| {
++                    done(read.map(|data| {
++                        into.room(len).copy_from_slice(&data);
++                        into
++                    }));
++                }),
++            ),
++            false => {
++                let mut held = into.held;
++                held.resize(len, 0);
++                let done = move |read: Result<Vec<u8>, PoolFailure>| {
++                    done(read.map(|held| Aside { held, from: 0, len }));
++                };
++                (held, Box::new(done))
++            }
++        };
+         match ahead {
+             true => self.read_into_then(at, held, done),
+             false => virtax_pool::in_background(|| self.read_into_then(at, held, done)),
+         }
+     }
+ 
++    /// Whether many reads of a few pages bring as much in the same time as one
++    /// read of them all does, as a disk's do: a bucket answers each only after
++    /// a while, and counts each.
++    fn reads_small_parts_well(&self) -> bool {
++        true
++    }
++
+     /// Writes `data` at `at`, holding a share of it only until the write is done.
+     fn write_bytes_then(&self, at: u64, data: Bytes, done: WriteDone) {
+         self.write_then(at, Arc::from(&data[..]), done);
+@@ -649,6 +673,10 @@ fn bucket_failure(error: virtax_bucket::BucketError) -> PoolFailure {
+ /// A pool volume in a bucket: its own writes are merged into whole pieces
+ /// and put as the engine flushes; see [`virtax_bucket`].
+ impl PoolIo for virtax_bucket::BucketPool {
++    fn reads_small_parts_well(&self) -> bool {
++        false
++    }
++
+     fn size(&self) -> u64 {
+         virtax_bucket::BucketPool::size(self)
+     }
+diff --git a/worker/storage/src/engine/turns.rs b/worker/storage/src/engine/turns.rs
+index ddf36b78af60f1260cc922ecc3d48b2d18594965..0ef32b6cc0b3f6f47fee206c58bebefb2d952d6b 100644
+--- a/worker/storage/src/engine/turns.rs
++++ b/worker/storage/src/engine/turns.rs
+@@ -25,6 +25,10 @@ pub(super) const STRETCH: u64 = virtax_host_module::STRETCH;
+ /// otherwise have all of it brought at its own expense.
+ const SOON: usize = 1024;
+ 
++/// How many parts of a piece are read one by one for machines that wait for
++/// them, before all of it is.
++const PARTS: usize = 3;
++
+ /// How long the pool's reads of whole pieces take, by how many of them were
+ /// under way as each began.
+ #[derive(Default)]
+@@ -94,7 +98,7 @@ pub(super) struct Window {
+ 
+ impl Window {
+     const LEAST: u64 = 2;
+-    const MOST: u64 = 16;
++    pub const MOST: u64 = 16;
+     const PATIENCE: u32 = 16;
+ 
+     /// For `writers` that hand pieces in.
+@@ -137,6 +141,8 @@ pub(super) struct Turn {
+     pub ahead: bool,
+     /// Whether it was read for a machine that waited for part of it.
+     pub kept: bool,
++    /// Whether no more of the piece is read than it hands in.
++    pub part: bool,
+ }
+ 
+ /// One part of a piece: where its bytes go in the machine's memory, where
+@@ -211,6 +217,8 @@ pub(super) struct Turns {
+     /// more than one stretch of them.
+     hastened: BTreeSet<u64>,
+     learned: VecDeque<(u64, Vec<u32>)>,
++    /// Whether part of a piece can be read, and checked, without the rest.
++    in_parts: bool,
+     /// How many learned stretches were taken.
+     used: usize,
+     next: u64,
+@@ -223,8 +231,9 @@ pub(super) struct Turns {
+ 
+ impl Turns {
+     /// Of a layer of `total` bytes, with the stretches in each piece that a
+-    /// machine used first, in the order it did.
+-    pub fn new(total: u64, learned: Vec<(u64, Vec<u32>)>) -> Self {
++    /// machine used first, in the order it did. With `in_parts` a turn may ask
++    /// for part of a piece to be read.
++    pub fn new(total: u64, learned: Vec<(u64, Vec<u32>)>, in_parts: bool) -> Self {
+         Self {
+             total,
+             whole: vec![false; total.div_ceil(PIECE) as usize],
+@@ -232,6 +241,7 @@ impl Turns {
+             heard: BTreeSet::new(),
+             hastened: BTreeSet::new(),
+             learned: learned.into(),
++            in_parts,
+             used: 0,
+             next: 0,
+             asked: 0,
+@@ -253,6 +263,21 @@ impl Turns {
+             only,
+             ahead,
+             kept: false,
++            part: only && self.in_parts,
++        }
++    }
++
++    /// Whether a machine that waits for `stretch` will want all of `piece`: it
++    /// waited for some of it before. Where parts can be read, only one that
++    /// reads on from there, or came back often, is worth reading all.
++    fn wants_all(&self, piece: u64, stretch: u32) -> bool {
++        let before = self.heard.range((piece, 0)..=(piece, u32::MAX));
++        match self.in_parts {
++            true => {
++                let mut before = before.map(|(_, other)| *other);
++                before.clone().count() >= PARTS || before.any(|other| other.abs_diff(stretch) == 1)
++            }
++            false => before.count() > 0,
+         }
+     }
+ 
+@@ -276,14 +301,13 @@ impl Turns {
+         if self.over || self.hastened.contains(&piece) {
+             return None;
+         }
+-        let before = self.heard.range((piece, 0)..=(piece, u32::MAX)).next();
+-        let asked_before = before.is_some();
++        let all = self.wants_all(piece, stretch);
+         if !self.heard.insert((piece, stretch)) {
+             return None;
+         }
+         self.asked += 1;
+         if let Some((mut turn, read)) = held() {
+-            if !turn.only && !asked_before {
++            if !turn.only && !all {
+                 turn.done.push(stretch);
+                 return Some(Asked::Some(stretch, turn, read));
+             }
+@@ -297,11 +321,13 @@ impl Turns {
+             return Some(Asked::All(turn, read));
+         }
+         let whole = self.whole[piece as usize];
+-        let only = !asked_before && (whole || !self.parts.contains_key(&piece));
++        let only = !all && (whole || self.in_parts || !self.parts.contains_key(&piece));
+         let mut first = vec![stretch];
+         if !only {
+             self.whole[piece as usize] = true;
+             self.hastened.insert(piece);
++        } else if self.in_parts {
++            self.parts.entry(piece).or_default().push(stretch);
+         } else if !whole {
+             // What the machine will need soon of the piece comes with it.
+             let soon = self.learned_of(piece, true);
+@@ -316,6 +342,7 @@ impl Turns {
+             only,
+             ahead: true,
+             kept: false,
++            part: only && self.in_parts,
+         }))
+     }
+ 
+@@ -360,10 +387,16 @@ impl Turns {
+                 continue;
+             }
+             let soon = self.used < SOON;
+-            self.used += first.len();
+             // Little of it was used: that little is handed in now, and the
+             // rest of it in its turn.
+             let little = first.len() as u64 * STRETCH * 2 < PIECE.min(self.total - piece * PIECE);
++            if soon && little && self.in_parts {
++                let others = apart(&mut first);
++                if !others.is_empty() {
++                    self.learned.push_front((piece, others));
++                }
++            }
++            self.used += first.len();
+             return Some(self.turn(piece, first, soon && little, soon));
+         }
+         while self.next < self.whole.len() as u64 {
+@@ -382,6 +415,28 @@ impl Turns {
+     }
+ }
+ 
++/// Leaves in `stretches`, in their order, those that lie together with the
++/// first, so that one read brings them and little else; answers the others.
++fn apart(stretches: &mut Vec<u32>) -> Vec<u32> {
++    let (mut least, mut most) = (stretches[0], stretches[0]);
++    let mut sorted = stretches.clone();
++    sorted.sort_unstable();
++    let at = sorted.partition_point(|stretch| *stretch < least);
++    for next in &sorted[at..] {
++        if next - most <= 2 {
++            most = *next;
++        }
++    }
++    for next in sorted[..at].iter().rev() {
++        if least - next <= 2 {
++            least = *next;
++        }
++    }
++    let together = |stretch: &mut u32| (least..=most).contains(stretch);
++    let kept: Vec<u32> = stretches.extract_if(.., together).collect();
++    std::mem::replace(stretches, kept)
++}
++
+ /// A piece as it was read, for a thread that hands it in.
+ pub(super) struct Read {
+     pub turn: Turn,
+@@ -396,10 +451,11 @@ pub(super) enum Data {
+     Unread(Aside),
+ }
+ 
+-/// A piece in one of the engine's buffers, and its place among the few that
+-/// are kept, if it is one of those.
++/// A piece in one of the engine's buffers, or part of it from byte `from` on,
++/// and its place among the few that are kept, if it is one of those.
+ pub(super) struct Held {
+     pub data: Aside,
++    pub from: u64,
+     #[expect(dead_code, reason = "it is left as this is dropped")]
+     pub place: Option<OneOfFew>,
+ }
+@@ -530,6 +586,54 @@ mod tests {
+         vec![(piece * PIECE, 0, PIECE as usize)]
+     }
+ 
++    #[test]
++    fn what_lies_together_is_read_together_and_apart_from_what_does_not() {
++        let mut learned = vec![7, 2, 5, 12, 6, 3];
++        assert_eq!(apart(&mut learned), [12]);
++        assert_eq!(learned, [7, 2, 5, 6, 3]);
++        assert_eq!(apart(&mut learned), [0; 0]);
++        let mut learned = vec![9, 1, 0, 14];
++        assert_eq!(apart(&mut learned), [1, 0, 14]);
++        assert_eq!(learned, [9]);
++    }
++
++    #[test]
++    fn where_parts_can_be_read_no_more_is_read_than_is_handed_in() {
++        let learned = vec![
++            (2, vec![stretch(2, 9), stretch(2, 1), stretch(2, 0)]),
++            (1, (0..SHARE - 2).map(|at| stretch(1, at)).collect()),
++        ];
++        let mut turns = Turns::new(4 * PIECE, learned, true);
++        // A machine waits for one that was learned: the others keep their turn.
++        let asked = ask(&mut turns, 2, stretch(2, 1)).expect("not here yet");
++        assert_eq!((&asked.first[..], asked.part), (&[stretch(2, 1)][..], true));
++        for first in [vec![stretch(2, 9)], vec![stretch(2, 0)]] {
++            let turn = turns.take().expect("it was learned");
++            assert_eq!((turn.first, turn.only, turn.part), (first, true, true));
++        }
++        // Most of a piece is read as all of it.
++        let most = turns.take().expect("it was learned");
++        assert_eq!((most.piece, most.only, most.part), (1, false, false));
++        // One that comes back here and there gets parts, and all of it once it
++        // reads on or was back often.
++        for at in [4, 12] {
++            let asked = ask(&mut turns, 3, stretch(3, at)).expect("not here yet");
++            assert_eq!((asked.first, asked.part), (vec![stretch(3, at)], true));
++        }
++        let on = ask(&mut turns, 3, stretch(3, 13)).expect("not here yet");
++        assert_eq!((on.only, on.part), (false, false));
++        assert!(ask(&mut turns, 3, stretch(3, 8)).is_none(), "it comes");
++        for (nth, at) in [0, 2, 4, 6].into_iter().enumerate() {
++            let asked = ask(&mut turns, 0, stretch(0, at)).expect("not here yet");
++            assert_eq!(asked.part, nth < PARTS, "{nth}");
++        }
++        // What is left: piece 2, without its parts.
++        let rest = turns.take().expect("it is not whole");
++        assert_eq!((rest.piece, rest.only, rest.part), (2, false, false));
++        assert_eq!(rest.done, [1, 9, 0].map(|at| stretch(2, at)));
++        assert!(turns.take().is_none());
++    }
++
+     #[test]
+     fn what_was_learned_comes_first_then_the_rest_and_what_is_asked_for_at_once() {
+         let few = vec![stretch(5, 3), stretch(5, 1)];
+@@ -543,6 +647,7 @@ mod tests {
+                 (4, vec![stretch(4, 4)]),
+                 (7, vec![stretch(7, 0)]),
+             ],
++            false,
+         );
+         for (piece, at) in [(6, 2), (4, 4)] {
+             let asked = ask(&mut turns, piece, stretch(piece, at)).expect("not here yet");
+@@ -600,7 +705,7 @@ mod tests {
+ 
+     #[test]
+     fn no_turn_is_taken_once_a_bring_ends() {
+-        let mut turns = Turns::new(4 * PIECE, vec![(1, vec![stretch(1, 0)])]);
++        let mut turns = Turns::new(4 * PIECE, vec![(1, vec![stretch(1, 0)])], false);
+         turns.end();
+         assert_eq!(turns.take(), None);
+         assert_eq!(ask(&mut turns, 2, stretch(2, 0)), None);
+@@ -609,7 +714,7 @@ mod tests {
+ 
+     #[test]
+     fn what_was_read_for_a_machine_is_kept_and_not_read_again() {
+-        let mut turns = Turns::new(3 * PIECE, Vec::new());
++        let mut turns = Turns::new(3 * PIECE, Vec::new(), false);
+         ask(&mut turns, 1, stretch(1, 4)).expect("not here yet");
+         let rest = turns.keep(1).expect("nobody else brings it");
+         assert_eq!((rest.only, rest.ahead, rest.kept), (false, false, true));
+@@ -621,7 +726,11 @@ mod tests {
+         let lanes = Lanes::default();
+         let read = || {
+             let data = Aside::new(Vec::new());
+-            Ok(Data::Aside(Held { data, place: None }))
++            Ok(Data::Aside(Held {
++                data,
++                from: 0,
++                place: None,
++            }))
+         };
+         lanes.arrived(rest, read());
+         assert_eq!(lanes.held(), 0, "kept ones do not count");
+@@ -653,10 +762,11 @@ mod tests {
+ 
+     #[test]
+     fn of_what_was_read_ahead_only_the_stretch_first_asked_for_is_handed_in_at_once() {
+-        let mut turns = Turns::new(2 * PIECE, Vec::new());
++        let mut turns = Turns::new(2 * PIECE, Vec::new(), false);
+         let lanes = Lanes::default();
+         let turn = turns.take().expect("the first piece");
+         let held = |place| Held {
++            from: 0,
+             data: Aside::new(Vec::new()),
+             place,
+         };
+@@ -680,7 +790,14 @@ mod tests {
+             ..Turn::default()
+         };
+         let data = Aside::new(Vec::new());
+-        lanes.arrived(soon, Ok(Data::Aside(Held { data, place: None })));
++        lanes.arrived(
++            soon,
++            Ok(Data::Aside(Held {
++                data,
++                from: 0,
++                place: None,
++            })),
++        );
+         let two = stretch(1, 2);
+         let Some(Asked::Some(_, rest, held)) = turns.ask(1, two, || lanes.claim(1, two)) else {
+             panic!("it was read already");
+@@ -699,7 +816,7 @@ mod tests {
+             .collect();
+         let last = 3 + SOON as u64 - 1;
+         let learned = [vec![(1, soon.clone())], many].concat();
+-        let mut turns = Turns::new((last + 1) * PIECE, learned);
++        let mut turns = Turns::new((last + 1) * PIECE, learned, false);
+         let asked = ask(&mut turns, 1, stretch(1, 9)).expect("not here yet");
+         assert_eq!(asked.first, [vec![stretch(1, 9)], soon].concat());
+         let rest = turns.keep(1).expect("nobody else brings it");
+@@ -766,7 +883,7 @@ mod tests {
+     fn what_was_used_later_comes_before_the_rest_but_not_ahead_of_machines() {
+         let pieces = SOON as u64 + 2;
+         let learned = (1..pieces).map(|piece| (piece, vec![stretch(piece, 0)]));
+-        let mut turns = Turns::new(pieces * PIECE, learned.collect());
++        let mut turns = Turns::new(pieces * PIECE, learned.collect(), false);
+         for piece in 1..=SOON as u64 {
+             let turn = turns.take().expect("some was learned");
+             assert_eq!((turn.piece, turn.only, turn.ahead), (piece, true, true));
+@@ -782,6 +899,7 @@ mod tests {
+     #[test]
+     fn a_piece_is_handed_in_from_what_is_waited_for_on_and_each_byte_once() {
+         let turn = Turn {
++            part: false,
+             piece: 2,
+             first: vec![stretch(2, 9), stretch(2, 4)],
+             done: vec![stretch(2, 5), stretch(2, 0)],
+@@ -828,7 +946,7 @@ mod tests {
+     #[test]
+     fn what_was_learned_and_is_waited_for_is_not_left_out() {
+         let learned = vec![stretch(2, 3), stretch(2, 4)];
+-        let mut turns = Turns::new(4 * PIECE, vec![(2, learned)]);
++        let mut turns = Turns::new(4 * PIECE, vec![(2, learned)], false);
+         turns.take().expect("some was learned");
+         let asked = ask(&mut turns, 2, stretch(2, 4)).expect("handed in ahead");
+         assert!(!asked.only && asked.done.is_empty(), "all of the piece");
+diff --git a/worker/storage/tests/engine/arriving.rs b/worker/storage/tests/engine/arriving.rs
+index bbcfdb44bd837ccb0e049881eba568f243dd97d4..d7877d21f5e9f14ba0b1963a74653e3fc9958c6b 100644
+--- a/worker/storage/tests/engine/arriving.rs
++++ b/worker/storage/tests/engine/arriving.rs
+@@ -164,7 +164,8 @@ fn whole(sink: &Running, pages: &[Pages], memory: &[u8]) {
+         );
+     }
+     let written = sink.written.lock().expect("sink");
+-    // What was asked for may come twice: the module keeps what came first.
++    // What was asked for may come by itself, with all of its piece as more of
++    // that was asked for, and in its turn: the module keeps what came first.
+     let mut lies: BTreeMap<u64, u32> = BTreeMap::new();
+     for (from, len) in written.iter() {
+         for page in (*from..from + len).step_by(4096) {
+@@ -176,7 +177,7 @@ fn whole(sink: &Running, pages: &[Pages], memory: &[u8]) {
+     let asked = *sink.asked_for.lock().expect("sink");
+     let twice = lies.values().filter(|times| **times > 1).count();
+     assert!(
+-        twice <= asked * 16 && lies.values().all(|times| *times <= 2),
++        twice <= asked * 16 && lies.values().all(|times| *times <= 3),
+         "{twice} pages were written twice, for {asked} asked for"
+     );
+ }
+@@ -246,8 +247,22 @@ fn a_bring_machines_run_on_that_fails_ends_and_never_finishes_its_layer() {
+     assert!(!sink.finished.load(Ordering::SeqCst));
+ }
+ 
+-/// Whatever way a page comes, its piece's checksum is looked at first: a
+-/// machine that waits gets nothing rather than wrong memory.
++/// Damages one byte of the page of `memory` at `at` where it lies in the
++/// pool.
++fn damaged(place: &Place, memory: &[u8], at: usize) {
++    let path = place.dir.path().join("pool");
++    let mut pool = std::fs::read(&path).expect("the pool");
++    let page = &memory[at..at + 4096];
++    let lies = (0..pool.len())
++        .step_by(4096)
++        .find(|lies| &pool[*lies..lies + 4096] == page)
++        .expect("the page lies in the pool");
++    pool[lies + 7] ^= 1;
++    std::fs::write(&path, &pool).expect("damaged");
++}
++
++/// Whatever way a page comes, the checksum of what was read is looked at
++/// first: a machine that waits gets nothing rather than wrong memory.
+ #[test]
+ fn what_a_machine_waits_for_is_never_handed_in_wrong() {
+     let place = Place::small();
+@@ -255,16 +270,8 @@ fn what_a_machine_waits_for_is_never_handed_in_wrong() {
+     let memory = pattern(66, size as usize);
+     let layer = saved(&place, "point-damaged", &[run(0, size)], &memory);
+     let asked = 40 * MIB as usize + 5 * 4096;
+-    let path = place.dir.path().join("pool");
+-    let mut pool = std::fs::read(&path).expect("the pool");
+-    let page = &memory[asked..asked + 4096];
+-    let at = (0..pool.len())
+-        .step_by(4096)
+-        .find(|at| &pool[*at..at + 4096] == page)
+-        .expect("the page lies in the pool");
+-    // Another page of the same piece than the one waited for.
+-    pool[at + 300 * 512] ^= 1;
+-    std::fs::write(&path, &pool).expect("damaged");
++    // Another page than the one waited for, read with it.
++    damaged(&place, &memory, asked + 4096);
+     let sink = Running::asking(size, &[asked as u64]);
+     let brought = place
+         .worker_with("worker-1", place.base() as Arc<dyn PoolIo>, 32)
+@@ -282,6 +289,84 @@ fn what_a_machine_waits_for_is_never_handed_in_wrong() {
+     );
+ }
+ 
++/// What was read right of a damaged piece may be handed in, and nothing of
++/// what was not.
++#[test]
++fn a_piece_damaged_elsewhere_than_where_a_machine_waits_is_never_handed_in_wrong() {
++    let place = Place::small();
++    let size = 48 * MIB;
++    let memory = pattern(70, size as usize);
++    let layer = saved(&place, "point-damaged-beside", &[run(0, size)], &memory);
++    let (asked, wrong) = (40 * MIB + 5 * 4096, 40 * MIB + 130 * 4096);
++    damaged(&place, &memory, wrong as usize);
++    let sink = Running::asking(size, &[asked]);
++    let brought = place
++        .worker_with("worker-1", place.base() as Arc<dyn PoolIo>, 32)
++        .bring_memory_early(&layer, &sink, &[]);
++    assert!(
++        matches!(brought, Err(EngineError::Corrupt(..))),
++        "{brought:?}"
++    );
++    let written = sink.written.lock().expect("sink");
++    let mut written = written.iter().map(|(from, len)| *from..from + len);
++    assert!(
++        !written.any(|range| range.contains(&wrong)),
++        "the damaged page is not handed in"
++    );
++}
++
++/// The checksums of the small parts are more than a layer needs: without
++/// them, or with some of them wrong, it comes whole in its pieces.
++#[test]
++fn a_layer_whose_small_parts_cannot_be_checked_is_brought_whole_all_the_same() {
++    let place = Place::small();
++    let size = 24 * MIB;
++    let memory = pattern(71, size as usize);
++    let layer = saved(&place, "point-unsliced", &[run(0, size)], &memory);
++    // They lie behind the last page.
++    let path = place.dir.path().join("pool");
++    let mut pool = std::fs::read(&path).expect("the pool");
++    let last = &memory[memory.len() - 4096..];
++    let lies = (0..pool.len())
++        .step_by(4096)
++        .find(|lies| &pool[*lies..lies + 4096] == last)
++        .expect("the last page lies in the pool");
++    let first = u32::from_le_bytes(pool[lies + 4096..][..4].try_into().expect("four bytes"));
++    assert_eq!(first, crc32c::crc32c(&memory[..16 << 10]));
++    pool[lies + 4096] ^= 1;
++    std::fs::write(&path, &pool).expect("damaged");
++    let sink = Running::asking(size, &[20 * MIB]);
++    place
++        .worker_with("worker-1", place.base() as Arc<dyn PoolIo>, 32)
++        .bring_memory_early(&layer, &sink, &[(9 * MIB / (64 << 10)) as u32])
++        .expect("bring");
++    whole(&sink, &[run(0, size)], &memory);
++}
++
++/// A pool with room for a layer's data and nothing more takes the layer as it
++/// did before: the checksums of its small parts are left out.
++#[test]
++fn a_layer_that_just_fits_the_pool_is_saved_without_the_checksums_of_its_small_parts() {
++    for (segments, small) in [(3, false), (4, true)] {
++        let place = Place::new(segments * 4 * MIB, 4 * MIB, 2 * MIB);
++        // Each segment begins with a page of its own, and the layer with two.
++        let size = 3 * (4 * MIB - 4096) - 2 * 4096;
++        let memory = pattern(73, size as usize);
++        let layer = saved(&place, "point-fits", &[run(0, size)], &memory);
++        let pool = Counting::of(&place, true);
++        let asked = 8 * MIB + 70 * 4096;
++        let sink = Running::asking(size, &[asked]);
++        place
++            .worker_with("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>, 32)
++            .bring_memory_early(&layer, &sink, &[])
++            .expect("bring");
++        whole(&sink, &[run(0, size)], &memory);
++        let reads = pool.reads.lock().expect("pool");
++        let parts = reads.values().filter(|(_, len)| *len == 64 << 10).count();
++        assert_eq!(parts, usize::from(small), "{segments} segments: {reads:?}");
++    }
++}
++
+ /// A machine that goes through its memory asks for one page after the other.
+ #[test]
+ fn a_machine_that_waits_for_one_page_after_the_other_gets_each_byte_once() {
+@@ -365,13 +450,26 @@ fn what_a_machine_waits_for_does_not_wait_for_reads_behind_it() {
+ /// volume over a network.
+ struct Counting {
+     inner: Arc<dyn PoolIo>,
+-    reads: Mutex<BTreeMap<u64, u32>>,
++    /// How often, by where, and the bytes of the longest.
++    reads: Mutex<BTreeMap<u64, (u32, usize)>>,
++    small: bool,
+ }
+ 
+ impl Counting {
+-    fn count(&self, at: u64) {
++    fn of(place: &Place, small: bool) -> Arc<Self> {
++        Arc::new(Self {
++            inner: place.base() as Arc<dyn PoolIo>,
++            reads: Mutex::default(),
++            small,
++        })
++    }
++
++    fn count(&self, at: u64, len: usize) {
+         std::thread::sleep(Duration::from_millis(3));
+-        *self.reads.lock().expect("pool").entry(at).or_default() += 1;
++        let mut reads = self.reads.lock().expect("pool");
++        let (times, longest) = reads.entry(at).or_default();
++        *times += 1;
++        *longest = len.max(*longest);
+     }
+ }
+ 
+@@ -381,14 +479,18 @@ impl Through for Counting {
+     }
+ 
+     fn read_wanted(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+-        self.count(at);
++        self.count(at, into.len());
+         self.inner.read_wanted(at, into)
+     }
+ 
+     fn read_behind_then(&self, at: u64, len: usize, into: Aside, ahead: bool, done: AsideDone) {
+-        self.count(at);
++        self.count(at, len);
+         self.inner.read_behind_then(at, len, into, ahead, done);
+     }
++
++    fn reads_small_parts_well(&self) -> bool {
++        self.small
++    }
+ }
+ 
+ through!(Counting);
+@@ -400,10 +502,7 @@ fn what_was_read_for_a_machine_is_not_read_again_for_the_rest() {
+     let size = 48 * MIB;
+     let memory = pattern(69, size as usize);
+     let layer = saved(&place, "point-counted", &[run(0, size)], &memory);
+-    let pool = Arc::new(Counting {
+-        inner: place.base() as Arc<dyn PoolIo>,
+-        reads: Mutex::new(BTreeMap::new()),
+-    });
++    let pool = Counting::of(&place, false);
+     let asks: Vec<u64> = (0..6).map(|nth| (40 + nth) * MIB + 7 * 4096).collect();
+     let sink = Running::asking(size, &asks);
+     place
+@@ -412,10 +511,39 @@ fn what_was_read_for_a_machine_is_not_read_again_for_the_rest() {
+         .expect("bring");
+     whole(&sink, &[run(0, size)], &memory);
+     let reads = pool.reads.lock().expect("pool");
+-    let more: Vec<_> = reads.iter().filter(|(_, times)| **times > 1).collect();
++    let more: Vec<_> = reads.iter().filter(|(_, (times, _))| *times > 1).collect();
+     assert!(more.is_empty(), "read more than once: {more:?}");
+ }
+ 
++/// A stretch in each piece was used, and a machine waits for one in some of
++/// them: what is read for those is little more than them.
++#[test]
++fn little_more_than_what_a_machine_needs_is_read_for_it() {
++    let place = Place::small();
++    let size = 48 * MIB;
++    let memory = pattern(72, size as usize);
++    // So that no stretch begins where a slice does.
++    let pages = [run(0, 3 * 4096), run(MIB, size - MIB)];
++    let layer = saved(&place, "point-parts", &pages, &memory);
++    let pool = Counting::of(&place, true);
++    let asks: Vec<u64> = (0..6).map(|nth| (40 + nth) * MIB + 71 * 4096).collect();
++    let sink = Running::asking(size, &asks);
++    let learned: Vec<u32> = (1..48).map(|piece| piece * 16 + 9).collect();
++    place
++        .worker_with("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>, 64)
++        .bring_memory_early(&layer, &sink, &learned)
++        .expect("bring");
++    whole(&sink, &pages, &memory);
++    let reads = pool.reads.lock().expect("pool");
++    // Less than a stretch is what a piece has in another segment.
++    let lens = reads.values().map(|(times, longest)| (*times, *longest));
++    let lens = lens.filter(|(_, len)| *len >= 64 << 10);
++    let (small, large): (Vec<_>, Vec<_>) = lens.partition(|(_, len)| *len <= 96 << 10);
++    let times = |reads: &[(u32, usize)]| reads.iter().map(|(times, _)| *times).sum::<u32>();
++    assert!((53..=56).contains(&times(&small)), "{small:?}");
++    assert_eq!(times(&large), 47, "each long piece once: {large:?}");
++}
++
+ #[test]
+ fn what_a_machine_used_first_comes_next_and_all_of_it_comes_once() {
+     let place = Place::small();
+diff --git a/worker/storage/tests/engine/through.rs b/worker/storage/tests/engine/through.rs
+index b14ccb712740e58f04f776241c3140cfb27dc086..f7e022e292a5c21896db2a599030f1ccf4e5b34e 100644
+--- a/worker/storage/tests/engine/through.rs
++++ b/worker/storage/tests/engine/through.rs
+@@ -57,6 +57,10 @@ pub trait Through: Send + Sync {
+         self.inner().reads_given_back_empty()
+     }
+ 
++    fn reads_small_parts_well(&self) -> bool {
++        self.inner().reads_small_parts_well()
++    }
++
+     fn bucket_counts(&self) -> Option<virtax_storage::bucket::BucketCounts> {
+         self.inner().bucket_counts()
+     }
+@@ -190,6 +194,10 @@ macro_rules! through {
+                 crate::through::Through::reads_given_back_empty(self)
+             }
+ 
++            fn reads_small_parts_well(&self) -> bool {
++                crate::through::Through::reads_small_parts_well(self)
++            }
++
+             fn bucket_counts(&self) -> Option<virtax_storage::bucket::BucketCounts> {
+                 crate::through::Through::bucket_counts(self)
+             }
