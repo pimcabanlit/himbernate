@@ -1,0 +1,18 @@
+# virtax cluster secrets
+.virtax-state/
+.virtax-env
+cluster.toml
+
+# Other secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local clutter
+node_modules/
+__pycache__/
+.venv/
+.DS_Store
+*.log
