@@ -1,0 +1,1081 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 21:33:12 +0000
+Subject: [PATCH] Read what a machine waits for once, and little ahead of it on
+ a slow pool
+
+A page a machine waits for costs the read of its whole piece, for the
+checksum. Only the 64 KiB around it was handed in and the rest dropped, to be
+read again in its turn: on a pool of 200 MB/s that was most of what stood
+between a woken machine and its next answers. The rest now goes to the threads
+that hand in the rest, and comes at once if the machine asks for more of it.
+
+And up to 16 pieces were read ahead whenever those threads had nothing to do.
+On such a pool that makes nothing quicker, only every page a machine waits for
+stand behind 16 others. How long reads stand in line there, over the quickest,
+now bounds how many are under way.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ worker/storage/src/engine/memory.rs     | 124 +++++--
+ worker/storage/src/engine/pace.rs       |  27 +-
+ worker/storage/src/engine/pieces.rs     |   5 +
+ worker/storage/src/engine/shared.rs     |  10 +-
+ worker/storage/src/engine/turns.rs      | 427 +++++++++++++++++++++---
+ worker/storage/tests/engine/arriving.rs |  57 +++-
+ 6 files changed, 563 insertions(+), 87 deletions(-)
+
+diff --git a/worker/storage/src/engine/memory.rs b/worker/storage/src/engine/memory.rs
+index dd8d39c08d32362f7543d483e92fc34c1de027ad..d941782fde8e632dd44a0f494ff7f1ee924af8b4 100644
+--- a/worker/storage/src/engine/memory.rs
++++ b/worker/storage/src/engine/memory.rs
+@@ -19,7 +19,7 @@ use super::pin::Said;
+ use super::place::{PoolPlace, Stream, flush_all};
+ use super::pool::{Aside, FilePool, PoolIo};
+ use super::store::escaped;
+-use super::turns::{Data, Lanes, Read, STRETCH, Turn, Turns, Window};
++use super::turns::{Asked, Data, Held, Lanes, Read, Reads, STRETCH, Turn, Turns, Window};
+ use super::{EngineError, PageSink, PageSource};
+ 
+ const IN_FLIGHT: usize = 16;
+@@ -212,7 +212,8 @@ impl Runs {
+ 
+ /// What a bring hears as it goes on.
+ enum Word {
+-    Landed(Result<(), EngineError>),
++    /// A turn is over; whether one of [`Turns::keep`].
++    Landed(Result<(), EngineError>, bool),
+     /// A turn taken because a machine waited is over.
+     Answered(Result<(), EngineError>),
+ }
+@@ -878,15 +879,13 @@ impl Engine {
+             }
+             hand_in(turn, data)
+         };
+-        let answer = |turn: &Turn| {
+-            if given_up.load(Ordering::Acquire) {
+-                return Ok(());
+-            }
+-            let buffer = shared.pieces.take(Aside::whole_piece(), &stopped);
+-            let mut aside = Aside::new(buffer.ok_or(EngineError::Stopped)?);
+-            let handed = answer_into(turn, &mut aside);
+-            shared.pieces.give(aside.into_buffer());
+-            handed
++        let answer = |turn: &Turn, aside: &mut Aside| match given_up.load(Ordering::Acquire) {
++            true => Ok(()),
++            false => answer_into(turn, aside),
++        };
++        let buffer = || {
++            let taken = shared.pieces.take(Aside::whole_piece(), &stopped);
++            taken.map(Aside::new).ok_or(EngineError::Stopped)
+         };
+         // Nothing more is read or written: what was issued ends soon, and the
+         // layer is ordered again.
+@@ -895,6 +894,7 @@ impl Engine {
+             turns().end();
+         };
+         let (hand_in, answer, turns, give_up) = (&hand_in, &answer, &turns, &give_up);
++        let buffer = &buffer;
+         let brought = thread::scope(|scope| {
+             // However this ends, those who wait for pieces do.
+             let ended = DropGuard::new(Arc::clone(&lanes), |lanes| {
+@@ -921,18 +921,22 @@ impl Engine {
+                                 shared.pieces.give(data);
+                                 handed
+                             }
+-                            Data::Aside(data) => {
+-                                let handed = hand_in(&turn, data.read());
++                            Data::Aside(held) => {
++                                let handed = hand_in(&turn, held.data.read());
++                                shared.pieces.give(held.data.into_buffer());
++                                handed
++                            }
++                            Data::Unread(mut data) => {
++                                let handed = answer(&turn, &mut data);
+                                 shared.pieces.give(data.into_buffer());
+                                 handed
+                             }
+-                            Data::Unread => answer(&turn),
+                         });
+                         module.since(handing);
+                         if written.is_err() {
+                             give_up();
+                         }
+-                        if done.send(Word::Landed(written)).is_err() {
++                        if done.send(Word::Landed(written, turn.kept)).is_err() {
+                             return;
+                         }
+                         if let Some(pace) = &mut pace {
+@@ -947,6 +951,7 @@ impl Engine {
+             }
+             for _ in 0..if behind { BRING_HEARERS } else { 0 } {
+                 let done = done.clone();
++                let lanes = &lanes;
+                 scope.spawn(move || {
+                     while !over.load(Ordering::Acquire) {
+                         let wanted = match sink.wanted() {
+@@ -966,11 +971,51 @@ impl Engine {
+                                 continue;
+                             };
+                             // Not held while it is read.
+-                            let turn = turns().ask(piece, (at / STRETCH) as u32);
+-                            let Some(turn) = turn else {
+-                                continue;
++                            let stretch = (at / STRETCH) as u32;
++                            let asked =
++                                turns().ask(piece, stretch, || lanes.claim(piece, stretch));
++                            let answered = match asked {
++                                None => continue,
++                                Some(Asked::Some(stretch, rest, held)) => {
++                                    let now = Turn {
++                                        piece,
++                                        first: vec![stretch],
++                                        only: true,
++                                        ahead: true,
++                                        ..Turn::default()
++                                    };
++                                    let handed = hand_in(&now, held.data.read());
++                                    lanes.back(rest, held);
++                                    handed
++                                }
++                                Some(Asked::All(turn, held)) => {
++                                    let handed = hand_in(&turn, held.data.read());
++                                    shared.pieces.give(held.data.into_buffer());
++                                    let landed = Word::Landed(Ok(()), turn.kept);
++                                    if done.send(landed).is_err() {
++                                        return;
++                                    }
++                                    handed
++                                }
++                                Some(Asked::Read(turn)) => buffer().and_then(|mut data| {
++                                    let handed = answer(&turn, &mut data);
++                                    // The rest of the piece is not read again,
++                                    // unless much is kept already.
++                                    let kept = (handed.is_ok() && turn.only)
++                                        .then(|| shared.bring_kept.enter_now())
++                                        .flatten()
++                                        .and_then(|place| Some((turns().keep(piece)?, place)));
++                                    match kept {
++                                        Some((rest, place)) => {
++                                            let place = Some(place);
++                                            let held = Held { data, place };
++                                            lanes.arrived(rest, Ok(Data::Aside(held)));
++                                        }
++                                        None => shared.pieces.give(data.into_buffer()),
++                                    }
++                                    handed
++                                }),
+                             };
+-                            let answered = answer(&turn);
+                             answering.since(heard);
+                             if answered.is_err() {
+                                 give_up();
+@@ -985,7 +1030,9 @@ impl Engine {
+             drop(done);
+             let mut issued = 0u64;
+             let mut landed = 0u64;
++            let mut kept = 0u64;
+             let mut answered = 0u64;
++            let reads = Arc::new(Reads::default());
+             let mut window = Window::of(ahead + rest);
+             let mut failure = None;
+             loop {
+@@ -1000,31 +1047,39 @@ impl Engine {
+                     let spans = layout.spans(header.data_at + piece * PIECE, len);
+                     if behind {
+                         let (lanes, shared) = (Arc::clone(&lanes), Arc::clone(shared));
++                        // Those who hand pieces in never wait for a buffer,
++                        // which only they give back.
++                        let into = match buffer() {
++                            Ok(into) => into,
++                            Err(error) => {
++                                failure = Some(error);
++                                break;
++                            }
++                        };
+                         // One that lies in two segments, as few do, is read by
+                         // who hands it in.
+                         if let [(ordinal, within, span)] = spans[..]
+                             && let Some(place) = places.get(&ordinal)
+                         {
+-                            let taken = shared.pieces.take(Aside::whole_piece(), &stopped);
+-                            let Some(into) = taken.map(Aside::new) else {
+-                                failure = Some(EngineError::Stopped);
+-                                break;
+-                            };
++                            let reads = Arc::clone(&reads);
++                            let (of, began) = (reads.begin(), Instant::now());
+                             place.pool.read_behind_then(
+                                 place.at + within,
+                                 span as usize,
+                                 into,
+                                 turn.ahead,
+                                 Box::new(move |read| {
++                                    reads.end(of, began.elapsed(), len == PIECE);
+                                     if read.is_err() {
+                                         shared.pieces.lost();
+                                     }
+-                                    let read = read.map(Data::Aside);
++                                    let read =
++                                        read.map(|data| Data::Aside(Held { data, place: None }));
+                                     lanes.arrived(turn, read.map_err(EngineError::from));
+                                 }),
+                             );
+                         } else {
+-                            lanes.arrived(turn, Ok(Data::Unread));
++                            lanes.arrived(turn, Ok(Data::Unread(into)));
+                         }
+                         issued += 1;
+                         continue;
+@@ -1137,15 +1192,19 @@ impl Engine {
+                 }
+                 if landed == issued {
+                     let mut turns = turns();
+-                    if answered == turns.asked {
++                    if answered == turns.asked && kept == turns.kept {
+                         turns.end();
+                         break;
+                     }
+                 }
+                 match finished.recv() {
+-                    Ok(Word::Landed(outcome)) => {
+-                        landed += 1;
+-                        window.landed(lanes.held());
++                    Ok(Word::Landed(outcome, was_kept)) => {
++                        if was_kept {
++                            kept += 1;
++                        } else {
++                            landed += 1;
++                            window.landed(lanes.held(), &reads);
++                        }
+                         if let Err(error) = outcome {
+                             failure.get_or_insert(error);
+                         }
+@@ -1173,9 +1232,9 @@ impl Engine {
+                 what: format!("finishing layer of memory {layer}"),
+                 source,
+             })?;
+-            Ok((finishing.elapsed(), answered))
++            Ok((finishing.elapsed(), answered, kept))
+         });
+-        let (finishing, asked) = brought?;
++        let (finishing, asked, kept) = brought?;
+         tracing::info!(
+             %layer,
+             bytes = runs.total,
+@@ -1188,6 +1247,7 @@ impl Engine {
+             behind,
+             learned,
+             asked,
++            kept,
+             // What each took from being heard of to being handed in.
+             asked_us = answering.ms(1) * 1000 / asked.max(1),
+             from,
+diff --git a/worker/storage/src/engine/pace.rs b/worker/storage/src/engine/pace.rs
+index 19e86445b127cf17634169832e07a33c98d51fc8..d8158ba76d3f0203387ffb970ed4becb75268b36 100644
+--- a/worker/storage/src/engine/pace.rs
++++ b/worker/storage/src/engine/pace.rs
+@@ -10,7 +10,7 @@
+ 
+ use std::fs::File;
+ use std::os::unix::fs::FileExt;
+-use std::sync::{Condvar, Mutex, PoisonError};
++use std::sync::{Arc, Condvar, Mutex, PoisonError};
+ use std::time::Duration;
+ 
+ /// How many times as long as it stood in line a thread stays away: it takes
+@@ -23,7 +23,8 @@ const LONGEST: Duration = Duration::from_millis(10);
+ /// for a moment on a free processor too.
+ const NOTHING: Duration = Duration::from_micros(100);
+ 
+-/// How many threads of all layers together hand in the rest at a time.
++/// A few places all layers share: of the threads that hand in the rest at a
++/// time, or of the buffers kept for them.
+ pub(super) struct Few {
+     free: Mutex<usize>,
+     left: Condvar,
+@@ -43,19 +44,26 @@ impl Few {
+ 
+     /// Waits for a place, held until what is returned is dropped. Whoever
+     /// holds one must wait for nothing another who wants one may hold.
+-    pub fn enter(&self) -> OneOfFew<'_> {
++    pub fn enter(self: &Arc<Self>) -> OneOfFew {
+         let mut free = self
+             .left
+             .wait_while(self.free(), |free| *free == 0)
+             .unwrap_or_else(PoisonError::into_inner);
+         *free -= 1;
+-        OneOfFew(self)
++        OneOfFew(Arc::clone(self))
++    }
++
++    /// A place if one is free.
++    pub fn enter_now(self: &Arc<Self>) -> Option<OneOfFew> {
++        let mut free = self.free();
++        *free = free.checked_sub(1)?;
++        Some(OneOfFew(Arc::clone(self)))
+     }
+ }
+ 
+-pub(super) struct OneOfFew<'a>(&'a Few);
++pub(super) struct OneOfFew(Arc<Few>);
+ 
+-impl Drop for OneOfFew<'_> {
++impl Drop for OneOfFew {
+     fn drop(&mut self) {
+         *self.0.free() += 1;
+         self.0.left.notify_one();
+@@ -163,7 +171,7 @@ mod tests {
+     #[test]
+     fn no_more_than_a_few_hand_in_at_a_time_and_each_leaves_its_place() {
+         use std::sync::atomic::{AtomicUsize, Ordering};
+-        let few = Few::of(2);
++        let few = Arc::new(Few::of(2));
+         let (inside, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+         std::thread::scope(|scope| {
+             for _ in 0..6 {
+@@ -179,6 +187,11 @@ mod tests {
+         });
+         assert_eq!(most.into_inner(), 2);
+         assert_eq!(*few.free(), 2, "every place was left");
++        let places = (few.enter_now(), few.enter_now());
++        assert!(places.0.is_some() && places.1.is_some());
++        assert!(few.enter_now().is_none());
++        drop(places);
++        assert_eq!(*few.free(), 2);
+         assert_eq!(*Few::of(0).free(), 1, "never none");
+     }
+ 
+diff --git a/worker/storage/src/engine/pieces.rs b/worker/storage/src/engine/pieces.rs
+index d64021e5a671eea9cb3e04342631026edad710f7..fe5c5c9b36492c78ad3de0db0b5f8c37e6e6f4bc 100644
+--- a/worker/storage/src/engine/pieces.rs
++++ b/worker/storage/src/engine/pieces.rs
+@@ -37,6 +37,11 @@ impl Pieces {
+         }
+     }
+ 
++    /// How many there are at most.
++    pub fn most(&self) -> usize {
++        self.most
++    }
++
+     fn held(&self) -> MutexGuard<'_, Held> {
+         self.held.lock().unwrap_or_else(PoisonError::into_inner)
+     }
+diff --git a/worker/storage/src/engine/shared.rs b/worker/storage/src/engine/shared.rs
+index aacd12d2780fb26f4f13fe18661c47837f428378..a02cdc6649b72c4abaffd4299e2b2871d8df38dc 100644
+--- a/worker/storage/src/engine/shared.rs
++++ b/worker/storage/src/engine/shared.rs
+@@ -76,7 +76,10 @@ pub struct Shared {
+     pub pieces: Pieces,
+     /// Who hands in what no machine waits for of layers machines run on, on
+     /// half the processors at most: the machines have the others.
+-    pub bring_the_rest: super::pace::Few,
++    pub bring_the_rest: Arc<super::pace::Few>,
++    /// How many of `pieces` hold what was read for a machine that waited for
++    /// part of it, until the rest of it is handed in too.
++    pub bring_kept: Arc<super::pace::Few>,
+     stopped: AtomicBool,
+     threads: Mutex<Vec<JoinHandle<()>>>,
+     /// Held by a stop for as long as it waits for the threads: a second
+@@ -142,10 +145,11 @@ impl Shared {
+             cluster,
+             chunk,
+             writer: Mutex::new(writer.chunks),
++            bring_kept: Arc::new(super::pace::Few::of(pieces.most() / 4)),
+             pieces,
+-            bring_the_rest: super::pace::Few::of(
++            bring_the_rest: Arc::new(super::pace::Few::of(
+                 std::thread::available_parallelism().map_or(1, usize::from) / 2,
+-            ),
++            )),
+             stopped: AtomicBool::new(false),
+             threads: Mutex::new(Vec::new()),
+             joining: Mutex::new(()),
+diff --git a/worker/storage/src/engine/turns.rs b/worker/storage/src/engine/turns.rs
+index 90c9884906dbfc7a07ce565eeb2b2eff2728c1ba..ddf36b78af60f1260cc922ecc3d48b2d18594965 100644
+--- a/worker/storage/src/engine/turns.rs
++++ b/worker/storage/src/engine/turns.rs
+@@ -7,10 +7,13 @@
+ //! priority, which leave the processors to the machines.
+ 
+ use std::collections::{BTreeMap, BTreeSet, VecDeque};
++use std::sync::atomic::{AtomicUsize, Ordering};
+ use std::sync::{Condvar, Mutex, PoisonError};
++use std::time::Duration;
+ 
+ use super::EngineError;
+ use super::format::PIECE;
++use super::pace::OneOfFew;
+ use super::pool::Aside;
+ 
+ /// The host module's stretch, by which it says what a machine used first.
+@@ -22,32 +25,100 @@ pub(super) const STRETCH: u64 = virtax_host_module::STRETCH;
+ /// otherwise have all of it brought at its own expense.
+ const SOON: usize = 1024;
+ 
++/// How long the pool's reads of whole pieces take, by how many of them were
++/// under way as each began.
++#[derive(Default)]
++pub(super) struct Reads {
++    under_way: AtomicUsize,
++    /// In seconds, the later ones counting more.
++    took: Mutex<[Option<f64>; Window::MOST as usize + 1]>,
++}
++
++impl Reads {
++    /// One begins: answers how many are under way, itself among them.
++    pub fn begin(&self) -> usize {
++        self.under_way.fetch_add(1, Ordering::Relaxed) + 1
++    }
++
++    /// One that began as one of `of` is over, after `time`; that of a shorter
++    /// piece says nothing.
++    pub fn end(&self, of: usize, time: Duration, whole: bool) {
++        self.under_way.fetch_sub(1, Ordering::Relaxed);
++        if let Some(took) = self.took().get_mut(of)
++            && whole
++        {
++            let time = time.as_secs_f64();
++            *took = Some(took.map_or(time, |before| before * 0.75 + time * 0.25));
++        }
++    }
++
++    fn took(&self) -> std::sync::MutexGuard<'_, [Option<f64>; Window::MOST as usize + 1]> {
++        self.took.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++
++    /// Lets go of what reads begun as one of `of` took, to be tried anew: the
++    /// pool may have been slow for a moment only.
++    pub fn forget(&self, of: u64) {
++        if let Some(took) = self.took().get_mut(of as usize) {
++            *took = None;
++        }
++    }
++
++    pub fn known(&self, of: u64) -> bool {
++        matches!(self.took().get(of as usize), Some(Some(_)))
++    }
++
++    /// Whether `at_once` reads under way bring a quarter more than half as
++    /// many do, or that is not known. Where they do not, they stand in line at
++    /// the pool, and so does what a machine waits for behind them.
++    pub fn worth(&self, at_once: u64) -> bool {
++        let took = self.took();
++        let rate = |of: u64| Some(of as f64 / (*took.get(of as usize)?)?);
++        match (rate(at_once), rate(at_once / 2)) {
++            (Some(all), Some(half)) => all > half * 1.25,
++            _ => true,
++        }
++    }
++}
++
+ /// How many pieces nobody waits for yet are read or wait to be handed in at
+-/// once: as many as keep those who hand them in busy, and no more, since a
+-/// piece a machine waits for is read behind them.
++/// once: as many as keep those who hand them in busy, and no more than the
++/// pool reads side by side, since a piece a machine waits for is read behind
++/// them.
+ pub(super) struct Window {
+     pub now: u64,
+     enough: usize,
++    /// How many land before one more is tried again.
++    patience: u32,
+ }
+ 
+ impl Window {
+     const LEAST: u64 = 2;
+     const MOST: u64 = 16;
++    const PATIENCE: u32 = 16;
+ 
+     /// For `writers` that hand pieces in.
+     pub fn of(writers: usize) -> Self {
+         Self {
+             now: 4,
+             enough: writers,
++            patience: 0,
+         }
+     }
+ 
+     /// One landed, and `held` wait to be handed in.
+-    pub fn landed(&mut self, held: usize) {
+-        if held == 0 {
++    pub fn landed(&mut self, held: usize, reads: &Reads) {
++        let fewer = (self.now - 1).max(Self::LEAST);
++        if held > self.enough {
++            self.now = fewer;
++        } else if !reads.worth(self.now) {
++            reads.forget(self.now);
++            self.now = fewer;
++            self.patience = Self::PATIENCE;
++        } else if self.patience > 0 {
++            self.patience -= 1;
++        } else if held == 0 && reads.known(self.now) {
+             self.now = (self.now + 1).min(Self::MOST);
+-        } else if held > self.enough {
+-            self.now = (self.now - 1).max(Self::LEAST);
+         }
+     }
+ }
+@@ -64,6 +135,8 @@ pub(super) struct Turn {
+     pub only: bool,
+     /// Whether a machine waits for it, or will need it soon.
+     pub ahead: bool,
++    /// Whether it was read for a machine that waited for part of it.
++    pub kept: bool,
+ }
+ 
+ /// One part of a piece: where its bytes go in the machine's memory, where
+@@ -112,6 +185,17 @@ impl Turn {
+     }
+ }
+ 
++/// How a stretch a machine waits for comes.
++pub(super) enum Asked {
++    /// Its piece is read for this turn.
++    Read(Turn),
++    /// Its piece was read already: the stretch is handed in, and the rest of
++    /// the turn waits on.
++    Some(u32, Turn, Held),
++    /// Its piece was read already, and this turn is handed in now.
++    All(Turn, Held),
++}
++
+ /// Which pieces of a layer to read next: those with what a machine used first
+ /// when it last woke, then the rest from the first on; and between them, at
+ /// once, those machines wait for.
+@@ -132,6 +216,8 @@ pub(super) struct Turns {
+     next: u64,
+     /// How many turns were taken because a machine waited.
+     pub asked: u64,
++    /// How many hand in the rest of what was read for one.
++    pub kept: u64,
+     over: bool,
+ }
+ 
+@@ -149,6 +235,7 @@ impl Turns {
+             used: 0,
+             next: 0,
+             asked: 0,
++            kept: 0,
+             over: false,
+         }
+     }
+@@ -165,6 +252,7 @@ impl Turns {
+             done,
+             only,
+             ahead,
++            kept: false,
+         }
+     }
+ 
+@@ -176,8 +264,15 @@ impl Turns {
+     /// pool; a machine that wants more of the piece gets all of it, once. One
+     /// whose turn was taken because nobody waited yet may stand behind others,
+     /// at the pool or for a processor: what is asked for is read and handed in
+-    /// once more, and the module keeps whichever comes first.
+-    pub fn ask(&mut self, piece: u64, stretch: u32) -> Option<Turn> {
++    /// once more, and the module keeps whichever comes first. One read
++    /// already that waits to be handed in, as `held` answers, comes with what
++    /// was read.
++    pub fn ask(
++        &mut self,
++        piece: u64,
++        stretch: u32,
++        held: impl FnOnce() -> Option<(Turn, Held)>,
++    ) -> Option<Asked> {
+         if self.over || self.hastened.contains(&piece) {
+             return None;
+         }
+@@ -187,21 +282,69 @@ impl Turns {
+             return None;
+         }
+         self.asked += 1;
++        if let Some((mut turn, read)) = held() {
++            if !turn.only && !asked_before {
++                turn.done.push(stretch);
++                return Some(Asked::Some(stretch, turn, read));
++            }
++            if !turn.only {
++                self.hastened.insert(piece);
++                turn.done.clear();
++            }
++            turn.first.retain(|first| *first != stretch);
++            turn.first.insert(0, stretch);
++            turn.ahead = true;
++            return Some(Asked::All(turn, read));
++        }
+         let whole = self.whole[piece as usize];
+         let only = !asked_before && (whole || !self.parts.contains_key(&piece));
++        let mut first = vec![stretch];
+         if !only {
+             self.whole[piece as usize] = true;
+             self.hastened.insert(piece);
+         } else if !whole {
+-            self.parts.entry(piece).or_default().push(stretch);
++            // What the machine will need soon of the piece comes with it.
++            let soon = self.learned_of(piece, true);
++            self.used += soon.len();
++            first.extend(soon.into_iter().filter(|soon| *soon != stretch));
++            self.parts.entry(piece).or_default().extend(&first);
+         }
+-        Some(Turn {
++        Some(Asked::Read(Turn {
+             piece,
+-            first: vec![stretch],
++            first,
+             done: Vec::new(),
+             only,
+             ahead: true,
+-        })
++            kept: false,
++        }))
++    }
++
++    /// Takes out what a machine used of `piece` when it last woke, which no
++    /// turn has yet; with `soon`, only if it is to come soon.
++    fn learned_of(&mut self, piece: u64, soon: bool) -> Vec<u32> {
++        let mut before = self.used;
++        for at in 0..self.learned.len() {
++            if soon && before >= SOON {
++                break;
++            }
++            if self.learned[at].0 == piece {
++                return self.learned.remove(at).map_or(Vec::new(), |(_, of)| of);
++            }
++            before += self.learned[at].1.len();
++        }
++        Vec::new()
++    }
++
++    /// The turn that hands in the rest of `piece`, all of which was read for a
++    /// machine that waited for part of it; none when another turn does.
++    pub fn keep(&mut self, piece: u64) -> Option<Turn> {
++        if self.over || self.whole[piece as usize] {
++            return None;
++        }
++        self.kept += 1;
++        let first = self.learned_of(piece, false);
++        let turn = self.turn(piece, first, false, false);
++        Some(Turn { kept: true, ..turn })
+     }
+ 
+     /// The next one nobody waits for yet.
+@@ -248,9 +391,17 @@ pub(super) struct Read {
+ pub(super) enum Data {
+     /// In one of the engine's own buffers.
+     Pooled(Vec<u8>),
+-    Aside(Aside),
+-    /// Not read yet: whoever hands it in reads it first.
+-    Unread,
++    Aside(Held),
++    /// Not read yet: whoever hands it in reads it first, into this.
++    Unread(Aside),
++}
++
++/// A piece in one of the engine's buffers, and its place among the few that
++/// are kept, if it is one of those.
++pub(super) struct Held {
++    pub data: Aside,
++    #[expect(dead_code, reason = "it is left as this is dropped")]
++    pub place: Option<OneOfFew>,
+ }
+ 
+ #[derive(Default)]
+@@ -288,10 +439,45 @@ impl Lanes {
+         }
+     }
+ 
+-    /// How many wait to be handed in.
++    /// Takes out what was read of `piece` and waits to be handed in, if
++    /// `stretch` is among it.
++    pub fn claim(&self, piece: u64, stretch: u32) -> Option<(Turn, Held)> {
++        let mut waiting = self.waiting();
++        let Waiting { soon, rest, .. } = &mut *waiting;
++        for lane in [rest, soon] {
++            let is = |read: &Read| {
++                read.turn.piece == piece
++                    && matches!(read.data, Ok(Data::Aside(_)))
++                    && (!read.turn.only || read.turn.first.contains(&stretch))
++            };
++            if let Some(at) = lane.iter().position(is)
++                && let Some(read) = lane.remove(at)
++                && let Ok(Data::Aside(data)) = read.data
++            {
++                return Some((read.turn, data));
++            }
++        }
++        None
++    }
++
++    /// Puts back, before the others, what [`Lanes::claim`] took out.
++    pub fn back(&self, turn: Turn, held: Held) {
++        let data = Ok(Data::Aside(held));
++        let mut waiting = self.waiting();
++        let (lane, come) = match turn.ahead {
++            true => (&mut waiting.soon, &self.ahead),
++            false => (&mut waiting.rest, &self.behind),
++        };
++        lane.push_front(Read { turn, data });
++        drop(waiting);
++        come.notify_one();
++    }
++
++    /// How many wait to be handed in, but for those that are kept.
+     pub fn held(&self) -> usize {
+         let waiting = self.waiting();
+-        waiting.soon.len() + waiting.rest.len()
++        let lanes = waiting.soon.iter().chain(&waiting.rest);
++        lanes.filter(|read| !read.turn.kept).count()
+     }
+ 
+     /// The next one for a thread that hands in what machines need soon, or for
+@@ -331,6 +517,14 @@ mod tests {
+         (piece * SHARE + at) as u32
+     }
+ 
++    /// Asks when nothing read waits to be handed in.
++    fn ask(turns: &mut Turns, piece: u64, stretch: u32) -> Option<Turn> {
++        match turns.ask(piece, stretch, || None)? {
++            Asked::Read(turn) => Some(turn),
++            Asked::Some(..) | Asked::All(..) => panic!("nothing was read"),
++        }
++    }
++
+     /// The parts of `piece` of a layer whose pages lie one after the other.
+     fn parts(piece: u64) -> Vec<Part> {
+         vec![(piece * PIECE, 0, PIECE as usize)]
+@@ -351,38 +545,43 @@ mod tests {
+             ],
+         );
+         for (piece, at) in [(6, 2), (4, 4)] {
+-            let asked = turns.ask(piece, stretch(piece, at)).expect("not here yet");
++            let asked = ask(&mut turns, piece, stretch(piece, at)).expect("not here yet");
+             assert_eq!((asked.piece, asked.only, asked.ahead), (piece, true, true));
+-            assert_eq!(asked.first, [stretch(piece, at)]);
+-            assert_eq!(turns.ask(piece, stretch(piece, at)), None, "on its way");
++            assert_eq!(asked.first[0], stretch(piece, at));
++            assert_eq!(asked.first.len(), if piece == 6 { 2 } else { 1 });
++            assert_eq!(
++                ask(&mut turns, piece, stretch(piece, at)),
++                None,
++                "on its way"
++            );
+         }
+         let learned = turns.take().expect("some was learned");
+         assert_eq!((learned.piece, learned.only), (5, true));
+         assert_eq!(learned.first, few);
+         let learned = turns.take().expect("more was learned");
+-        assert_eq!((learned.piece, learned.only), (6, true));
+-        assert_eq!(learned.first, [stretch(6, 7)], "without what was asked for");
+-        assert_eq!(learned.done, [stretch(6, 2)]);
+-        let learned = turns.take().expect("more was learned");
+         assert_eq!((learned.piece, learned.only), (3, false), "most of it");
+-        // All that was learned of piece 4 was asked for. A short last piece:
+-        // one stretch is all of it.
++        // All that was learned of pieces 4 and 6 came with what was asked for.
++        // A short last piece: one stretch is all of it.
+         let learned = turns.take().expect("more was learned");
+         assert_eq!((learned.piece, learned.only), (7, false));
+         // All of the piece is on its way, but behind others.
+-        let asked = turns.ask(3, stretch(3, 15)).expect("handed in ahead");
++        let asked = ask(&mut turns, 3, stretch(3, 15)).expect("handed in ahead");
+         assert_eq!((asked.first, asked.only), (vec![stretch(3, 15)], true));
+-        assert_eq!(turns.ask(3, stretch(3, 15)), None);
++        assert_eq!(ask(&mut turns, 3, stretch(3, 15)), None);
+         // More of it: all of it, once.
+-        let asked = turns.ask(3, stretch(3, 14)).expect("handed in ahead");
++        let asked = ask(&mut turns, 3, stretch(3, 14)).expect("handed in ahead");
+         assert_eq!((asked.first, asked.only), (vec![stretch(3, 14)], false));
+-        assert_eq!(turns.ask(3, stretch(3, 13)), None, "on its way at once");
++        assert_eq!(
++            ask(&mut turns, 3, stretch(3, 13)),
++            None,
++            "on its way at once"
++        );
+         // More of a piece a part of which was taken: all of it, as that part
+         // may stand behind others.
+-        let asked = turns.ask(5, stretch(5, 8)).expect("not here yet");
++        let asked = ask(&mut turns, 5, stretch(5, 8)).expect("not here yet");
+         assert_eq!((asked.first, asked.only), (vec![stretch(5, 8)], false));
+         assert!(asked.done.is_empty());
+-        assert_eq!(turns.ask(5, few[0]), None, "on its way at once");
++        assert_eq!(ask(&mut turns, 5, few[0]), None, "on its way at once");
+         assert_eq!(turns.asked, 5);
+         let rest: Vec<(u64, Vec<u32>)> =
+             std::iter::from_fn(|| turns.take().map(|turn| (turn.piece, turn.done))).collect();
+@@ -404,24 +603,163 @@ mod tests {
+         let mut turns = Turns::new(4 * PIECE, vec![(1, vec![stretch(1, 0)])]);
+         turns.end();
+         assert_eq!(turns.take(), None);
+-        assert_eq!(turns.ask(2, stretch(2, 0)), None);
++        assert_eq!(ask(&mut turns, 2, stretch(2, 0)), None);
+         assert_eq!(turns.asked, 0);
+     }
+ 
++    #[test]
++    fn what_was_read_for_a_machine_is_kept_and_not_read_again() {
++        let mut turns = Turns::new(3 * PIECE, Vec::new());
++        ask(&mut turns, 1, stretch(1, 4)).expect("not here yet");
++        let rest = turns.keep(1).expect("nobody else brings it");
++        assert_eq!((rest.only, rest.ahead, rest.kept), (false, false, true));
++        assert_eq!(rest.done, [stretch(1, 4)]);
++        assert_eq!(turns.keep(1), None, "once");
++        assert_eq!(turns.kept, 1);
++
++        // It waits to be handed in as the machine asks for more of it.
++        let lanes = Lanes::default();
++        let read = || {
++            let data = Aside::new(Vec::new());
++            Ok(Data::Aside(Held { data, place: None }))
++        };
++        lanes.arrived(rest, read());
++        assert_eq!(lanes.held(), 0, "kept ones do not count");
++        assert!(lanes.claim(0, stretch(0, 0)).is_none(), "another piece");
++        let nine = stretch(1, 9);
++        let Some(Asked::All(more, _)) = turns.ask(1, nine, || lanes.claim(1, nine)) else {
++            panic!("it was read already");
++        };
++        assert_eq!((more.only, more.ahead, more.kept), (false, true, true));
++        assert_eq!((more.first, more.done), (vec![nine], vec![]));
++        assert_eq!(ask(&mut turns, 1, stretch(1, 2)), None, "all of it comes");
++
++        // Of one that hands in only some, only that is claimed.
++        let some = Turn {
++            piece: 2,
++            first: vec![stretch(2, 3)],
++            only: true,
++            ..Turn::default()
++        };
++        lanes.arrived(some, read());
++        assert!(lanes.claim(2, stretch(2, 4)).is_none());
++        assert!(lanes.claim(2, stretch(2, 3)).is_some());
++
++        let left: Vec<u64> = std::iter::from_fn(|| turns.take().map(|turn| turn.piece)).collect();
++        assert_eq!(left, [0, 2], "what was kept is not read again");
++        turns.end();
++        assert_eq!(turns.keep(2), None);
++    }
++
++    #[test]
++    fn of_what_was_read_ahead_only_the_stretch_first_asked_for_is_handed_in_at_once() {
++        let mut turns = Turns::new(2 * PIECE, Vec::new());
++        let lanes = Lanes::default();
++        let turn = turns.take().expect("the first piece");
++        let held = |place| Held {
++            data: Aside::new(Vec::new()),
++            place,
++        };
++        lanes.arrived(turn, Ok(Data::Aside(held(None))));
++        let (four, five) = (stretch(0, 4), stretch(0, 5));
++        let Some(Asked::Some(at, rest, held)) = turns.ask(0, four, || lanes.claim(0, four)) else {
++            panic!("it was read already");
++        };
++        assert_eq!((at, rest.ahead, &rest.done), (four, false, &vec![four]));
++        lanes.back(rest, held);
++        let Some(Asked::All(all, _)) = turns.ask(0, five, || lanes.claim(0, five)) else {
++            panic!("it waits still");
++        };
++        assert_eq!((all.first, all.done, all.ahead), (vec![five], vec![], true));
++
++        // What a machine will need soon goes back among that.
++        let soon = Turn {
++            piece: 1,
++            first: vec![stretch(1, 2), stretch(1, 3)],
++            ahead: true,
++            ..Turn::default()
++        };
++        let data = Aside::new(Vec::new());
++        lanes.arrived(soon, Ok(Data::Aside(Held { data, place: None })));
++        let two = stretch(1, 2);
++        let Some(Asked::Some(_, rest, held)) = turns.ask(1, two, || lanes.claim(1, two)) else {
++            panic!("it was read already");
++        };
++        lanes.back(rest, held);
++        lanes.close();
++        assert!(lanes.take(false).is_none());
++        assert_eq!(lanes.take(true).expect("it waits").turn.done, [two]);
++    }
++
++    #[test]
++    fn what_a_machine_needs_soon_of_a_piece_it_waits_for_comes_with_it() {
++        let soon = vec![stretch(1, 3), stretch(1, 4)];
++        let many: Vec<_> = (3..3 + SOON as u64)
++            .map(|piece| (piece, vec![stretch(piece, 0)]))
++            .collect();
++        let last = 3 + SOON as u64 - 1;
++        let learned = [vec![(1, soon.clone())], many].concat();
++        let mut turns = Turns::new((last + 1) * PIECE, learned);
++        let asked = ask(&mut turns, 1, stretch(1, 9)).expect("not here yet");
++        assert_eq!(asked.first, [vec![stretch(1, 9)], soon].concat());
++        let rest = turns.keep(1).expect("nobody else brings it");
++        assert_eq!((&rest.first, &rest.done), (&vec![], &asked.first));
++        // What it needs later comes before the rest of the piece, no sooner.
++        let asked = ask(&mut turns, last, stretch(last, 9)).expect("not here yet");
++        assert_eq!(asked.first, [stretch(last, 9)]);
++        let rest = turns.keep(last).expect("nobody else brings it");
++        assert_eq!((rest.first, rest.ahead), (vec![stretch(last, 0)], false));
++    }
++
+     #[test]
+     fn as_many_pieces_are_on_their_way_as_keep_those_who_hand_them_in_busy() {
+-        let mut window = Window::of(2);
++        let (reads, mut window) = (Reads::default(), Window::of(2));
++        window.now = 6;
++        reads.end(reads.begin() + 5, Duration::from_millis(1), true);
++        window.landed(0, &reads);
++        assert_eq!(window.now, 7, "they have nothing to do");
++        window.landed(0, &reads);
++        assert_eq!(window.now, 7, "how one more does is not known yet");
++        window.landed(1, &reads);
++        window.landed(2, &reads);
++        assert_eq!(window.now, 7);
+         for _ in 0..100 {
+-            window.landed(0);
++            window.landed(3, &reads);
+         }
+-        assert_eq!(window.now, Window::MOST, "a slow pool");
+-        window.landed(1);
+-        window.landed(2);
+-        assert_eq!(window.now, Window::MOST);
+-        for _ in 0..100 {
+-            window.landed(3);
++        assert_eq!(window.now, Window::LEAST, "a fast pool");
++    }
++
++    /// The window a pool ends up with, whose reads take `time` for as many as
++    /// are under way.
++    fn at_a_pool(time: impl Fn(usize, u32) -> Duration) -> u64 {
++        let (reads, mut window) = (Reads::default(), Window::of(2));
++        let mut under_way = VecDeque::new();
++        for nth in 0..600 {
++            while (under_way.len() as u64) < window.now {
++                under_way.push_back(reads.begin());
++            }
++            let of = under_way.pop_front().expect("one is under way");
++            reads.end(of, time(of, nth), true);
++            window.landed(0, &reads);
+         }
+-        assert_eq!(window.now, Window::LEAST, "a fast one");
++        window.now
++    }
++
++    #[test]
++    fn no_more_are_on_their_way_than_a_pool_reads_side_by_side() {
++        let ms = |ms: u64| Duration::from_millis(ms);
++        assert!(at_a_pool(|of, _| ms(5 * of as u64)) <= 3, "one by one");
++        // As a bucket: long and uneven, whatever else is under way.
++        let bucket = |_, nth: u32| ms(20 + u64::from(nth * 7 % 13) * 5);
++        assert_eq!(at_a_pool(bucket), Window::MOST);
++        let four = at_a_pool(|of, _| ms(5 * of.max(4) as u64));
++        assert!(
++            (4..=10).contains(&four),
++            "{four} where four are read at once"
++        );
++        // Slow for a moment, and side by side again after.
++        let slow = |of: usize, nth| ms(if nth < 40 { 20 * of as u64 } else { 5 });
++        assert_eq!(at_a_pool(slow), Window::MOST);
+     }
+ 
+     #[test]
+@@ -449,6 +787,7 @@ mod tests {
+             done: vec![stretch(2, 5), stretch(2, 0)],
+             only: false,
+             ahead: true,
++            kept: false,
+         };
+         let at = |share: u64| {
+             (
+@@ -491,7 +830,7 @@ mod tests {
+         let learned = vec![stretch(2, 3), stretch(2, 4)];
+         let mut turns = Turns::new(4 * PIECE, vec![(2, learned)]);
+         turns.take().expect("some was learned");
+-        let asked = turns.ask(2, stretch(2, 4)).expect("handed in ahead");
++        let asked = ask(&mut turns, 2, stretch(2, 4)).expect("handed in ahead");
+         assert!(!asked.only && asked.done.is_empty(), "all of the piece");
+         let order = asked.order(&parts(2));
+         assert_eq!(order[0].0, u64::from(stretch(2, 4)) * STRETCH);
+@@ -508,7 +847,7 @@ mod tests {
+                 ahead,
+                 ..Turn::default()
+             };
+-            lanes.arrived(turn, Ok(Data::Unread));
++            lanes.arrived(turn, Ok(Data::Unread(Aside::new(Vec::new()))));
+         }
+         assert_eq!(lanes.held(), 6);
+         lanes.close();
+diff --git a/worker/storage/tests/engine/arriving.rs b/worker/storage/tests/engine/arriving.rs
+index 2a68874d511567c6231dbea47e7f918384671b28..bbcfdb44bd837ccb0e049881eba568f243dd97d4 100644
+--- a/worker/storage/tests/engine/arriving.rs
++++ b/worker/storage/tests/engine/arriving.rs
+@@ -8,7 +8,7 @@ use std::time::Duration;
+ 
+ use virtax_machine::Bytes;
+ use virtax_storage::engine::{
+-    Aside, AsideDone, EngineError, MemoryLayerName, PageSink, Pages, PoolIo,
++    Aside, AsideDone, EngineError, MemoryLayerName, PageSink, Pages, PoolFailure, PoolIo,
+ };
+ 
+ use crate::through::Through;
+@@ -361,6 +361,61 @@ fn what_a_machine_waits_for_does_not_wait_for_reads_behind_it() {
+     assert_eq!(sink.place_of(asked), 0, "it came first of all");
+ }
+ 
++/// A pool that counts how often each piece is read, and is no quicker than a
++/// volume over a network.
++struct Counting {
++    inner: Arc<dyn PoolIo>,
++    reads: Mutex<BTreeMap<u64, u32>>,
++}
++
++impl Counting {
++    fn count(&self, at: u64) {
++        std::thread::sleep(Duration::from_millis(3));
++        *self.reads.lock().expect("pool").entry(at).or_default() += 1;
++    }
++}
++
++impl Through for Counting {
++    fn inner(&self) -> &dyn PoolIo {
++        &*self.inner
++    }
++
++    fn read_wanted(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
++        self.count(at);
++        self.inner.read_wanted(at, into)
++    }
++
++    fn read_behind_then(&self, at: u64, len: usize, into: Aside, ahead: bool, done: AsideDone) {
++        self.count(at);
++        self.inner.read_behind_then(at, len, into, ahead, done);
++    }
++}
++
++through!(Counting);
++
++/// What was read for a page a machine waited for is all of its piece.
++#[test]
++fn what_was_read_for_a_machine_is_not_read_again_for_the_rest() {
++    let place = Place::small();
++    let size = 48 * MIB;
++    let memory = pattern(69, size as usize);
++    let layer = saved(&place, "point-counted", &[run(0, size)], &memory);
++    let pool = Arc::new(Counting {
++        inner: place.base() as Arc<dyn PoolIo>,
++        reads: Mutex::new(BTreeMap::new()),
++    });
++    let asks: Vec<u64> = (0..6).map(|nth| (40 + nth) * MIB + 7 * 4096).collect();
++    let sink = Running::asking(size, &asks);
++    place
++        .worker_with("worker-1", Arc::clone(&pool) as Arc<dyn PoolIo>, 64)
++        .bring_memory_early(&layer, &sink, &[])
++        .expect("bring");
++    whole(&sink, &[run(0, size)], &memory);
++    let reads = pool.reads.lock().expect("pool");
++    let more: Vec<_> = reads.iter().filter(|(_, times)| **times > 1).collect();
++    assert!(more.is_empty(), "read more than once: {more:?}");
++}
++
+ #[test]
+ fn what_a_machine_used_first_comes_next_and_all_of_it_comes_once() {
+     let place = Place::small();
