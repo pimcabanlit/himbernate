@@ -1,4 +1,6 @@
-# demidemi
+# Himbernate
+
+*Himbing* (Tagalog for deep sleep) + *hibernate*.
 
 Team demidemi's entry for the [virtax holiday hackathon](https://virtax.dev/hackathon/), 21 December 2026 to 2 January 2027.
 
