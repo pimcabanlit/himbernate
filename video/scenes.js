@@ -43,7 +43,7 @@ window.seek = async (time) => {
   }
   const at = time - now.from;
   const words = now.captions.findLast(([from]) => from <= at)?.[1] || '';
-  if (caption.innerHTML !== words) caption.innerHTML = words;
+  if (caption.said !== words) caption.innerHTML = `<p>${(caption.said = words)}</p>`;
   now.section.style.opacity = caption.style.opacity = Math.min(ease(at / 0.35), ease((now.length - at) / 0.35));
   return JSON.stringify([now.from, words, now.section.style.opacity, await now.draw(at)]);
 };
