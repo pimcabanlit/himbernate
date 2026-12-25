@@ -1,5 +1,6 @@
 #!/bin/bash
-# Gives a Claude Code cloud container (Ubuntu 24.04) what building virtax takes. About a minute; safe to run again.
+# Gives a computer with Ubuntu (a cloud container with 24.04, or the server with 26.04) what building virtax takes.
+# About a minute; safe to run again.
 # virtax's own ./setup does more, but needs ziglang.org and apt.llvm.org, which the container can't reach.
 set -euo pipefail
 
@@ -44,9 +45,13 @@ if [ "$(bpf-linker --version 2>/dev/null || true)" != "bpf-linker $bpf_linker" ]
     install -m 755 "$scratch/bpf-linker" "$HOME/.cargo/bin/bpf-linker"
 fi
 
-say "gitleaks $gitleaks, for scripts/check"
-command -v gitleaks >/dev/null || GOBIN=/usr/local/bin go install "github.com/zricethezav/gitleaks/v8@$gitleaks" >/dev/null 2>&1
+if ! command -v gitleaks >/dev/null; then
+    if command -v go >/dev/null; then
+        say "gitleaks $gitleaks, for scripts/check"
+        GOBIN=/usr/local/bin go install "github.com/zricethezav/gitleaks/v8@$gitleaks" >/dev/null 2>&1
+    else
+        say "no Go here, so no gitleaks: only scripts/check needs it"
+    fi
+fi
 
-headers=$(find /usr/src -maxdepth 1 -name 'linux-headers-*-gcp' | sort -V | tail -1)
-say "done. To build virtax's worker, its module included:"
-echo "  cd upstream && VIRTAX_KERNEL_HEADERS=$headers cargo build --release --locked -p virtax-worker"
+say "done. Next: scripts/upstream fetch, then scripts/pack <directory>"

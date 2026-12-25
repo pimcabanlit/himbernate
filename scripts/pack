@@ -7,6 +7,7 @@
 # scripts/hand-over takes it to the server.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+export PATH="$HOME/.cargo/bin:$PATH"
 target="target"
 if [ "${1:-}" = --fast ]; then
     export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
