@@ -126,7 +126,7 @@ def killed(unit):
         vx("machine", "wake", it, "--wait")
         time.sleep(0.1 * round)
         whole = any("the rest of the memory the machine started on is here" in line for line in journal(since))
-        subprocess.run(["systemctl", "kill", "-s", "KILL", unit], check=True)
+        subprocess.run(["systemctl", "kill", "--kill-whom=main", "-s", "KILL", unit], check=True)
         began = time.monotonic()
         answers(it)
         turns = check(it, f"after {unit} was killed")
