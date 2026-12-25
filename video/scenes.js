@@ -105,7 +105,7 @@ scene(30, [
 // A web request to a Node machine that sleeps, on both, from the moment it is sent.
 if (recordings['request-released'] && recordings['request-learning'])
   scene(24, [
-    [0, 'A web shop with 2.3 GiB in memory sleeps on both. Now somebody asks it for a page.'],
+    [0, 'A web server with 2.5 million items in memory sleeps on both. Now somebody asks it for one.'],
     [9, 'The same server, the same machine, the same request. Storage gives 200 MB a second.'],
   ], (section) => {
     section.innerHTML = `<h2>A request wakes a sleeping machine</h2><div class="two">

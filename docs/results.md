@@ -33,7 +33,7 @@ The row with 1 GiB in use is a cached file here too. The single wakes of Redis t
 
 The proof of what Himbernate does. *Released* is virtax v0.1.21; *early* is our build with `learn = false`, so that a machine runs before its memory is whole; *learning* is our build as it is. Worker `009c5ea5e0be` as released and `a60bc77b9b00` as ours, in `run/compare-1`, and once more for Redis and PostgreSQL in `run/slow-1` (without a slower disk, despite its name).
 
-Made with `test/wake/compare`: each program gets a machine with 2 CPUs and 3 GiB, 2.3 to 3.1 GiB of it in use. It sleeps, the host's file cache is dropped, and it wakes and is asked for something picked at random, whose right answer is known. The three ways take turns, each time with a new machine and 5 or 6 wakes, of which the first does not count, as nothing is learned before it. So each row is 14 wakes, and 10 for Node: the median, and the least and most.
+Made with `test/wake/compare`: each program gets a machine with 2 CPUs and 3 GiB, 2.3 to 3.1 GiB of it in use, or 1.0 to 1.1 for Node. It sleeps, the host's file cache is dropped, and it wakes and is asked for something picked at random, whose right answer is known. The three ways take turns, each time with a new machine and 5 or 6 wakes, of which the first does not count, as nothing is learned before it. So each row is 14 wakes, and 10 for Node: the median, and the least and most.
 
 | Program | Way | Running | First right answer | 100 more answers | All memory here |
 |---|---|---:|---:|---:|---:|

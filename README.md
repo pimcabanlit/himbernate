@@ -12,7 +12,7 @@
 | **On a slower disk,** 200 MB a second: Redis | 12,934 ms | **742 ms** | 17 times |
 | PostgreSQL | 17,453 ms | **2,484 ms** | 7 times |
 
-Medians of 4 to 14 wakes, with 2.3 to 3.1 GiB in use, on a server with 2 CPUs. [How this was measured, and what is not better](docs/results.md).
+Medians of 4 to 14 wakes, with 2.3 to 3.1 GiB in use (Node 1.0 to 1.1), on a server with 2 CPUs. [How this was measured, and what is not better](docs/results.md).
 
 ## What it does
 
