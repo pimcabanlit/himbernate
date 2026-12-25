@@ -1,0 +1,2479 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 17:46:48 +0000
+Subject: [PATCH] Bring what a machine waits for at once, and leave it the
+ processors
+
+A page a machine waited for went from the thread that heard of it to the
+bring, to a reader and to a writer, stood in line for a processor at each,
+and behind whatever was read or handed in before it. Now whoever hears of it
+reads its piece, checks it and hands in the 64 KiB around it.
+
+Bringing the rest took half of the processors from the machine it was for:
+a priority counts only within a control group, and storage and the machines
+are in groups of their own. The threads that hand it in now look at how long
+they stood in line for a processor and stay away for a multiple of that, go
+by steps of 64 KiB, since the kernel gives a machine's thread the processor
+at the end of a call and seldom within one, and take half of the processors
+at most. It is read past the host's cache, which cost more than the reading
+did, and only as far ahead as keeps those threads busy. Of what a machine
+used first last time, 64 MiB are brought at its own expense.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ worker/kernel/c/arriving.c              |  99 ++++-
+ worker/kernel/c/virtax.h                |   3 +-
+ worker/kernel/tests/memory/arriving.rs  | 115 ++++++
+ worker/kernel/zig/Layer.zig             |  16 +-
+ worker/kernel/zig/fault.zig             |   7 +-
+ worker/kernel/zig/kernel.zig            |   4 +-
+ worker/kernel/zig/storage.zig           |   2 +-
+ worker/storage/src/engine/engine.rs     |   2 +-
+ worker/storage/src/engine/memory.rs     | 394 +++++++++++-------
+ worker/storage/src/engine/mod.rs        |   4 +-
+ worker/storage/src/engine/pace.rs       | 206 ++++++++++
+ worker/storage/src/engine/pieces.rs     |   4 +-
+ worker/storage/src/engine/pool.rs       | 202 ++++++++-
+ worker/storage/src/engine/shared.rs     |   6 +
+ worker/storage/src/engine/turns.rs      | 521 ++++++++++++++++++++++++
+ worker/storage/src/memory.rs            |   5 +-
+ worker/storage/tests/engine/arriving.rs | 172 +++++++-
+ worker/storage/tests/engine/through.rs  |  27 +-
+ 18 files changed, 1593 insertions(+), 196 deletions(-)
+ create mode 100644 worker/storage/src/engine/pace.rs
+ create mode 100644 worker/storage/src/engine/turns.rs
+
+diff --git a/worker/kernel/c/arriving.c b/worker/kernel/c/arriving.c
+index d0cf5fc4e4678355b3e0e81a4bb2befbf6219123..ccb7a9d0244c51995b24c06584d8c29345f2027a 100644
+--- a/worker/kernel/c/arriving.c
++++ b/worker/kernel/c/arriving.c
+@@ -60,13 +60,48 @@ u64 virtax_arrivals_seen(struct arrivals *arrivals)
+ 	return atomic64_read_acquire(&arrivals->generation);
+ }
+ 
+-/* Says that pages were laid, or that the layer is whole, given up or let go of by storage. */
+-void virtax_arrivals_tell(struct arrivals *arrivals)
++/* Who waits for one page, and the pages laid. */
++struct waiter {
++	wait_queue_entry_t entry;
++	u64 index;
++};
++
++struct laid {
++	u64 first;
++	u64 end;
++};
++
++/* Wakes a waiter told of its own page, or of the whole layer (no key). */
++static int virtax_arrived(wait_queue_entry_t *entry, unsigned int mode, int flags, void *key)
++{
++	const struct laid *laid = key;
++	u64 index = container_of(entry, struct waiter, entry)->index;
++
++	if (laid && (index < laid->first || index >= laid->end))
++		return 0;
++	return autoremove_wake_function(entry, mode, flags, key);
++}
++
++static void virtax_arrivals_wake(struct arrivals *arrivals, struct laid *laid)
+ {
+ 	WRITE_ONCE(arrivals->last, jiffies);
+ 	atomic64_inc_return(&arrivals->generation);
+ 	if (wq_has_sleeper(&arrivals->arrived))
+-		wake_up_all(&arrivals->arrived);
++		__wake_up(&arrivals->arrived, TASK_NORMAL, 0, laid);
++}
++
++/* Says that the layer is whole, given up or let go of by storage. */
++void virtax_arrivals_tell(struct arrivals *arrivals)
++{
++	virtax_arrivals_wake(arrivals, NULL);
++}
++
++/* Says that the `count` pages from `first` on were laid, to who waits for one of them. */
++void virtax_arrivals_laid(struct arrivals *arrivals, u64 first, u64 count)
++{
++	struct laid laid = { .first = first, .end = first + count };
++
++	virtax_arrivals_wake(arrivals, &laid);
+ }
+ 
+ /* Lets who waits to be asked for a page go: none will be. */
+@@ -77,15 +112,39 @@ void virtax_arrivals_end(struct arrivals *arrivals)
+ }
+ 
+ /*
+- * Waits for the next telling after `seen`, for a second at most, so that the
+- * caller looks again at what no telling says; -EINTR when the task is dying.
++ * Waits until the page at `index` may be here: 0 once something was told since
++ * `seen`, or 1 after a second, so that the caller looks again at what no
++ * telling says and asks once more; -EINTR when the task is dying.
+  */
+-int virtax_arrivals_wait(struct arrivals *arrivals, u64 seen)
++int virtax_arrivals_wait(struct arrivals *arrivals, u64 index, u64 seen)
+ {
+-	long waited = wait_event_killable_timeout(arrivals->arrived,
+-						  atomic64_read_acquire(&arrivals->generation) != seen, HZ);
+-
+-	return waited < 0 ? -EINTR : 0;
++	struct waiter waiter = {
++		.entry = {
++			.private = current,
++			.func = virtax_arrived,
++			.entry = LIST_HEAD_INIT(waiter.entry.entry),
++		},
++		.index = index,
++	};
++	long left = HZ;
++	int answer = 0;
++
++	for (;;) {
++		prepare_to_wait(&arrivals->arrived, &waiter.entry, TASK_KILLABLE);
++		if (atomic64_read_acquire(&arrivals->generation) != seen)
++			break;
++		if (fatal_signal_pending(current)) {
++			answer = -EINTR;
++			break;
++		}
++		if (!left) {
++			answer = 1;
++			break;
++		}
++		left = schedule_timeout(left);
++	}
++	finish_wait(&arrivals->arrived, &waiter.entry);
++	return answer;
+ }
+ 
+ bool virtax_arrivals_stalled(struct arrivals *arrivals)
+@@ -132,12 +191,22 @@ bool virtax_arrivals_take(struct arrivals *arrivals, u64 *index)
+ 	return taken;
+ }
+ 
+-/* Waits until a page is asked for or none will be, a tenth of a second at most; -EINTR on a signal. */
++static bool virtax_arrivals_to_hear(struct arrivals *arrivals)
++{
++	return READ_ONCE(arrivals->count) != 0 || READ_ONCE(arrivals->over);
++}
++
++/*
++ * Waits until a page is asked for or none will be, a tenth of a second at most; -EINTR on a signal. Of several who
++ * wait, each page asked for wakes one.
++ */
+ int virtax_arrivals_asked(struct arrivals *arrivals)
+ {
+-	long waited = wait_event_interruptible_timeout(arrivals->asked,
+-						       READ_ONCE(arrivals->count) != 0 || READ_ONCE(arrivals->over),
+-						       HZ / 10);
++	/* The kernel has no exclusive wait with a timeout; its macros count down a variable of this name. */
++	long __ret = HZ / 10;
+ 
+-	return waited < 0 ? -EINTR : 0;
++	if (!___wait_cond_timeout(virtax_arrivals_to_hear(arrivals)))
++		__ret = ___wait_event(arrivals->asked, ___wait_cond_timeout(virtax_arrivals_to_hear(arrivals)),
++				      TASK_INTERRUPTIBLE, 1, HZ / 10, __ret = schedule_timeout(__ret));
++	return __ret < 0 ? -EINTR : 0;
+ }
+diff --git a/worker/kernel/c/virtax.h b/worker/kernel/c/virtax.h
+index a7eb5004f3975fe64e5967b73e0be1ba40fc90f2..7101579aa3ddeadf4467398dc6f10a6310cbd6ab 100644
+--- a/worker/kernel/c/virtax.h
++++ b/worker/kernel/c/virtax.h
+@@ -98,8 +98,9 @@ struct arrivals *virtax_arrivals_new(void);
+ void virtax_arrivals_free(struct arrivals *arrivals);
+ u64 virtax_arrivals_seen(struct arrivals *arrivals);
+ void virtax_arrivals_tell(struct arrivals *arrivals);
++void virtax_arrivals_laid(struct arrivals *arrivals, u64 first, u64 count);
+ void virtax_arrivals_end(struct arrivals *arrivals);
+-int virtax_arrivals_wait(struct arrivals *arrivals, u64 seen);
++int virtax_arrivals_wait(struct arrivals *arrivals, u64 index, u64 seen);
+ bool virtax_arrivals_stalled(struct arrivals *arrivals);
+ void virtax_arrivals_ask(struct arrivals *arrivals, u64 index);
+ bool virtax_arrivals_take(struct arrivals *arrivals, u64 *index);
+diff --git a/worker/kernel/tests/memory/arriving.rs b/worker/kernel/tests/memory/arriving.rs
+index cf987a6c3b5824895ee31b34207e12724b927190..5639b22e56d0ddd1961a4ccb0c0c2d820435178d 100644
+--- a/worker/kernel/tests/memory/arriving.rs
++++ b/worker/kernel/tests/memory/arriving.rs
+@@ -289,6 +289,121 @@ fn a_layer_that_is_arriving_keeps_to_what_was_told_of_it() {
+     forgotten(&control, [&name, &late]);
+ }
+ 
++/// Several who hear what is asked for share it: each page goes to one of them,
++/// none is left unheard while one listens, and all of them end with the layer.
++#[test]
++#[ignore = "needs root and the host module loaded"]
++fn each_page_asked_for_is_heard_by_one_of_those_who_listen() {
++    const HEARERS: u64 = 6;
++    let control = crate::common::open().expect("the test machine can do this");
++    let storage = Storage::open().expect("the test machine can do this");
++    let base = Base::imported(&control, "under-shared", 64);
++    let (name, incoming) = expected(&control, &storage, "shared", 64, &[run(0, 64)]);
++    let (region, mapping) = mapped(&control, 64, &[base.layer.clone(), name.clone()], "shared");
++    let address = mapping.address();
++    let heard = std::sync::Mutex::new(Vec::new());
++    std::thread::scope(|scope| {
++        for _ in 0..HEARERS {
++            scope.spawn(|| {
++                let until = Instant::now() + SOON;
++                loop {
++                    match incoming.wanted(1) {
++                        Ok(wanted) => {
++                            assert!(wanted.len() <= 1, "no more than asked for");
++                            for at in wanted {
++                                heard.lock().expect("heard").push(at / PAGE);
++                                lay(&incoming, at / PAGE);
++                            }
++                        }
++                        Err(error) => {
++                            assert_eq!(error.raw_os_error(), Some(libc::EPERM));
++                            return;
++                        }
++                    }
++                    assert!(
++                        Instant::now() < until,
++                        "the layer is whole, and nobody says so"
++                    );
++                }
++            });
++        }
++        let readers: Vec<_> = (0..4)
++            .map(|reader| {
++                let address = &address;
++                scope.spawn(move || {
++                    for index in (reader..64).step_by(4) {
++                        assert_eq!(address.read(index), arriving_byte(index));
++                    }
++                })
++            })
++            .collect();
++        for reader in readers {
++            reader.join().expect("every page came");
++        }
++        incoming.complete().expect("every page is here");
++    });
++    let mut heard = heard.into_inner().expect("heard");
++    heard.sort_unstable();
++    heard.dedup();
++    assert_eq!(heard, (0..64).collect::<Vec<u64>>());
++    drop(incoming);
++    removed(&control, vec![(region, mapping)]);
++    forgotten(&control, [&name]);
++    base.forgotten(&control);
++}
++
++/// A fault asks once, however many other pages are laid while it waits: again
++/// only after a second, should whoever took its page have gone. Its own page
++/// wakes it at once.
++#[test]
++#[ignore = "needs root and the host module loaded"]
++fn a_page_is_not_asked_for_again_because_others_come() {
++    let control = crate::common::open().expect("the test machine can do this");
++    let storage = Storage::open().expect("the test machine can do this");
++    let base = Base::imported(&control, "under-once", 64);
++    let (name, incoming) = expected(&control, &storage, "once", 64, &[run(0, 64)]);
++    let (region, mapping) = mapped(&control, 64, &[base.layer.clone(), name.clone()], "once");
++    let address = mapping.address();
++    let asked_until = |until: Instant| {
++        let mut asked = Vec::new();
++        while asked.is_empty() && Instant::now() < until {
++            asked = incoming.wanted(8).expect("not whole yet");
++        }
++        asked
++    };
++    std::thread::scope(|scope| {
++        let reader = scope.spawn(|| {
++            assert_eq!(address.read(40), arriving_byte(40));
++            Instant::now()
++        });
++        assert_eq!(asked_until(Instant::now() + SOON), [40 * PAGE]);
++        let taken = Instant::now();
++        for index in 0..30 {
++            lay(&incoming, index);
++            std::thread::sleep(Duration::from_millis(5));
++        }
++        let quiet = taken + Duration::from_millis(500);
++        assert!(asked_until(quiet).is_empty(), "it is on its way");
++        assert_eq!(asked_until(Instant::now() + SOON), [40 * PAGE]);
++        assert!(!reader.is_finished(), "its page is not here");
++        let laid = Instant::now();
++        lay(&incoming, 40);
++        let read = reader.join().expect("its page came");
++        assert!(
++            read - laid < Duration::from_millis(500),
++            "not only once it looked again"
++        );
++    });
++    for index in (30..64).filter(|index| *index != 40) {
++        lay(&incoming, index);
++    }
++    incoming.complete().expect("every page is here");
++    drop(incoming);
++    removed(&control, vec![(region, mapping)]);
++    forgotten(&control, [&name]);
++    base.forgotten(&control);
++}
++
+ /// Hands in, all over again, a layer of 64 pages that was given up with page
+ /// 1 here: once a page that was missing comes, and not before, the others are
+ /// waited for once more, and come. So also when storage never let go of it.
+diff --git a/worker/kernel/zig/Layer.zig b/worker/kernel/zig/Layer.zig
+index 2f8cff23abce9d15d2104a1ce4b39c2c11eafa2c..140bb366b0f3a6239f0c155248d3540a75182b8e 100644
+--- a/worker/kernel/zig/Layer.zig
++++ b/worker/kernel/zig/Layer.zig
+@@ -237,17 +237,25 @@ pub fn tell(layer: *Layer) void {
+     if (@atomicLoad(?*kernel.Arrivals, &layer.arrivals, .acquire)) |arrivals| kernel.arrivals.tell(arrivals);
+ }
+ 
++/// Wakes who waits for one of the `count` pages from `first` on, just laid.
++pub fn tellLaid(layer: *Layer, first: u64, count: u64) void {
++    if (@atomicLoad(?*kernel.Arrivals, &layer.arrivals, .acquire)) |arrivals| kernel.arrivals.laid(arrivals, first, count);
++}
++
+ /// Asks storage for the page at `index` before the others.
+ pub fn ask(layer: *Layer, index: u64) void {
+     if (@atomicLoad(?*kernel.Arrivals, &layer.arrivals, .acquire)) |arrivals| kernel.arrivals.ask(arrivals, index);
+ }
+ 
+-/// Waits until the page at `index` is here or the layer is given up; false
++/// Asks for the page at `index` and waits until it is here or the layer is given up; false
+ /// when the task is dying first. With the layer held and no lock held.
+ /// A layer nobody hands in any more and that got nothing for a while is
+ /// given up here (arriving_seconds).
+ pub fn waitFor(layer: *Layer, index: u64) bool {
+     const arrivals = @atomicLoad(?*kernel.Arrivals, &layer.arrivals, .acquire) orelse return true;
++    // Asked for once, and again each second it has not come: storage may have
++    // started anew meanwhile.
++    var asks = true;
+     while (true) {
+         const seen = kernel.arrivals.seen(arrivals);
+         if (!layer.awaits(index) or layer.isGivenUp()) return true;
+@@ -255,8 +263,10 @@ pub fn waitFor(layer: *Layer, index: u64) bool {
+             layer.giveUp();
+             return true;
+         }
+-        layer.ask(index);
+-        if (kernel.arrivals.wait(arrivals, seen) != 0) return false;
++        if (asks) layer.ask(index);
++        const waited = kernel.arrivals.wait(arrivals, index, seen);
++        if (waited < 0) return false;
++        asks = waited != 0;
+     }
+ }
+ 
+diff --git a/worker/kernel/zig/fault.zig b/worker/kernel/zig/fault.zig
+index 3ae7a37fcf05dfed7399ab22816505fc28c77eef..a4131dd1c09aa74ab1d37b42fe658e315a95711a 100644
+--- a/worker/kernel/zig/fault.zig
++++ b/worker/kernel/zig/fault.zig
+@@ -96,14 +96,17 @@ fn arrived(region: *Region, bucket: u32, index: u64, fault: *kernel.VmFault, map
+         layer.hold();
+         defer layer.put();
+         kernel.lock.releaseBucket(region.table, bucket);
+-        layer.ask(index);
+         // page_mkwrite can neither drop its lock nor be retried; see below.
+         if (mapped) {
++            layer.ask(index);
+             region.zap(index, 1);
+             return @intCast(kernel.fault.nopage());
+         }
+         switch (kernel.fault.waiting(fault)) {
+-            .not_at_all => return @intCast(kernel.fault.retry()),
++            .not_at_all => {
++                layer.ask(index);
++                return @intCast(kernel.fault.retry());
++            },
+             .after_release => {
+                 kernel.fault.release(fault);
+                 _ = layer.waitFor(index);
+diff --git a/worker/kernel/zig/kernel.zig b/worker/kernel/zig/kernel.zig
+index 3c35e348cec2e9031600e1162d68f9f330315b14..3684aabb70b4788bcae9885248262445521d64bb 100644
+--- a/worker/kernel/zig/kernel.zig
++++ b/worker/kernel/zig/kernel.zig
+@@ -195,9 +195,10 @@ pub const arrivals = struct {
+     extern fn virtax_arrivals_free(which: *Arrivals) void;
+     extern fn virtax_arrivals_seen(of: *Arrivals) u64;
+     extern fn virtax_arrivals_tell(of: *Arrivals) void;
++    extern fn virtax_arrivals_laid(of: *Arrivals, first: u64, count: u64) void;
+     extern fn virtax_arrivals_end(of: *Arrivals) void;
+     pub const end = virtax_arrivals_end;
+-    extern fn virtax_arrivals_wait(of: *Arrivals, seen: u64) c_int;
++    extern fn virtax_arrivals_wait(of: *Arrivals, index: u64, seen: u64) c_int;
+     extern fn virtax_arrivals_stalled(of: *Arrivals) bool;
+     extern fn virtax_arrivals_ask(of: *Arrivals, index: u64) void;
+     extern fn virtax_arrivals_take(of: *Arrivals, index: *u64) bool;
+@@ -206,6 +207,7 @@ pub const arrivals = struct {
+     pub const free = virtax_arrivals_free;
+     pub const seen = virtax_arrivals_seen;
+     pub const tell = virtax_arrivals_tell;
++    pub const laid = virtax_arrivals_laid;
+     pub const wait = virtax_arrivals_wait;
+     pub const stalled = virtax_arrivals_stalled;
+     pub const ask = virtax_arrivals_ask;
+diff --git a/worker/kernel/zig/storage.zig b/worker/kernel/zig/storage.zig
+index 435f590c8f5d31bb5d412312dd863854c996e38d..ecc8c9a88753ebc91d02dd8f40034b2ccba40352 100644
+--- a/worker/kernel/zig/storage.zig
++++ b/worker/kernel/zig/storage.zig
+@@ -145,7 +145,7 @@ export fn virtax_storage_lay(layer: *Layer, first: u64, count: u64, pages: [*]*k
+     }
+     // One handed in again that was here already says nothing of the rest.
+     if (came) layer.comeBack();
+-    if (laid.* != 0) layer.tell();
++    if (laid.* != 0) layer.tellLaid(first, laid.*);
+     return answer;
+ }
+ 
+diff --git a/worker/storage/src/engine/engine.rs b/worker/storage/src/engine/engine.rs
+index 7ee51581e21d206513c1e52207c21b2afc41719b..10de8a0cf300743dcc06d63a9d1751f75790d673 100644
+--- a/worker/storage/src/engine/engine.rs
++++ b/worker/storage/src/engine/engine.rs
+@@ -260,7 +260,7 @@ impl Engine {
+                 cluster,
+                 chunk,
+                 writer,
+-                super::pieces::Pieces::new(pieces.max(3), super::format::PIECE as usize),
++                super::pieces::Pieces::new(pieces.max(3), super::pool::Aside::whole_piece()),
+             )),
+             volumes: Arc::clone(&volumes),
+             layers: Mutex::new(HashMap::new()),
+diff --git a/worker/storage/src/engine/memory.rs b/worker/storage/src/engine/memory.rs
+index d4822e24a769d6cda406f7de53aaf6ce81fda6d3..dd8d39c08d32362f7543d483e92fc34c1de027ad 100644
+--- a/worker/storage/src/engine/memory.rs
++++ b/worker/storage/src/engine/memory.rs
+@@ -1,4 +1,4 @@
+-use std::collections::{BTreeMap, VecDeque};
++use std::collections::BTreeMap;
+ use std::fs;
+ use std::mem::DropGuard;
+ use std::sync::atomic::{AtomicU64, Ordering};
+@@ -14,23 +14,28 @@ use super::format::{
+     BLOCK, BLOCK_U64, MemoryHeader, MemoryIndex, PIECE, Saving, SavingPlace, SegmentKind, data_crc,
+     tag,
+ };
++use super::pace::Pace;
+ use super::pin::Said;
+ use super::place::{PoolPlace, Stream, flush_all};
+-use super::pool::{FilePool, PoolIo};
++use super::pool::{Aside, FilePool, PoolIo};
+ use super::store::escaped;
++use super::turns::{Data, Lanes, Read, STRETCH, Turn, Turns, Window};
+ use super::{EngineError, PageSink, PageSource};
+ 
+ const IN_FLIGHT: usize = 16;
+ const BRING_IN_FLIGHT: u64 = 1024;
+-/// The host module's stretch, by which it says what a machine used first.
+-const STRETCH: u64 = virtax_host_module::STRETCH;
+-/// The same while machines run on the layer as it arrives: a piece asked for
+-/// waits behind the reads under way, so few are, yet enough to keep the
+-/// pool busy.
+-const BRING_IN_FLIGHT_BEHIND: u64 = 16;
+ /// Writers handing a brought layer in to the host module: the module lays
+ /// each write's pages in one pass, and its rate grows up to eight of them.
+ const BRING_WRITERS: usize = 8;
++/// As many hand in what machines will need soon, while machines run on the
++/// layer as it arrives; the rest is left to writers that let machines go
++/// first, on half of the host's processors at most: a machine's thread that
++/// wakes finds another free, and need not wait for one of theirs.
++const BRING_WRITERS_AHEAD: usize = 4;
++/// How many hear what machines wait for. Each reads and hands in what it
++/// hears of itself: every hand it went through on the way would add a wait
++/// for a processor to the machine's.
++const BRING_HEARERS: usize = 8;
+ 
+ /// Time summed into a counter many threads add to.
+ #[derive(Default)]
+@@ -38,7 +43,11 @@ struct Spent(AtomicU64);
+ 
+ impl Spent {
+     fn since(&self, at: Instant) {
+-        let nanos = u64::try_from(at.elapsed().as_nanos()).unwrap_or(u64::MAX);
++        self.add(at.elapsed());
++    }
++
++    fn add(&self, spent: Duration) {
++        let nanos = u64::try_from(spent.as_nanos()).unwrap_or(u64::MAX);
+         self.0.fetch_add(nanos, Ordering::Relaxed);
+     }
+ 
+@@ -155,10 +164,11 @@ impl Runs {
+         (within < self.pages[index].size.0).then(|| (self.starts[index] + within) / PIECE)
+     }
+ 
+-    /// The pieces with any page of `stretches`, in their order, each once.
+-    fn pieces_of(&self, stretches: &[u32]) -> Vec<u64> {
+-        let mut listed = vec![false; self.total.div_ceil(PIECE) as usize];
+-        let mut pieces = Vec::new();
++    /// The pieces with any page of `stretches`, in their order, each once and
++    /// with those of the stretches it has pages of.
++    fn pieces_of(&self, stretches: &[u32]) -> Vec<(u64, Vec<u32>)> {
++        let mut place: Vec<u32> = vec![u32::MAX; self.total.div_ceil(PIECE) as usize];
++        let mut pieces: Vec<(u64, Vec<u32>)> = Vec::new();
+         for stretch in stretches {
+             let from = u64::from(*stretch) * STRETCH;
+             let end = from + STRETCH;
+@@ -172,8 +182,14 @@ impl Runs {
+                 let lo = start + from.saturating_sub(run.from.0);
+                 let hi = start + run.size.0.min(end - run.from.0);
+                 for piece in lo / PIECE..hi.div_ceil(PIECE) {
+-                    if !std::mem::replace(&mut listed[piece as usize], true) {
+-                        pieces.push(piece);
++                    let place = &mut place[piece as usize];
++                    if *place == u32::MAX {
++                        *place = pieces.len() as u32;
++                        pieces.push((piece, Vec::new()));
++                    }
++                    let held = &mut pieces[*place as usize].1;
++                    if !held.contains(stretch) {
++                        held.push(*stretch);
+                     }
+                 }
+             }
+@@ -194,72 +210,11 @@ impl Runs {
+     }
+ }
+ 
+-/// Which pieces of a layer to bring next: those machines wait for, in the
+-/// order they asked, then those a machine used first when it last woke, then
+-/// the rest from the first on, each once.
+-struct Turns {
+-    issued: Vec<bool>,
+-    asked: VecDeque<u64>,
+-    learned: VecDeque<u64>,
+-    next: u64,
+-    /// How many were brought because a machine waited for them.
+-    ahead: u64,
+-}
+-
+-impl Turns {
+-    fn new(pieces: u64) -> Self {
+-        Self {
+-            issued: vec![false; pieces as usize],
+-            asked: VecDeque::new(),
+-            learned: VecDeque::new(),
+-            next: 0,
+-            ahead: 0,
+-        }
+-    }
+-
+-    /// Brings `pieces`, in order, before all but those asked for.
+-    fn begin_with(&mut self, pieces: &[u64]) {
+-        self.learned = pieces.iter().copied().collect();
+-    }
+-
+-    fn ask(&mut self, piece: u64) {
+-        if !self.issued[piece as usize] && !self.asked.contains(&piece) {
+-            self.asked.push_back(piece);
+-        }
+-    }
+-
+-    /// The next piece, marked as taken: one asked for, or with `others` any.
+-    fn take(&mut self, others: bool) -> Option<u64> {
+-        while let Some(piece) = self.asked.pop_front() {
+-            if !std::mem::replace(&mut self.issued[piece as usize], true) {
+-                self.ahead += 1;
+-                return Some(piece);
+-            }
+-        }
+-        if !others {
+-            return None;
+-        }
+-        while let Some(piece) = self.learned.pop_front() {
+-            if !std::mem::replace(&mut self.issued[piece as usize], true) {
+-                return Some(piece);
+-            }
+-        }
+-        while self.next < self.issued.len() as u64 {
+-            let piece = self.next;
+-            self.next += 1;
+-            if !std::mem::replace(&mut self.issued[piece as usize], true) {
+-                return Some(piece);
+-            }
+-        }
+-        None
+-    }
+-}
+-
+ /// What a bring hears as it goes on.
+ enum Word {
+     Landed(Result<(), EngineError>),
+-    /// A machine waits for the page there.
+-    Asked(u64),
++    /// A turn taken because a machine waited is over.
++    Answered(Result<(), EngineError>),
+ }
+ 
+ fn check_pages(layer: &MemoryLayerName, pages: &[Pages]) -> Result<(), EngineError> {
+@@ -834,17 +789,17 @@ impl Engine {
+             segment: self.shared.segment,
+         };
+         let runs = Runs::new(index.pages);
+-        let pieces = runs.total.div_ceil(PIECE);
+         let crcs = &index.crcs;
+         let runs = &runs;
+         let any = &any;
+         let shared = &self.shared;
+         let stopped = || shared.is_stopped();
+-        let (arrived, pending) = mpsc::channel::<(u64, Result<Vec<u8>, EngineError>)>();
+-        let pending = Mutex::new(pending);
++        let lanes = Arc::new(Lanes::default());
+         let (done, finished) = mpsc::channel::<Word>();
+         let (pool, module, buffers) = (Spent::default(), Spent::default(), Spent::default());
+         let (pool, module, buffers) = (&pool, &module, &buffers);
++        let (yielded, answering) = (Spent::default(), Spent::default());
++        let (yielded, answering) = (&yielded, &answering);
+         // Set by the first write that fails: the other writers write
+         // nothing more, and the bring fails as soon as what was issued is in.
+         let given_up = std::sync::atomic::AtomicBool::new(false);
+@@ -858,75 +813,144 @@ impl Engine {
+                 what: format!("telling the pages of {any}"),
+                 source,
+             })?;
+-        let window = match behind {
+-            true => BRING_IN_FLIGHT_BEHIND,
+-            false => BRING_IN_FLIGHT,
++        let processors = thread::available_parallelism().map_or(1, usize::from);
++        let (ahead, rest) = match behind {
++            true => (
++                BRING_WRITERS_AHEAD.min(processors),
++                BRING_WRITERS.min(processors / 2).max(1),
++            ),
++            false => (0, BRING_WRITERS),
+         };
+         let over = std::sync::atomic::AtomicBool::new(false);
+         let over = &over;
++        let first = match behind {
++            true => runs.pieces_of(early.unwrap_or_default()),
++            false => Vec::new(),
++        };
++        let learned = first.len();
++        let turns = Mutex::new(Turns::new(runs.total, first));
++        let turns = || turns.lock().unwrap_or_else(PoisonError::into_inner);
++        // Hands in what `turn` does of its piece, all of whose bytes are
++        // `data`, unless the bring has failed.
++        let hand_in = |turn: &Turn, data: &[u8]| {
++            let piece = turn.piece;
++            if given_up.load(Ordering::Acquire) {
++                return Ok(());
++            }
++            if data_crc(data) != crcs[piece as usize] {
++                return Err(EngineError::Corrupt(
++                    any.clone(),
++                    format!("its piece {piece} does not match its checksum"),
++                ));
++            }
++            // The rest in small steps: the kernel lets a machine have the
++            // processor at the end of a call, seldom within one.
++            let step = match behind && !turn.ahead {
++                true => STRETCH as usize,
++                false => PIECE as usize,
++            };
++            let _place = (behind && !turn.ahead).then(|| shared.bring_the_rest.enter());
++            for (from, offset, part) in turn.order(&runs.parts(piece * PIECE, data.len() as u64)) {
++                for (nth, bytes) in data[offset..offset + part].chunks(step).enumerate() {
++                    let from = from + (nth * step) as u64;
++                    sink.write(from, bytes).map_err(|source| EngineError::Io {
++                        what: format!("handing in {} bytes at {from} of {any}", bytes.len()),
++                        source,
++                    })?;
++                }
++            }
++            Ok(())
++        };
++        // Reads and hands in, on this thread, what a machine waits for.
++        let answer_into = |turn: &Turn, aside: &mut Aside| {
++            let len = runs.piece_len(turn.piece);
++            let data = aside.room(len as usize);
++            let mut offset = 0;
++            for (ordinal, within, span) in layout.spans(header.data_at + turn.piece * PIECE, len) {
++                let place = places
++                    .get(&ordinal)
++                    .ok_or_else(|| EngineError::NotWhole(any.clone()))?;
++                let end = offset + span as usize;
++                place
++                    .pool
++                    .read_wanted(place.at + within, &mut data[offset..end])?;
++                offset = end;
++            }
++            hand_in(turn, data)
++        };
++        let answer = |turn: &Turn| {
++            if given_up.load(Ordering::Acquire) {
++                return Ok(());
++            }
++            let buffer = shared.pieces.take(Aside::whole_piece(), &stopped);
++            let mut aside = Aside::new(buffer.ok_or(EngineError::Stopped)?);
++            let handed = answer_into(turn, &mut aside);
++            shared.pieces.give(aside.into_buffer());
++            handed
++        };
++        // Nothing more is read or written: what was issued ends soon, and the
++        // layer is ordered again.
++        let give_up = || {
++            given_up.store(true, Ordering::Release);
++            turns().end();
++        };
++        let (hand_in, answer, turns, give_up) = (&hand_in, &answer, &turns, &give_up);
+         let brought = thread::scope(|scope| {
+-            for _ in 0..BRING_WRITERS {
++            // However this ends, those who wait for pieces do.
++            let ended = DropGuard::new(Arc::clone(&lanes), |lanes| {
++                over.store(true, Ordering::Release);
++                lanes.close();
++            });
++            for writer in 0..ahead + rest {
+                 let done = done.clone();
+-                let pending = &pending;
++                let lanes = &lanes;
+                 scope.spawn(move || {
++                    let ahead = writer < ahead;
++                    let mut pace = (behind && !ahead).then(Pace::of_this_thread);
+                     loop {
+                         let waited = Instant::now();
+-                        let next = pending
+-                            .lock()
+-                            .unwrap_or_else(PoisonError::into_inner)
+-                            .recv();
++                        let next = lanes.take(ahead);
+                         pool.since(waited);
+-                        let Ok((piece, outcome)) = next else {
++                        let Some(Read { turn, data }) = next else {
+                             return;
+                         };
+                         let handing = Instant::now();
+-                        let written = outcome.and_then(|data| {
+-                            if given_up.load(std::sync::atomic::Ordering::Acquire) {
++                        let written = data.and_then(|data| match data {
++                            Data::Pooled(data) => {
++                                let handed = hand_in(&turn, &data);
+                                 shared.pieces.give(data);
+-                                return Ok(());
++                                handed
+                             }
+-                            let handed = if data_crc(&data) == crcs[piece as usize] {
+-                                runs.parts(piece * PIECE, data.len() as u64)
+-                                    .into_iter()
+-                                    .try_for_each(|(from, offset, part)| {
+-                                        sink.write(from, &data[offset..offset + part]).map_err(
+-                                            |source| EngineError::Io {
+-                                                what: format!(
+-                                                    "handing in {part} bytes at {from} of {any}"
+-                                                ),
+-                                                source,
+-                                            },
+-                                        )
+-                                    })
+-                            } else {
+-                                Err(EngineError::Corrupt(
+-                                    any.clone(),
+-                                    format!("its piece {piece} does not match its checksum"),
+-                                ))
+-                            };
+-                            shared.pieces.give(data);
+-                            handed
++                            Data::Aside(data) => {
++                                let handed = hand_in(&turn, data.read());
++                                shared.pieces.give(data.into_buffer());
++                                handed
++                            }
++                            Data::Unread => answer(&turn),
+                         });
+                         module.since(handing);
+                         if written.is_err() {
+-                            given_up.store(true, std::sync::atomic::Ordering::Release);
++                            give_up();
+                         }
+                         if done.send(Word::Landed(written)).is_err() {
+                             return;
+                         }
++                        if let Some(pace) = &mut pace {
++                            let away = pace.away();
++                            if !away.is_zero() && !given_up.load(Ordering::Acquire) {
++                                thread::sleep(away);
++                                yielded.add(away);
++                            }
++                        }
+                     }
+                 });
+             }
+-            if behind {
++            for _ in 0..if behind { BRING_HEARERS } else { 0 } {
+                 let done = done.clone();
+                 scope.spawn(move || {
+                     while !over.load(Ordering::Acquire) {
+-                        match sink.wanted() {
+-                            Ok(wanted) => {
+-                                for at in wanted {
+-                                    let _ = done.send(Word::Asked(at));
+-                                }
+-                            }
++                        let wanted = match sink.wanted() {
++                            Ok(wanted) => wanted,
+                             // Then nothing is brought ahead of its turn, and
+                             // everything still comes.
+                             Err(error) => {
+@@ -935,26 +959,76 @@ impl Engine {
+                                 }
+                                 return;
+                             }
++                        };
++                        for at in wanted {
++                            let heard = Instant::now();
++                            let Some(piece) = runs.piece_of(at) else {
++                                continue;
++                            };
++                            // Not held while it is read.
++                            let turn = turns().ask(piece, (at / STRETCH) as u32);
++                            let Some(turn) = turn else {
++                                continue;
++                            };
++                            let answered = answer(&turn);
++                            answering.since(heard);
++                            if answered.is_err() {
++                                give_up();
++                            }
++                            if done.send(Word::Answered(answered)).is_err() {
++                                return;
++                            }
+                         }
+                     }
+                 });
+             }
+             drop(done);
+-            let mut turns = Turns::new(pieces);
+-            if behind {
+-                turns.begin_with(&runs.pieces_of(early.unwrap_or_default()));
+-            }
+-            let learned = turns.learned.len();
+             let mut issued = 0u64;
+             let mut landed = 0u64;
++            let mut answered = 0u64;
++            let mut window = Window::of(ahead + rest);
+             let mut failure = None;
+             loop {
+-                while failure.is_none() {
+-                    let Some(piece) = turns.take(issued - landed < window) else {
++                while failure.is_none()
++                    && issued - landed < if behind { window.now } else { BRING_IN_FLIGHT }
++                {
++                    let Some(turn) = turns().take() else {
+                         break;
+                     };
++                    let piece = turn.piece;
+                     let len = runs.piece_len(piece);
+                     let spans = layout.spans(header.data_at + piece * PIECE, len);
++                    if behind {
++                        let (lanes, shared) = (Arc::clone(&lanes), Arc::clone(shared));
++                        // One that lies in two segments, as few do, is read by
++                        // who hands it in.
++                        if let [(ordinal, within, span)] = spans[..]
++                            && let Some(place) = places.get(&ordinal)
++                        {
++                            let taken = shared.pieces.take(Aside::whole_piece(), &stopped);
++                            let Some(into) = taken.map(Aside::new) else {
++                                failure = Some(EngineError::Stopped);
++                                break;
++                            };
++                            place.pool.read_behind_then(
++                                place.at + within,
++                                span as usize,
++                                into,
++                                turn.ahead,
++                                Box::new(move |read| {
++                                    if read.is_err() {
++                                        shared.pieces.lost();
++                                    }
++                                    let read = read.map(Data::Aside);
++                                    lanes.arrived(turn, read.map_err(EngineError::from));
++                                }),
++                            );
++                        } else {
++                            lanes.arrived(turn, Ok(Data::Unread));
++                        }
++                        issued += 1;
++                        continue;
++                    }
+                     if let [(ordinal, within, span)] = spans[..]
+                         && let Some(place) = places.get(&ordinal)
+                     {
+@@ -965,7 +1039,7 @@ impl Engine {
+                             failure = Some(EngineError::Stopped);
+                             break;
+                         };
+-                        let (arrived, shared) = (arrived.clone(), Arc::clone(shared));
++                        let (lanes, shared) = (Arc::clone(&lanes), Arc::clone(shared));
+                         place.pool.read_into_then(
+                             place.at + within,
+                             into,
+@@ -973,7 +1047,10 @@ impl Engine {
+                                 if read.is_err() {
+                                     shared.pieces.lost();
+                                 }
+-                                let _ = arrived.send((piece, read.map_err(EngineError::from)));
++                                lanes.arrived(
++                                    turn,
++                                    read.map(Data::Pooled).map_err(EngineError::from),
++                                );
+                             }),
+                         );
+                         issued += 1;
+@@ -994,7 +1071,7 @@ impl Engine {
+                     let mut offset = 0usize;
+                     for (ordinal, within, span) in spans {
+                         let place = places.get(&ordinal).cloned();
+-                        let arrived = arrived.clone();
++                        let (lanes, turn) = (Arc::clone(&lanes), turn.clone());
+                         let gathering = Arc::clone(&gathering);
+                         let at = offset;
+                         let fail = |gathering: &Mutex<Gathering>, error: EngineError| {
+@@ -1005,7 +1082,7 @@ impl Engine {
+                             held.failed = true;
+                             shared.pieces.give(std::mem::take(&mut held.data));
+                             drop(held);
+-                            let _ = arrived.send((piece, Err(error)));
++                            lanes.arrived(turn.clone(), Err(error));
+                         };
+                         let Some(place) = place else {
+                             fail(&gathering, EngineError::NotWhole(any.clone()));
+@@ -1048,25 +1125,35 @@ impl Engine {
+                                     }
+                                 };
+                                 drop(held);
+-                                let _ = arrived.send((piece, outcome));
++                                lanes.arrived(turn, outcome.map(Data::Pooled));
+                             }),
+                         );
+                         offset += span as usize;
+                     }
+                     issued += 1;
+                 }
++                if failure.is_some() {
++                    give_up();
++                }
+                 if landed == issued {
+-                    break;
++                    let mut turns = turns();
++                    if answered == turns.asked {
++                        turns.end();
++                        break;
++                    }
+                 }
+                 match finished.recv() {
+-                    Ok(Word::Landed(Ok(()))) => landed += 1,
+-                    Ok(Word::Landed(Err(error))) => {
++                    Ok(Word::Landed(outcome)) => {
+                         landed += 1;
+-                        failure.get_or_insert(error);
++                        window.landed(lanes.held());
++                        if let Err(error) = outcome {
++                            failure.get_or_insert(error);
++                        }
+                     }
+-                    Ok(Word::Asked(at)) => {
+-                        if let Some(piece) = runs.piece_of(at) {
+-                            turns.ask(piece);
++                    Ok(Word::Answered(outcome)) => {
++                        answered += 1;
++                        if let Err(error) = outcome {
++                            failure.get_or_insert(error);
+                         }
+                     }
+                     Err(_) => {
+@@ -1075,32 +1162,34 @@ impl Engine {
+                     }
+                 }
+             }
+-            drop(arrived);
+-            over.store(true, Ordering::Release);
++            drop(ended);
+             if let Some(failure) = failure {
+                 return Err(failure);
+             }
+-            // Finished here, which lets the thread that hears what is asked
++            // Finished here, which lets the threads that hear what is asked
+             // go at once.
+             let finishing = Instant::now();
+             sink.finish().map_err(|source| EngineError::Io {
+                 what: format!("finishing layer of memory {layer}"),
+                 source,
+             })?;
+-            Ok((finishing.elapsed(), learned, turns.ahead))
++            Ok((finishing.elapsed(), answered))
+         });
+-        let (finishing, learned, ahead) = brought?;
++        let (finishing, asked) = brought?;
+         tracing::info!(
+             %layer,
+             bytes = runs.total,
+             took = ?started.elapsed(),
+-            pool_wait_ms = pool.ms(BRING_WRITERS),
+-            module_write_ms = module.ms(BRING_WRITERS),
++            pool_wait_ms = pool.ms(ahead + rest),
++            module_write_ms = module.ms(ahead + rest),
+             buffers_wait_ms = buffers.ms(1),
+             finish_ms = ms(finishing),
++            yielded_ms = yielded.ms(rest),
+             behind,
+             learned,
+-            ahead,
++            asked,
++            // What each took from being heard of to being handed in.
++            asked_us = answering.ms(1) * 1000 / asked.max(1),
+             from,
+             "a layer of memory was brought"
+         );
+@@ -1309,7 +1398,10 @@ mod tests {
+                 .filter_map(|page| runs.piece_of(stretch * STRETCH + page * BLOCK_U64))
+                 .collect();
+             lie_in.dedup();
+-            assert_eq!(runs.pieces_of(&[stretch as u32]), lie_in, "{stretch}");
++            let found = runs.pieces_of(&[stretch as u32]);
++            assert!(found.iter().all(|(_, held)| *held == [stretch as u32]));
++            let pieces: Vec<u64> = found.iter().map(|(piece, _)| *piece).collect();
++            assert_eq!(pieces, lie_in, "{stretch}");
+         }
+         assert_eq!(
+             runs.pieces_of(&[3, 0, 3, u32::MAX]),
+diff --git a/worker/storage/src/engine/mod.rs b/worker/storage/src/engine/mod.rs
+index fae9f3262677365ca7e53b4c8168c3ec9056a988..9451ba640ad2832fb4dd591838dd2aa2714b3077 100644
+--- a/worker/storage/src/engine/mod.rs
++++ b/worker/storage/src/engine/mod.rs
+@@ -10,6 +10,7 @@ pub use format::{BLOCK, SegmentHeader, SegmentKind};
+ mod import;
+ mod layer;
+ mod memory;
++mod pace;
+ mod pieces;
+ mod pin;
+ mod place;
+@@ -19,6 +20,7 @@ pub mod serving;
+ mod shared;
+ mod state;
+ mod store;
++mod turns;
+ mod usage;
+ 
+ use std::collections::HashMap;
+@@ -41,7 +43,7 @@ pub use layer::NewestCheckpoint;
+ pub use layer::Twice;
+ pub use layer::{KEPT_FOR_FOLLOWER_MOST, LOG_BOUND_PERCENT, LogStats};
+ pub use place::{Readability, readability};
+-pub use pool::{FilePool, LetGo, PoolFailure, PoolIo, ReadDone, WriteDone};
++pub use pool::{Aside, AsideDone, FilePool, LetGo, PoolFailure, PoolIo, ReadDone, WriteDone};
+ pub use room::RoomKept;
+ pub use virtax_host_module::Pages;
+ 
+diff --git a/worker/storage/src/engine/pace.rs b/worker/storage/src/engine/pace.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..19e86445b127cf17634169832e07a33c98d51fc8
+--- /dev/null
++++ b/worker/storage/src/engine/pace.rs
+@@ -0,0 +1,206 @@
++//! How the threads that bring the rest of a machine's memory leave the
++//! host's processors to machines that run already.
++//!
++//! A lower priority alone does not: the storage server and the machines are
++//! in control groups of their own, and a priority counts only within one. So
++//! each thread looks at how long it stood in line for a processor while it
++//! handed in a piece. If it did, someone else wanted that processor, and it
++//! stays away for a multiple of that time; where processors are free it never
++//! does.
++
++use std::fs::File;
++use std::os::unix::fs::FileExt;
++use std::sync::{Condvar, Mutex, PoisonError};
++use std::time::Duration;
++
++/// How many times as long as it stood in line a thread stays away: it takes
++/// about a tenth of a processor others want all of.
++const AWAY: u32 = 8;
++/// The longest it stays away after one piece, so that the rest of the memory
++/// comes in bounded time on a host that is always busy.
++const LONGEST: Duration = Duration::from_millis(10);
++/// Less than this in line is no sign of anyone: a thread woken up is in line
++/// for a moment on a free processor too.
++const NOTHING: Duration = Duration::from_micros(100);
++
++/// How many threads of all layers together hand in the rest at a time.
++pub(super) struct Few {
++    free: Mutex<usize>,
++    left: Condvar,
++}
++
++impl Few {
++    pub fn of(most: usize) -> Self {
++        Self {
++            free: Mutex::new(most.max(1)),
++            left: Condvar::new(),
++        }
++    }
++
++    fn free(&self) -> std::sync::MutexGuard<'_, usize> {
++        self.free.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++
++    /// Waits for a place, held until what is returned is dropped. Whoever
++    /// holds one must wait for nothing another who wants one may hold.
++    pub fn enter(&self) -> OneOfFew<'_> {
++        let mut free = self
++            .left
++            .wait_while(self.free(), |free| *free == 0)
++            .unwrap_or_else(PoisonError::into_inner);
++        *free -= 1;
++        OneOfFew(self)
++    }
++}
++
++pub(super) struct OneOfFew<'a>(&'a Few);
++
++impl Drop for OneOfFew<'_> {
++    fn drop(&mut self) {
++        *self.0.free() += 1;
++        self.0.left.notify_one();
++    }
++}
++
++pub(super) struct Pace {
++    /// The kernel's count of how long this thread ran, stood in line and how
++    /// often, in nanoseconds; none on a kernel that does not count.
++    counts: Option<File>,
++    before: Duration,
++}
++
++impl Pace {
++    /// Of the calling thread, which from now on gives way to others.
++    pub fn of_this_thread() -> Self {
++        give_way();
++        let counts = File::open("/proc/thread-self/schedstat")
++            .inspect_err(|error| {
++                tracing::debug!(%error, "how long this thread waits for a processor is not known");
++            })
++            .ok();
++        let mut pace = Self {
++            counts,
++            before: Duration::ZERO,
++        };
++        pace.before = pace.in_line().unwrap_or_default();
++        pace
++    }
++
++    fn in_line(&self) -> Option<Duration> {
++        let mut text = [0; 96];
++        let len = self.counts.as_ref()?.read_at(&mut text, 0).ok()?;
++        parsed(text.get(..len)?)
++    }
++
++    /// How long to stay away, after a piece.
++    pub fn away(&mut self) -> Duration {
++        let Some(now) = self.in_line() else {
++            return Duration::ZERO;
++        };
++        let stood = now.saturating_sub(self.before);
++        self.before = now;
++        away_for(stood)
++    }
++}
++
++fn parsed(counts: &[u8]) -> Option<Duration> {
++    let counts = std::str::from_utf8(counts).ok()?;
++    let nanos = counts.split_ascii_whitespace().nth(1)?.parse().ok()?;
++    Some(Duration::from_nanos(nanos))
++}
++
++fn away_for(stood: Duration) -> Duration {
++    match stood < NOTHING {
++        true => Duration::ZERO,
++        false => (stood * AWAY).min(LONGEST),
++    }
++}
++
++/// The calling thread goes after the storage server's other threads, and is
++/// taken off its processor soon after someone else wants it: it would
++/// otherwise keep it for the kernel's slice, over a millisecond, each time a
++/// machine's thread is woken by the page it waited for.
++fn give_way() {
++    const NICE: i32 = 10;
++    /// The least the kernel takes.
++    const SLICE: u64 = 100_000;
++    // SAFETY: plain numbers, all of which may be zero.
++    let mut attributes: libc::sched_attr = unsafe { std::mem::zeroed() };
++    attributes.size = size_of::<libc::sched_attr>() as u32;
++    attributes.sched_policy = libc::SCHED_OTHER as u32;
++    attributes.sched_nice = NICE;
++    attributes.sched_runtime = SLICE;
++    // SAFETY: the kernel reads as many bytes as `size` says, all of them
++    // `attributes`'s; 0 is the calling thread alone.
++    let set = unsafe {
++        libc::syscall(
++            libc::SYS_sched_setattr,
++            0,
++            std::ptr::from_ref(&attributes),
++            0,
++        )
++    };
++    if set != 0 {
++        tracing::debug!(error = %std::io::Error::last_os_error(), "memory is brought at the priority of others");
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_thread_stays_away_only_once_it_stood_in_line_and_never_for_long() {
++        assert_eq!(away_for(Duration::ZERO), Duration::ZERO);
++        assert_eq!(away_for(Duration::from_micros(99)), Duration::ZERO);
++        assert_eq!(
++            away_for(Duration::from_micros(500)),
++            Duration::from_millis(4)
++        );
++        assert_eq!(away_for(Duration::from_secs(9)), LONGEST);
++    }
++
++    #[test]
++    fn no_more_than_a_few_hand_in_at_a_time_and_each_leaves_its_place() {
++        use std::sync::atomic::{AtomicUsize, Ordering};
++        let few = Few::of(2);
++        let (inside, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
++        std::thread::scope(|scope| {
++            for _ in 0..6 {
++                scope.spawn(|| {
++                    for _ in 0..20 {
++                        let _place = few.enter();
++                        most.fetch_max(inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
++                        std::thread::sleep(Duration::from_micros(50));
++                        inside.fetch_sub(1, Ordering::SeqCst);
++                    }
++                });
++            }
++        });
++        assert_eq!(most.into_inner(), 2);
++        assert_eq!(*few.free(), 2, "every place was left");
++        assert_eq!(*Few::of(0).free(), 1, "never none");
++    }
++
++    #[test]
++    fn the_kernels_counts_are_read() {
++        assert_eq!(
++            parsed(b"5000 1234567 8\n"),
++            Some(Duration::from_nanos(1_234_567))
++        );
++        assert_eq!(parsed(b"0\n"), None);
++        assert_eq!(parsed(b""), None);
++        std::thread::spawn(|| {
++            let mut pace = Pace::of_this_thread();
++            // SAFETY: getpriority takes numbers; 0 is this thread.
++            let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
++            assert_eq!(nice, 10);
++            if pace.counts.is_some() {
++                assert!(pace.in_line().is_some(), "the counts are understood");
++            }
++            assert!(pace.away() <= LONGEST);
++        })
++        .join()
++        .expect("the thread");
++    }
++}
+diff --git a/worker/storage/src/engine/pieces.rs b/worker/storage/src/engine/pieces.rs
+index 8eddfb932809604bc84d4fa56d21bbe8830f2a5f..d64021e5a671eea9cb3e04342631026edad710f7 100644
+--- a/worker/storage/src/engine/pieces.rs
++++ b/worker/storage/src/engine/pieces.rs
+@@ -59,7 +59,9 @@ impl Pieces {
+                 held.made += 1;
+                 held.out += 1;
+                 held.most_out = held.most_out.max(held.out);
+-                return Some(vec![0; len]);
++                let mut piece = Vec::with_capacity(self.size);
++                piece.resize(len, 0);
++                return Some(piece);
+             }
+             if stopped() {
+                 return None;
+diff --git a/worker/storage/src/engine/pool.rs b/worker/storage/src/engine/pool.rs
+index 4c430d0d6600e4d000ff7987db37eae4891d8ed2..3d4376fc4a91095bc06792474a2f5ab3dcf6fb31 100644
+--- a/worker/storage/src/engine/pool.rs
++++ b/worker/storage/src/engine/pool.rs
+@@ -1,5 +1,6 @@
+ use std::fs::{File, OpenOptions};
+-use std::os::unix::fs::FileExt;
++use std::os::fd::AsRawFd;
++use std::os::unix::fs::{FileExt, OpenOptionsExt};
+ use std::path::Path;
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{Arc, Condvar, Mutex};
+@@ -24,8 +25,55 @@ pub enum LetGo {
+ }
+ 
+ pub type ReadDone = Box<dyn FnOnce(Result<Vec<u8>, PoolFailure>) + Send>;
++pub type AsideDone = Box<dyn FnOnce(Result<Aside, PoolFailure>) + Send>;
+ pub type WriteDone = Box<dyn FnOnce(Result<(), PoolFailure>) + Send>;
+ 
++/// Memory to read a piece into, one of the engine's own buffers. What is read
++/// starts at a page, so that a disk can write to it without going through this
++/// host's cache.
++#[derive(Default)]
++pub struct Aside {
++    held: Vec<u8>,
++    from: usize,
++    len: usize,
++}
++
++impl Aside {
++    const PAGE: usize = 4096;
++
++    /// How large a buffer has room for a whole piece.
++    pub(super) const fn whole_piece() -> usize {
++        super::format::PIECE as usize + Self::PAGE
++    }
++
++    pub(super) fn new(held: Vec<u8>) -> Self {
++        Self {
++            held,
++            from: 0,
++            len: 0,
++        }
++    }
++
++    pub(super) fn into_buffer(self) -> Vec<u8> {
++        self.held
++    }
++
++    /// `len` bytes of it, to read into; what they hold is of no meaning.
++    pub fn room(&mut self, len: usize) -> &mut [u8] {
++        if self.held.len() < len + Self::PAGE {
++            self.held = vec![0; len + Self::PAGE];
++        }
++        self.from = self.held.as_ptr().align_offset(Self::PAGE);
++        self.len = len;
++        &mut self.held[self.from..][..len]
++    }
++
++    /// What was read into the room made last.
++    pub fn read(&self) -> &[u8] {
++        &self.held[self.from..][..self.len]
++    }
++}
++
+ pub trait PoolIo: Send + Sync {
+     fn size(&self) -> u64;
+     /// Asks the volume for its size again, as when it was made larger while in
+@@ -35,6 +83,12 @@ pub trait PoolIo: Send + Sync {
+     }
+     fn block(&self) -> u32;
+     fn read(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure>;
++    /// As [`PoolIo::read`], of memory a machine waits for: what is read need
++    /// not be kept in this host's cache, for the machine has it then. It is
++    /// quickest into memory that starts at a page.
++    fn read_wanted(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
++        self.read(at, into)
++    }
+     fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure>;
+     fn write_zeroes(&self, at: u64, len: u64) -> Result<(), PoolFailure>;
+     fn flush(&self) -> Result<(), PoolFailure>;
+@@ -154,18 +208,53 @@ pub trait PoolIo: Send + Sync {
+         self.read_then(at, into.len(), done);
+     }
+ 
++    /// As [`PoolIo::read_into_then`] of `len` bytes, for memory of machines that run while
++    /// it comes: `ahead` when one will need it soon, and
++    /// otherwise behind everything someone waits on. As with
++    /// [`PoolIo::read_wanted`], it need not be kept in this host's cache.
++    fn read_behind_then(&self, at: u64, len: usize, into: Aside, ahead: bool, done: AsideDone) {
++        let mut held = into.held;
++        held.resize(len, 0);
++        let done: ReadDone = Box::new(move |read| {
++            done(read.map(|held| Aside { held, from: 0, len }));
++        });
++        match ahead {
++            true => self.read_into_then(at, held, done),
++            false => virtax_pool::in_background(|| self.read_into_then(at, held, done)),
++        }
++    }
++
+     /// Writes `data` at `at`, holding a share of it only until the write is done.
+     fn write_bytes_then(&self, at: u64, data: Bytes, done: WriteDone) {
+         self.write_then(at, Arc::from(&data[..]), done);
+     }
+ }
+ 
++/// `file` opened once more, to read past the host's cache.
++fn past(file: &File) -> Option<File> {
++    OpenOptions::new()
++        .read(true)
++        .custom_flags(libc::O_DIRECT)
++        .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
++        .inspect_err(
++            |error| tracing::debug!(%error, "the pool's file is read through this host's cache"),
++        )
++        .ok()
++}
++
+ enum Command {
+     Read {
+         at: u64,
+         into: Vec<u8>,
+         done: ReadDone,
+     },
++    /// Past the host's cache, if it can be.
++    ReadPast {
++        at: u64,
++        len: usize,
++        into: Aside,
++        done: AsideDone,
++    },
+     Write {
+         at: u64,
+         data: Bytes,
+@@ -175,6 +264,8 @@ enum Command {
+ 
+ struct FileShared {
+     file: File,
++    /// The same file, read past the host's cache; none where it cannot be.
++    past: Option<File>,
+     size: AtomicU64,
+     block: u32,
+     delay: AtomicU64,
+@@ -223,6 +314,26 @@ impl FileShared {
+             .map_err(|error| PoolFailure(error.to_string()))
+     }
+ 
++    /// As [`FileShared::read`], past the host's cache if `into` starts at a
++    /// page: a read through the cache takes a page of memory for each page
++    /// read, which costs the processors more than reading and copying do.
++    /// What cannot be read so, or fails, is read as ever.
++    fn read_past(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
++        self.check(at, into.len() as u64)?;
++        self.count()?;
++        self.read_bytes
++            .fetch_add(into.len() as u64, Ordering::Relaxed);
++        if let Some(past) = &self.past
++            && into.as_ptr().addr().is_multiple_of(Aside::PAGE)
++            && past.read_exact_at(into, at).is_ok()
++        {
++            return Ok(());
++        }
++        self.file
++            .read_exact_at(into, at)
++            .map_err(|error| PoolFailure(error.to_string()))
++    }
++
+     fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+         self.check(at, data.len() as u64)?;
+         self.count()?;
+@@ -300,6 +411,7 @@ impl FilePool {
+ 
+     fn with(file: File, size: u64, block: u32, threads: usize) -> Self {
+         let shared = Arc::new(FileShared {
++            past: past(&file),
+             file,
+             size: AtomicU64::new(size),
+             block,
+@@ -321,6 +433,15 @@ impl FilePool {
+                         Command::Read { at, mut into, done } => {
+                             done(shared.read(at, &mut into).map(|()| into))
+                         }
++                        Command::ReadPast {
++                            at,
++                            len,
++                            mut into,
++                            done,
++                        } => {
++                            let read = shared.read_past(at, into.room(len));
++                            done(read.map(|()| into));
++                        }
+                         Command::Write { at, data, done } => {
+                             let written = shared.write(at, &data);
+                             drop(data);
+@@ -362,6 +483,7 @@ impl FilePool {
+             let failure = PoolFailure("the file pool has stopped".to_owned());
+             match command {
+                 Command::Read { done, .. } => done(Err(failure)),
++                Command::ReadPast { done, .. } => done(Err(failure)),
+                 Command::Write { done, .. } => done(Err(failure)),
+             }
+         }
+@@ -399,6 +521,10 @@ impl PoolIo for FilePool {
+         self.shared.read(at, into)
+     }
+ 
++    fn read_wanted(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
++        self.shared.read_past(at, into)
++    }
++
+     fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+         self.shared.write(at, data)
+     }
+@@ -442,6 +568,19 @@ impl PoolIo for FilePool {
+         self.send(Command::Read { at, into, done });
+     }
+ 
++    fn read_behind_then(&self, at: u64, len: usize, into: Aside, ahead: bool, done: AsideDone) {
++        let command = Command::ReadPast {
++            at,
++            len,
++            into,
++            done,
++        };
++        match ahead {
++            true => self.send(command),
++            false => virtax_pool::in_background(|| self.send(command)),
++        }
++    }
++
+     fn write_bytes_then(&self, at: u64, data: Bytes, done: WriteDone) {
+         self.send(Command::Write { at, data, done });
+     }
+@@ -645,3 +784,64 @@ impl PoolIo for virtax_bucket::BucketPool {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use std::sync::mpsc;
++
++    use super::*;
++
++    #[test]
++    fn memory_read_behind_machines_is_the_files_wherever_it_lies() {
++        const SIZE: usize = 3 << 20;
++        let dir = tempfile::tempdir().expect("a directory");
++        let pool = FilePool::create(&dir.path().join("pool"), SIZE as u64, 512).expect("a pool");
++        let bytes: Vec<u8> = (0..SIZE).map(|at| (at / 512 + at % 251) as u8).collect();
++        // Not synced: what only the host's cache has is read too.
++        pool.write(0, &bytes).expect("written");
++        let read = |at: usize, len: usize, ahead: bool| {
++            let (done, came) = mpsc::channel();
++            pool.read_behind_then(
++                at as u64,
++                len,
++                Aside::default(),
++                ahead,
++                Box::new(move |read| done.send(read).expect("heard")),
++            );
++            came.recv().expect("an answer")
++        };
++        for (at, len) in [
++            (0, 1 << 20),
++            (512, 4096),
++            (SIZE - 512, 512),
++            (4096, 2 << 20),
++        ] {
++            for ahead in [true, false] {
++                let read = read(at, len, ahead).expect("read");
++                assert!(read.read() == &bytes[at..at + len], "{len} bytes at {at}");
++            }
++        }
++        let mut aside = Aside::default();
++        for from in [0, 16] {
++            let into = &mut aside.room((1 << 20) + 16)[from..][..1 << 20];
++            pool.read_wanted(512, into).expect("read");
++            assert!(into == &bytes[512..][..1 << 20], "into memory at {from}");
++        }
++        assert!(read(100, 512, true).is_err(), "not whole blocks");
++        assert!(read(SIZE, 512, false).is_err(), "past the end");
++        pool.set_broken(true);
++        assert!(read(0, 512, true).is_err(), "a pool that fails");
++    }
++
++    #[test]
++    fn memory_to_read_into_starts_at_a_page() {
++        let mut aside = Aside::default();
++        for len in [512, 1 << 20, 4096] {
++            let room = aside.room(len);
++            assert_eq!(room.len(), len);
++            assert_eq!(room.as_ptr() as usize % Aside::PAGE, 0);
++            room.fill(len as u8 | 1);
++            assert_eq!(aside.read(), vec![len as u8 | 1; len]);
++        }
++    }
++}
+diff --git a/worker/storage/src/engine/shared.rs b/worker/storage/src/engine/shared.rs
+index d9003aae75aae754dc53e6bf6a5145d400e5cda5..aacd12d2780fb26f4f13fe18661c47837f428378 100644
+--- a/worker/storage/src/engine/shared.rs
++++ b/worker/storage/src/engine/shared.rs
+@@ -74,6 +74,9 @@ pub struct Shared {
+     pub chunk: u64,
+     pub writer: Mutex<super::store::Keeping>,
+     pub pieces: Pieces,
++    /// Who hands in what no machine waits for of layers machines run on, on
++    /// half the processors at most: the machines have the others.
++    pub bring_the_rest: super::pace::Few,
+     stopped: AtomicBool,
+     threads: Mutex<Vec<JoinHandle<()>>>,
+     /// Held by a stop for as long as it waits for the threads: a second
+@@ -140,6 +143,9 @@ impl Shared {
+             chunk,
+             writer: Mutex::new(writer.chunks),
+             pieces,
++            bring_the_rest: super::pace::Few::of(
++                std::thread::available_parallelism().map_or(1, usize::from) / 2,
++            ),
+             stopped: AtomicBool::new(false),
+             threads: Mutex::new(Vec::new()),
+             joining: Mutex::new(()),
+diff --git a/worker/storage/src/engine/turns.rs b/worker/storage/src/engine/turns.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..90c9884906dbfc7a07ce565eeb2b2eff2728c1ba
+--- /dev/null
++++ b/worker/storage/src/engine/turns.rs
+@@ -0,0 +1,521 @@
++//! In which order the pieces of a layer of memory come while machines run on
++//! it already, and in which order what was read of them is handed in.
++//!
++//! What a machine waits for goes before what machines used first when they
++//! last woke, and both before the rest: as pieces are read, as they are handed
++//! in, and within a piece. The rest is handed in by threads of a lower
++//! priority, which leave the processors to the machines.
++
++use std::collections::{BTreeMap, BTreeSet, VecDeque};
++use std::sync::{Condvar, Mutex, PoisonError};
++
++use super::EngineError;
++use super::format::PIECE;
++use super::pool::Aside;
++
++/// The host module's stretch, by which it says what a machine used first.
++pub(super) const STRETCH: u64 = virtax_host_module::STRETCH;
++
++/// How many stretches of what machines used first when they last woke, 64
++/// MiB, they will need soon. What they used later still comes before the rest,
++/// as politely as the rest: a machine that uses all of its memory would
++/// otherwise have all of it brought at its own expense.
++const SOON: usize = 1024;
++
++/// How many pieces nobody waits for yet are read or wait to be handed in at
++/// once: as many as keep those who hand them in busy, and no more, since a
++/// piece a machine waits for is read behind them.
++pub(super) struct Window {
++    pub now: u64,
++    enough: usize,
++}
++
++impl Window {
++    const LEAST: u64 = 2;
++    const MOST: u64 = 16;
++
++    /// For `writers` that hand pieces in.
++    pub fn of(writers: usize) -> Self {
++        Self {
++            now: 4,
++            enough: writers,
++        }
++    }
++
++    /// One landed, and `held` wait to be handed in.
++    pub fn landed(&mut self, held: usize) {
++        if held == 0 {
++            self.now = (self.now + 1).min(Self::MOST);
++        } else if held > self.enough {
++            self.now = (self.now - 1).max(Self::LEAST);
++        }
++    }
++}
++
++/// What is read of a layer next, and what is handed in of it once it is.
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub(super) struct Turn {
++    pub piece: u64,
++    /// The stretches handed in before the others.
++    pub first: Vec<u32>,
++    /// The stretches an earlier turn of the piece hands in.
++    pub done: Vec<u32>,
++    /// Whether only `first` is handed in, and the others in a later turn.
++    pub only: bool,
++    /// Whether a machine waits for it, or will need it soon.
++    pub ahead: bool,
++}
++
++/// One part of a piece: where its bytes go in the machine's memory, where
++/// they are in the piece, and how many.
++pub(super) type Part = (u64, usize, usize);
++
++impl Turn {
++    /// What of `parts`, the piece's, is handed in, in order.
++    pub fn order(&self, parts: &[Part]) -> Vec<Part> {
++        if self.first.is_empty() && self.done.is_empty() {
++            return parts.to_vec();
++        }
++        let mut before: Vec<(usize, Part)> = Vec::new();
++        let mut after: Vec<Part> = Vec::new();
++        for &(from, offset, len) in parts {
++            let mut at = 0;
++            while at < len {
++                let stretch = (from + at as u64) / STRETCH;
++                let end = ((stretch + 1) * STRETCH - from).min(len as u64) as usize;
++                let part = (from + at as u64, offset + at, end - at);
++                at = end;
++                let is = |other: &u32| u64::from(*other) == stretch;
++                if self.done.iter().any(is) {
++                    continue;
++                }
++                if let Some(place) = self.first.iter().position(is) {
++                    before.push((place, part));
++                } else if !self.only {
++                    match after.last_mut() {
++                        Some(last)
++                            if last.0 + last.2 as u64 == part.0 && last.1 + last.2 == part.1 =>
++                        {
++                            last.2 += part.2;
++                        }
++                        _ => after.push(part),
++                    }
++                }
++            }
++        }
++        before.sort_by_key(|(place, _)| *place);
++        before
++            .into_iter()
++            .map(|(_, part)| part)
++            .chain(after)
++            .collect()
++    }
++}
++
++/// Which pieces of a layer to read next: those with what a machine used first
++/// when it last woke, then the rest from the first on; and between them, at
++/// once, those machines wait for.
++pub(super) struct Turns {
++    total: u64,
++    /// The pieces all of which was taken, by one turn or the last of several.
++    whole: Vec<bool>,
++    /// The stretches taken of pieces by turns that hand in only those.
++    parts: BTreeMap<u64, Vec<u32>>,
++    /// What machines waited for, each once.
++    heard: BTreeSet<(u64, u32)>,
++    /// The pieces all of which is on its way at once, as a machine waited for
++    /// more than one stretch of them.
++    hastened: BTreeSet<u64>,
++    learned: VecDeque<(u64, Vec<u32>)>,
++    /// How many learned stretches were taken.
++    used: usize,
++    next: u64,
++    /// How many turns were taken because a machine waited.
++    pub asked: u64,
++    over: bool,
++}
++
++impl Turns {
++    /// Of a layer of `total` bytes, with the stretches in each piece that a
++    /// machine used first, in the order it did.
++    pub fn new(total: u64, learned: Vec<(u64, Vec<u32>)>) -> Self {
++        Self {
++            total,
++            whole: vec![false; total.div_ceil(PIECE) as usize],
++            parts: BTreeMap::new(),
++            heard: BTreeSet::new(),
++            hastened: BTreeSet::new(),
++            learned: learned.into(),
++            used: 0,
++            next: 0,
++            asked: 0,
++            over: false,
++        }
++    }
++
++    fn turn(&mut self, piece: u64, first: Vec<u32>, only: bool, ahead: bool) -> Turn {
++        let done = self.parts.get(&piece).cloned().unwrap_or_default();
++        match only {
++            true => self.parts.entry(piece).or_default().extend(&first),
++            false => self.whole[piece as usize] = true,
++        }
++        Turn {
++            piece,
++            first,
++            done,
++            only,
++            ahead,
++        }
++    }
++
++    /// A machine waits for a page in `stretch`, which `piece` has: the turn
++    /// that hands it in, or none when it is on its way at once already.
++    ///
++    /// The first time that stretch is all it hands in, since laying a whole
++    /// piece costs the machine more than reading it once more later costs the
++    /// pool; a machine that wants more of the piece gets all of it, once. One
++    /// whose turn was taken because nobody waited yet may stand behind others,
++    /// at the pool or for a processor: what is asked for is read and handed in
++    /// once more, and the module keeps whichever comes first.
++    pub fn ask(&mut self, piece: u64, stretch: u32) -> Option<Turn> {
++        if self.over || self.hastened.contains(&piece) {
++            return None;
++        }
++        let before = self.heard.range((piece, 0)..=(piece, u32::MAX)).next();
++        let asked_before = before.is_some();
++        if !self.heard.insert((piece, stretch)) {
++            return None;
++        }
++        self.asked += 1;
++        let whole = self.whole[piece as usize];
++        let only = !asked_before && (whole || !self.parts.contains_key(&piece));
++        if !only {
++            self.whole[piece as usize] = true;
++            self.hastened.insert(piece);
++        } else if !whole {
++            self.parts.entry(piece).or_default().push(stretch);
++        }
++        Some(Turn {
++            piece,
++            first: vec![stretch],
++            done: Vec::new(),
++            only,
++            ahead: true,
++        })
++    }
++
++    /// The next one nobody waits for yet.
++    pub fn take(&mut self) -> Option<Turn> {
++        if self.over {
++            return None;
++        }
++        while let Some((piece, mut first)) = self.learned.pop_front() {
++            if let Some(parts) = self.parts.get(&piece) {
++                first.retain(|stretch| !parts.contains(stretch));
++            }
++            if first.is_empty() || self.whole[piece as usize] {
++                continue;
++            }
++            let soon = self.used < SOON;
++            self.used += first.len();
++            // Little of it was used: that little is handed in now, and the
++            // rest of it in its turn.
++            let little = first.len() as u64 * STRETCH * 2 < PIECE.min(self.total - piece * PIECE);
++            return Some(self.turn(piece, first, soon && little, soon));
++        }
++        while self.next < self.whole.len() as u64 {
++            let piece = self.next;
++            self.next += 1;
++            if !self.whole[piece as usize] {
++                return Some(self.turn(piece, Vec::new(), false, false));
++            }
++        }
++        None
++    }
++
++    /// No turn is taken any more.
++    pub fn end(&mut self) {
++        self.over = true;
++    }
++}
++
++/// A piece as it was read, for a thread that hands it in.
++pub(super) struct Read {
++    pub turn: Turn,
++    pub data: Result<Data, EngineError>,
++}
++
++pub(super) enum Data {
++    /// In one of the engine's own buffers.
++    Pooled(Vec<u8>),
++    Aside(Aside),
++    /// Not read yet: whoever hands it in reads it first.
++    Unread,
++}
++
++#[derive(Default)]
++struct Waiting {
++    /// What machines will need soon.
++    soon: VecDeque<Read>,
++    rest: VecDeque<Read>,
++    closed: bool,
++}
++
++/// The pieces read and not handed in yet, each kind for its own threads.
++#[derive(Default)]
++pub(super) struct Lanes {
++    waiting: Mutex<Waiting>,
++    ahead: Condvar,
++    behind: Condvar,
++}
++
++impl Lanes {
++    fn waiting(&self) -> std::sync::MutexGuard<'_, Waiting> {
++        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++
++    pub fn arrived(&self, turn: Turn, data: Result<Data, EngineError>) {
++        let read = Read { turn, data };
++        let mut waiting = self.waiting();
++        if read.turn.ahead {
++            waiting.soon.push_back(read);
++            drop(waiting);
++            self.ahead.notify_one();
++        } else {
++            waiting.rest.push_back(read);
++            drop(waiting);
++            self.behind.notify_one();
++        }
++    }
++
++    /// How many wait to be handed in.
++    pub fn held(&self) -> usize {
++        let waiting = self.waiting();
++        waiting.soon.len() + waiting.rest.len()
++    }
++
++    /// The next one for a thread that hands in what machines need soon, or for
++    /// one that hands in the rest; none once all is.
++    pub fn take(&self, ahead: bool) -> Option<Read> {
++        let mut waiting = self.waiting();
++        loop {
++            let next = match ahead {
++                true => waiting.soon.pop_front(),
++                false => waiting.rest.pop_front(),
++            };
++            if next.is_some() {
++                return next;
++            }
++            if waiting.closed {
++                return None;
++            }
++            let come = if ahead { &self.ahead } else { &self.behind };
++            waiting = come.wait(waiting).unwrap_or_else(PoisonError::into_inner);
++        }
++    }
++
++    pub fn close(&self) {
++        self.waiting().closed = true;
++        self.ahead.notify_all();
++        self.behind.notify_all();
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const SHARE: u64 = PIECE / STRETCH;
++
++    fn stretch(piece: u64, at: u64) -> u32 {
++        (piece * SHARE + at) as u32
++    }
++
++    /// The parts of `piece` of a layer whose pages lie one after the other.
++    fn parts(piece: u64) -> Vec<Part> {
++        vec![(piece * PIECE, 0, PIECE as usize)]
++    }
++
++    #[test]
++    fn what_was_learned_comes_first_then_the_rest_and_what_is_asked_for_at_once() {
++        let few = vec![stretch(5, 3), stretch(5, 1)];
++        let most: Vec<u32> = (0..SHARE - 2).map(|at| stretch(3, at)).collect();
++        let mut turns = Turns::new(
++            7 * PIECE + 4096,
++            vec![
++                (5, few.clone()),
++                (6, vec![stretch(6, 2), stretch(6, 7)]),
++                (3, most.clone()),
++                (4, vec![stretch(4, 4)]),
++                (7, vec![stretch(7, 0)]),
++            ],
++        );
++        for (piece, at) in [(6, 2), (4, 4)] {
++            let asked = turns.ask(piece, stretch(piece, at)).expect("not here yet");
++            assert_eq!((asked.piece, asked.only, asked.ahead), (piece, true, true));
++            assert_eq!(asked.first, [stretch(piece, at)]);
++            assert_eq!(turns.ask(piece, stretch(piece, at)), None, "on its way");
++        }
++        let learned = turns.take().expect("some was learned");
++        assert_eq!((learned.piece, learned.only), (5, true));
++        assert_eq!(learned.first, few);
++        let learned = turns.take().expect("more was learned");
++        assert_eq!((learned.piece, learned.only), (6, true));
++        assert_eq!(learned.first, [stretch(6, 7)], "without what was asked for");
++        assert_eq!(learned.done, [stretch(6, 2)]);
++        let learned = turns.take().expect("more was learned");
++        assert_eq!((learned.piece, learned.only), (3, false), "most of it");
++        // All that was learned of piece 4 was asked for. A short last piece:
++        // one stretch is all of it.
++        let learned = turns.take().expect("more was learned");
++        assert_eq!((learned.piece, learned.only), (7, false));
++        // All of the piece is on its way, but behind others.
++        let asked = turns.ask(3, stretch(3, 15)).expect("handed in ahead");
++        assert_eq!((asked.first, asked.only), (vec![stretch(3, 15)], true));
++        assert_eq!(turns.ask(3, stretch(3, 15)), None);
++        // More of it: all of it, once.
++        let asked = turns.ask(3, stretch(3, 14)).expect("handed in ahead");
++        assert_eq!((asked.first, asked.only), (vec![stretch(3, 14)], false));
++        assert_eq!(turns.ask(3, stretch(3, 13)), None, "on its way at once");
++        // More of a piece a part of which was taken: all of it, as that part
++        // may stand behind others.
++        let asked = turns.ask(5, stretch(5, 8)).expect("not here yet");
++        assert_eq!((asked.first, asked.only), (vec![stretch(5, 8)], false));
++        assert!(asked.done.is_empty());
++        assert_eq!(turns.ask(5, few[0]), None, "on its way at once");
++        assert_eq!(turns.asked, 5);
++        let rest: Vec<(u64, Vec<u32>)> =
++            std::iter::from_fn(|| turns.take().map(|turn| (turn.piece, turn.done))).collect();
++        assert_eq!(
++            rest,
++            [
++                (0, vec![]),
++                (1, vec![]),
++                (2, vec![]),
++                (4, vec![stretch(4, 4)]),
++                (6, vec![stretch(6, 2), stretch(6, 7)]),
++            ],
++            "each piece whole once"
++        );
++    }
++
++    #[test]
++    fn no_turn_is_taken_once_a_bring_ends() {
++        let mut turns = Turns::new(4 * PIECE, vec![(1, vec![stretch(1, 0)])]);
++        turns.end();
++        assert_eq!(turns.take(), None);
++        assert_eq!(turns.ask(2, stretch(2, 0)), None);
++        assert_eq!(turns.asked, 0);
++    }
++
++    #[test]
++    fn as_many_pieces_are_on_their_way_as_keep_those_who_hand_them_in_busy() {
++        let mut window = Window::of(2);
++        for _ in 0..100 {
++            window.landed(0);
++        }
++        assert_eq!(window.now, Window::MOST, "a slow pool");
++        window.landed(1);
++        window.landed(2);
++        assert_eq!(window.now, Window::MOST);
++        for _ in 0..100 {
++            window.landed(3);
++        }
++        assert_eq!(window.now, Window::LEAST, "a fast one");
++    }
++
++    #[test]
++    fn what_was_used_later_comes_before_the_rest_but_not_ahead_of_machines() {
++        let pieces = SOON as u64 + 2;
++        let learned = (1..pieces).map(|piece| (piece, vec![stretch(piece, 0)]));
++        let mut turns = Turns::new(pieces * PIECE, learned.collect());
++        for piece in 1..=SOON as u64 {
++            let turn = turns.take().expect("some was learned");
++            assert_eq!((turn.piece, turn.only, turn.ahead), (piece, true, true));
++        }
++        let later = turns.take().expect("more was learned");
++        assert_eq!(later.piece, pieces - 1);
++        assert_eq!((later.only, later.ahead), (false, false), "all of it");
++        assert_eq!(later.first, [stretch(pieces - 1, 0)]);
++        let rest = turns.take().expect("the rest");
++        assert_eq!((rest.piece, rest.ahead), (0, false));
++    }
++
++    #[test]
++    fn a_piece_is_handed_in_from_what_is_waited_for_on_and_each_byte_once() {
++        let turn = Turn {
++            piece: 2,
++            first: vec![stretch(2, 9), stretch(2, 4)],
++            done: vec![stretch(2, 5), stretch(2, 0)],
++            only: false,
++            ahead: true,
++        };
++        let at = |share: u64| {
++            (
++                stretch(2, share) as u64 * STRETCH,
++                (share * STRETCH) as usize,
++            )
++        };
++        let long = |shares: u64| (shares * STRETCH) as usize;
++        assert_eq!(
++            turn.order(&parts(2)),
++            [
++                (at(9).0, at(9).1, long(1)),
++                (at(4).0, at(4).1, long(1)),
++                (at(1).0, at(1).1, long(3)),
++                (at(6).0, at(6).1, long(3)),
++                (at(10).0, at(10).1, long(SHARE - 10)),
++            ]
++        );
++        let only = Turn { only: true, ..turn };
++        assert_eq!(only.order(&parts(2)).len(), 2);
++        // Runs that begin and end within a stretch.
++        let runs = [(4096, 0, 8192), (3 * STRETCH - 4096, 8192, 8192)];
++        let turn = Turn {
++            first: vec![3],
++            ..Turn::default()
++        };
++        assert_eq!(
++            turn.order(&runs),
++            [
++                (3 * STRETCH, 12288, 4096),
++                (4096, 0, 8192),
++                (3 * STRETCH - 4096, 8192, 4096),
++            ]
++        );
++        assert_eq!(Turn::default().order(&runs), runs);
++    }
++
++    #[test]
++    fn what_was_learned_and_is_waited_for_is_not_left_out() {
++        let learned = vec![stretch(2, 3), stretch(2, 4)];
++        let mut turns = Turns::new(4 * PIECE, vec![(2, learned)]);
++        turns.take().expect("some was learned");
++        let asked = turns.ask(2, stretch(2, 4)).expect("handed in ahead");
++        assert!(!asked.only && asked.done.is_empty(), "all of the piece");
++        let order = asked.order(&parts(2));
++        assert_eq!(order[0].0, u64::from(stretch(2, 4)) * STRETCH);
++        assert_eq!(order.iter().map(|part| part.2 as u64).sum::<u64>(), PIECE);
++    }
++
++    #[test]
++    fn each_lane_is_taken_in_order_and_to_its_end() {
++        let lanes = Lanes::default();
++        for piece in 0..6 {
++            let ahead = piece % 3 == 1;
++            let turn = Turn {
++                piece,
++                ahead,
++                ..Turn::default()
++            };
++            lanes.arrived(turn, Ok(Data::Unread));
++        }
++        assert_eq!(lanes.held(), 6);
++        lanes.close();
++        let taken = |ahead| -> Vec<u64> {
++            std::iter::from_fn(|| lanes.take(ahead).map(|read| read.turn.piece)).collect()
++        };
++        assert_eq!(taken(true), [1, 4]);
++        assert_eq!(taken(false), [0, 2, 3, 5]);
++    }
++}
+diff --git a/worker/storage/src/memory.rs b/worker/storage/src/memory.rs
+index 0863786e6d81dc07c705ed966e3c10103a678cae..6b287243b51a09f69d462e557457ca33ad9e5842 100644
+--- a/worker/storage/src/memory.rs
++++ b/worker/storage/src/memory.rs
+@@ -54,8 +54,9 @@ struct In {
+     layer: RwLock<Option<Incoming>>,
+ }
+ 
+-/// The most pages asked for that are taken from the module at once.
+-const WANTED: usize = 64;
++/// The most pages asked for that are taken from the module at once: who takes
++/// one brings it before it takes another, and others hear the next.
++const WANTED: usize = 1;
+ 
+ impl In {
+     fn with<T>(&self, use_it: impl FnOnce(&Incoming) -> io::Result<T>) -> io::Result<T> {
+diff --git a/worker/storage/tests/engine/arriving.rs b/worker/storage/tests/engine/arriving.rs
+index 7a39b94ebd2e71a078084ca8fed2d9f055141792..2a68874d511567c6231dbea47e7f918384671b28 100644
+--- a/worker/storage/tests/engine/arriving.rs
++++ b/worker/storage/tests/engine/arriving.rs
+@@ -1,14 +1,17 @@
+ //! A layer of memory brought while machines run on it already: what they
+ //! wait for comes first, and all of it comes, each byte once.
+ 
+-use std::collections::BTreeSet;
++use std::collections::BTreeMap;
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{Arc, Condvar, Mutex};
+ use std::time::Duration;
+ 
+ use virtax_machine::Bytes;
+-use virtax_storage::engine::{MemoryLayerName, PageSink, Pages, PoolIo};
++use virtax_storage::engine::{
++    Aside, AsideDone, EngineError, MemoryLayerName, PageSink, Pages, PoolIo,
++};
+ 
++use crate::through::Through;
+ use crate::{MIB, Place, Source, pattern};
+ 
+ /// A sink machines run on while it fills: they ask for `asks`, once, and
+@@ -19,9 +22,12 @@ struct Running {
+     written: Mutex<Vec<(u64, u64)>>,
+     told: Mutex<Vec<Pages>>,
+     asks: Mutex<Vec<u64>>,
++    asked_for: Mutex<usize>,
+     asked: (Mutex<bool>, Condvar),
+     /// Whether what is asked for cannot be heard.
+     deaf: bool,
++    /// Told of every write.
++    seen: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
+     /// The byte whose write is refused.
+     refused: Option<u64>,
+     listened: AtomicU64,
+@@ -35,8 +41,10 @@ impl Running {
+             written: Mutex::new(Vec::new()),
+             told: Mutex::new(Vec::new()),
+             asks: Mutex::new(asks.to_vec()),
++            asked_for: Mutex::new(asks.len()),
+             asked: (Mutex::new(false), Condvar::new()),
+             deaf: false,
++            seen: None,
+             refused: None,
+             listened: AtomicU64::new(0),
+             finished: AtomicBool::new(false),
+@@ -87,6 +95,9 @@ impl PageSink for Running {
+             .lock()
+             .expect("sink")
+             .push((from, data.len() as u64));
++        if let Some(seen) = &self.seen {
++            seen(from, from + data.len() as u64);
++        }
+         Ok(())
+     }
+ 
+@@ -105,7 +116,10 @@ impl PageSink for Running {
+         if self.deaf {
+             return Err(std::io::Error::other("nobody can be heard"));
+         }
+-        Ok(std::mem::take(&mut *self.asks.lock().expect("sink")))
++        // One at a time, each to whoever hears next.
++        let mut asks = self.asks.lock().expect("sink");
++        let next = asks.len().min(1);
++        Ok(asks.drain(..next).collect())
+     }
+ 
+     fn finish(&self) -> std::io::Result<()> {
+@@ -150,12 +164,20 @@ fn whole(sink: &Running, pages: &[Pages], memory: &[u8]) {
+         );
+     }
+     let written = sink.written.lock().expect("sink");
+-    let starts: BTreeSet<u64> = written.iter().map(|(from, _)| *from).collect();
+-    assert_eq!(starts.len(), written.len(), "nothing is written twice");
+-    assert_eq!(
+-        written.iter().map(|(_, len)| len).sum::<u64>(),
+-        pages.iter().map(|run| run.size.0).sum::<u64>(),
+-        "and nothing but the pages is"
++    // What was asked for may come twice: the module keeps what came first.
++    let mut lies: BTreeMap<u64, u32> = BTreeMap::new();
++    for (from, len) in written.iter() {
++        for page in (*from..from + len).step_by(4096) {
++            *lies.entry(page).or_default() += 1;
++        }
++    }
++    let told: u64 = pages.iter().map(|run| run.size.0 / 4096).sum();
++    assert_eq!(lies.len() as u64, told, "nothing but the pages is written");
++    let asked = *sink.asked_for.lock().expect("sink");
++    let twice = lies.values().filter(|times| **times > 1).count();
++    assert!(
++        twice <= asked * 16 && lies.values().all(|times| *times <= 2),
++        "{twice} pages were written twice, for {asked} asked for"
+     );
+ }
+ 
+@@ -169,19 +191,21 @@ fn what_machines_wait_for_is_brought_ahead_of_the_rest_and_all_of_it_comes_once(
+     let pages = [run(0, 3 * 4096), run(MIB + 4096, 96 * MIB)];
+     let layer = saved(&place, "point-running", &pages, &memory);
+     let (last, middle) = (97 * MIB, 70 * MIB + 12 * 4096);
++    // Read with the first ones, and handed in after most of them in its turn.
++    let begun = 14 * MIB + 7 * 4096;
+     // One in no run is left alone: the module asks for none such.
+-    let sink = Running::asking(size, &[last, last + 4096, 4 * 4096, middle]);
++    let sink = Running::asking(size, &[last, last + 4096, 4 * 4096, middle, begun]);
+     place
+         .worker_with("worker-1", place.base() as Arc<dyn PoolIo>, 32)
+         .bring_memory_early(&layer, &sink, &[])
+         .expect("bring");
+     assert_eq!(*sink.told.lock().expect("sink"), pages);
+     whole(&sink, &pages, &memory);
+-    // At most 16 pieces were under way when they were asked for, and each of
+-    // the eight writers may have taken one more by the time they landed.
+-    for at in [last, middle] {
++    // Each of the writers of the rest, at most eight, may have written one
++    // when they were asked for, and another by the time they landed.
++    for at in [last, middle, begun] {
+         let place = sink.place_of(at);
+-        assert!(place < 32, "the byte at {at} came after {place} writes");
++        assert!(place < 20, "the byte at {at} came after {place} writes");
+     }
+ }
+ 
+@@ -222,6 +246,121 @@ fn a_bring_machines_run_on_that_fails_ends_and_never_finishes_its_layer() {
+     assert!(!sink.finished.load(Ordering::SeqCst));
+ }
+ 
++/// Whatever way a page comes, its piece's checksum is looked at first: a
++/// machine that waits gets nothing rather than wrong memory.
++#[test]
++fn what_a_machine_waits_for_is_never_handed_in_wrong() {
++    let place = Place::small();
++    let size = 48 * MIB;
++    let memory = pattern(66, size as usize);
++    let layer = saved(&place, "point-damaged", &[run(0, size)], &memory);
++    let asked = 40 * MIB as usize + 5 * 4096;
++    let path = place.dir.path().join("pool");
++    let mut pool = std::fs::read(&path).expect("the pool");
++    let page = &memory[asked..asked + 4096];
++    let at = (0..pool.len())
++        .step_by(4096)
++        .find(|at| &pool[*at..at + 4096] == page)
++        .expect("the page lies in the pool");
++    // Another page of the same piece than the one waited for.
++    pool[at + 300 * 512] ^= 1;
++    std::fs::write(&path, &pool).expect("damaged");
++    let sink = Running::asking(size, &[asked as u64]);
++    let brought = place
++        .worker_with("worker-1", place.base() as Arc<dyn PoolIo>, 32)
++        .bring_memory_early(&layer, &sink, &[]);
++    assert!(
++        matches!(brought, Err(EngineError::Corrupt(..))),
++        "{brought:?}"
++    );
++    assert!(!sink.finished.load(Ordering::SeqCst));
++    let piece = 40 * MIB..41 * MIB;
++    let written = sink.written.lock().expect("sink");
++    assert!(
++        written.iter().all(|(from, _)| !piece.contains(from)),
++        "none of the damaged piece is handed in"
++    );
++}
++
++/// A machine that goes through its memory asks for one page after the other.
++#[test]
++fn a_machine_that_waits_for_one_page_after_the_other_gets_each_byte_once() {
++    let place = Place::small();
++    let size = 32 * MIB;
++    let memory = pattern(67, size as usize);
++    let layer = saved(&place, "point-through", &[run(0, size)], &memory);
++    let asks: Vec<u64> = (0..256).map(|at| 24 * MIB + at * 8 * 4096).collect();
++    let sink = Running::asking(size, &asks);
++    place
++        .worker_with("worker-1", place.base() as Arc<dyn PoolIo>, 32)
++        .bring_memory_early(&layer, &sink, &[(30 * MIB / (64 << 10)) as u32])
++        .expect("bring");
++    whole(&sink, &[run(0, size)], &memory);
++}
++
++type Later = Box<dyn FnOnce() + Send>;
++
++/// A pool so busy that no read behind the machines comes back before `open`.
++struct Busy {
++    inner: Arc<dyn PoolIo>,
++    waiting: Mutex<Option<Vec<Later>>>,
++}
++
++impl Busy {
++    fn open(&self) {
++        let waiting = self.waiting.lock().expect("pool").take();
++        for read in waiting.into_iter().flatten() {
++            read();
++        }
++    }
++}
++
++impl Through for Busy {
++    fn inner(&self) -> &dyn PoolIo {
++        &*self.inner
++    }
++
++    fn read_behind_then(&self, at: u64, len: usize, into: Aside, ahead: bool, done: AsideDone) {
++        let inner = Arc::clone(&self.inner);
++        let read = move || inner.read_behind_then(at, len, into, ahead, done);
++        match &mut *self.waiting.lock().expect("pool") {
++            Some(waiting) => waiting.push(Box::new(read)),
++            None => read(),
++        }
++    }
++}
++
++through!(Busy);
++
++/// The first pieces are being read when the machine asks for a page of one.
++#[test]
++fn what_a_machine_waits_for_does_not_wait_for_reads_behind_it() {
++    let place = Place::small();
++    let size = 24 * MIB;
++    let memory = pattern(68, size as usize);
++    let layer = saved(&place, "point-busy", &[run(0, size)], &memory);
++    let pool = Arc::new(Busy {
++        inner: place.base() as Arc<dyn PoolIo>,
++        waiting: Mutex::new(Some(Vec::new())),
++    });
++    let asked = MIB + 9 * 4096;
++    let opened = Arc::clone(&pool);
++    let sink = Running {
++        seen: Some(Box::new(move |from, to| {
++            if (from..to).contains(&asked) {
++                opened.open();
++            }
++        })),
++        ..Running::asking(size, &[asked])
++    };
++    place
++        .worker_with("worker-1", pool as Arc<dyn PoolIo>, 32)
++        .bring_memory_early(&layer, &sink, &[])
++        .expect("bring");
++    whole(&sink, &[run(0, size)], &memory);
++    assert_eq!(sink.place_of(asked), 0, "it came first of all");
++}
++
+ #[test]
+ fn what_a_machine_used_first_comes_next_and_all_of_it_comes_once() {
+     let place = Place::small();
+@@ -247,8 +386,11 @@ fn what_a_machine_used_first_comes_next_and_all_of_it_comes_once() {
+     whole(&sink, &pages, &memory);
+     for at in [90 * MIB, 64 * MIB, 77 * MIB, 97 * MIB] {
+         let place = sink.place_of(at);
+-        assert!(place < 32, "the byte at {at} came after {place} writes");
++        assert!(place < 20, "the byte at {at} came after {place} writes");
+     }
++    // What lies beside them in their pieces was not used, and has no hurry.
++    let place = sink.place_of(90 * MIB + 8 * (64 << 10));
++    assert!(place > 60, "the byte beside came after {place} writes");
+ }
+ 
+ /// Machines wait for the whole of it: nothing is told of it, so nothing of
+diff --git a/worker/storage/tests/engine/through.rs b/worker/storage/tests/engine/through.rs
+index 3f523c3f276db13f1ef702acc54b067f97f18912..b14ccb712740e58f04f776241c3140cfb27dc086 100644
+--- a/worker/storage/tests/engine/through.rs
++++ b/worker/storage/tests/engine/through.rs
+@@ -10,7 +10,7 @@
+ //! one changes the other.
+ 
+ use super::*;
+-use virtax_storage::engine::LetGo;
++use virtax_storage::engine::{Aside, AsideDone, LetGo};
+ 
+ pub trait Through: Send + Sync {
+     /// The pool volume every call not overridden goes to.
+@@ -32,6 +32,11 @@ pub trait Through: Send + Sync {
+         self.inner().read(at, into)
+     }
+ 
++    /// As the pool's trait has it: by this wrapper's own `read`.
++    fn read_wanted(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
++        Through::read(self, at, into)
++    }
++
+     fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+         self.inner().write(at, data)
+     }
+@@ -122,6 +127,18 @@ pub trait Through: Send + Sync {
+         Through::read_then(self, at, into.len(), done);
+     }
+ 
++    /// By this wrapper's own `read_into_then`, as the pool's trait has it.
++    fn read_behind_then(&self, at: u64, len: usize, _: Aside, _ahead: bool, done: AsideDone) {
++        let copied = move |read: Result<Vec<u8>, PoolFailure>| {
++            done(read.map(|read| {
++                let mut into = Aside::default();
++                into.room(len).copy_from_slice(&read);
++                into
++            }));
++        };
++        Through::read_into_then(self, at, vec![0; len], Box::new(copied));
++    }
++
+     /// As the pool's trait has it: by this wrapper's own `write_then`.
+     fn write_bytes_then(&self, at: u64, data: bytes::Bytes, done: WriteDone) {
+         Through::write_then(self, at, Arc::from(&data[..]), done);
+@@ -149,6 +166,10 @@ macro_rules! through {
+                 crate::through::Through::read(self, at, into)
+             }
+ 
++            fn read_wanted(&self, at: u64, into: &mut [u8]) -> Result<(), virtax_storage::engine::PoolFailure> {
++                crate::through::Through::read_wanted(self, at, into)
++            }
++
+             fn write(&self, at: u64, data: &[u8]) -> Result<(), virtax_storage::engine::PoolFailure> {
+                 crate::through::Through::write(self, at, data)
+             }
+@@ -237,6 +258,10 @@ macro_rules! through {
+                 crate::through::Through::read_into_then(self, at, into, done);
+             }
+ 
++            fn read_behind_then(&self, at: u64, len: usize, into: virtax_storage::engine::Aside, ahead: bool, done: virtax_storage::engine::AsideDone) {
++                crate::through::Through::read_behind_then(self, at, len, into, ahead, done);
++            }
++
+             fn write_bytes_then(&self, at: u64, data: bytes::Bytes, done: virtax_storage::engine::WriteDone) {
+                 crate::through::Through::write_bytes_then(self, at, data, done);
+             }
