@@ -5,7 +5,7 @@ Pim said not to worry about timelines, so this goes for the full version. The ri
 | | Task | Done when | Status |
 |---|---|---|---|
 | 0.1 | Baseline of a wake | `docs/results.md` has it, made by a script in the repo | Done, 25 Dec |
-| 0.2 | Repo and tools | `scripts/check` passes, virtax's worker builds from `upstream/` | In review |
+| 0.2 | Repo and tools | `scripts/check` passes, virtax's worker builds from `upstream/` | Done, 25 Dec |
 | 0.3 | The server runs our jobs | a push to `run/hello` prints virtax's version from the server | Needs Pim |
 | 1.1 | Our own build of virtax on the server | an unchanged build of v0.1.20 passes the wake test, with a way back to virtax's release | |
 | 1.2 | The module takes a layer that is still arriving | a module test reads a page that has not arrived: it waits, gets the right bytes, and never sees zeros | |

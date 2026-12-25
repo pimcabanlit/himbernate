@@ -1,0 +1,42 @@
+#!/bin/bash
+# Runs the tests of virtax's kernel module in a virtual machine, on a computer without KVM such as a cloud container:
+# virtax's own worker/kernel/try/in-vm, with QEMU emulating the processor. Slower, so give it the tests you need:
+#
+#   test/module/in-emulated-vm bringing      the tests with "bringing" in their name
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+[ -e upstream/worker/kernel ] || { echo "no upstream yet: scripts/upstream fetch" >&2; exit 1; }
+
+headers=$(find /usr/src -maxdepth 1 -name 'linux-headers-*-gcp' | sort -V | tail -1)
+release=${headers#/usr/src/linux-headers-}
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/himbernate/$release
+if [ ! -e "$cache/vmlinuz" ]; then
+    mkdir -p "$cache"
+    (cd "$cache" && apt-get download -qq "linux-image-$release" && dpkg -x linux-image-*.deb image)
+    cp "$cache/image/boot/vmlinuz-$release" "$cache/vmlinuz"
+fi
+ln -sfn "$headers" "$cache/linux"
+
+# A root file system with BusyBox alone, where in-vm fetches Alpine's.
+root=$(mktemp -d)
+script=$(mktemp)
+trap 'rm -rf "$root" "$script"' EXIT
+mkdir -p "$root"/{bin,sbin,dev,proc,sys,tmp} "$cache/try"
+cp "$(command -v busybox)" "$root/bin/busybox"
+for applet in $(busybox --list | grep -vx busybox); do ln -sf busybox "$root/bin/$applet"; done
+tar -C "$root" --sort=name --mtime=@0 -czf "$cache/try/alpine.tar.gz" .
+sum=$(sha256sum "$cache/try/alpine.tar.gz" | cut -d' ' -f1)
+
+# in-vm as virtax has it, but for the processor, the disk's direct access and that root.
+try=$PWD/upstream/worker/kernel/try
+sed -e "s|^here=.*|here=$try|" \
+    -e "s|^ *root_sha256=.*|    root_sha256=$sum|" \
+    -e 's|-enable-kvm -cpu host|-accel tcg,thread=multi -cpu max|' \
+    -e 's|,cache=none,aio=native||' \
+    -e 's|\[ -w /dev/kvm \] .*|:|' "$try/in-vm" >"$script"
+if grep -qE 'enable-kvm -cpu host\)$|as_root=sudo' <(sed '/aarch64)/,/;;/d' "$script"); then
+    echo "virtax's in-vm has changed: this script no longer fits it" >&2
+    exit 1
+fi
+
+VIRTAX_TRY_FILTER=${1:-} VIRTAX_TRY_CACHE=$cache/try bash "$script" "$cache"
