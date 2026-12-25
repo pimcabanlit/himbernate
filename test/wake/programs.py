@@ -89,6 +89,14 @@ def measure(name, program):
     answers(it, *program.ask(1))
     print(f"{name}: {sh(it, 'free -m | sed -n 2p')}", flush=True)
     time.sleep(5)
+    # What the same answers take of a machine that did not sleep: no wake can be quicker.
+    awake = []
+    for _ in range(5):
+        script, right = program.batch([random.randrange(program.many) for _ in range(100)])
+        began = time.monotonic()
+        answers(it, ("sh", "-c", script), right)
+        awake.append((time.monotonic() - began) * 1000)
+    print(f"{name}: 100 answers while awake take {statistics.median(awake):.0f} ms", flush=True)
     rows = []
     for at in range(wakes):
         slept = sleep(it)
