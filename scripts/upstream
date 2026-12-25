@@ -1,0 +1,64 @@
+#!/bin/bash
+# virtax's source at the release we build on, in upstream/ (git-ignored), with our changes to it in patches/.
+#
+#   scripts/upstream fetch     get the release's source and put our patches on it, as commits on `himbernate`
+#   scripts/upstream status    say what is committed there and not exported, or not committed at all
+#   scripts/upstream export    write our commits back to patches/
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+url=https://github.com/boxd-sh/virtax.git
+tag=v0.1.20
+commit=29f53836edd998a25ee6ca6dd8ad66c9b3f6311c
+tree=upstream
+
+die() { echo "upstream: $*" >&2; exit 1; }
+in_tree() { git -C "$tree" "$@"; }
+
+# Writes our commits to directory $1, with nothing in them that differs from run to run.
+write_patches() {
+    in_tree format-patch -q --zero-commit --full-index --no-signature --no-numbered -o "$1" "$commit..himbernate"
+}
+
+case "${1:-}" in
+fetch)
+    if [ ! -e "$tree/.git" ]; then
+        git -c advice.detachedHead=false clone -q --depth 1 --branch "$tag" "$url" "$tree"
+        [ "$(in_tree rev-parse HEAD)" = "$commit" ] || die "$tag is not the commit $commit any more"
+    fi
+    if in_tree rev-parse -q --verify himbernate >/dev/null; then
+        die "$tree has a branch himbernate already: export its commits, then remove $tree to start again"
+    fi
+    in_tree checkout -q -b himbernate "$commit"
+    shopt -s nullglob
+    patches=("$PWD"/patches/*.patch)
+    [ ${#patches[@]} = 0 ] || in_tree am -q --3way "${patches[@]}"
+    echo "upstream: $tag with ${#patches[@]} patches, in $tree, on the branch himbernate"
+    ;;
+export)
+    [ -z "$(in_tree status --porcelain)" ] || die "$tree has changes that are not committed"
+    [ "$(in_tree branch --show-current)" = himbernate ] || die "$tree is not on the branch himbernate"
+    new=$(mktemp -d)
+    trap 'rm -rf "$new"' EXIT
+    write_patches "$new"
+    find patches -name '*.patch' -delete
+    find "$new" -name '*.patch' -exec cp {} patches/ \;
+    echo "upstream: $(find patches -name '*.patch' | wc -l) patches in patches/"
+    ;;
+status)
+    [ -e "$tree/.git" ] || die "no $tree yet: scripts/upstream fetch"
+    in_tree status --short --branch
+    new=$(mktemp -d)
+    trap 'rm -rf "$new"' EXIT
+    write_patches "$new"
+    if diff -rq --exclude=README.md "$new" patches >/dev/null; then
+        echo "patches/ has every commit"
+    else
+        echo "patches/ differs from the commits: scripts/upstream export"
+        exit 1
+    fi
+    ;;
+*)
+    die "usage: scripts/upstream fetch | status | export"
+    ;;
+esac

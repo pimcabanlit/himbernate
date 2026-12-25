@@ -1,0 +1,48 @@
+#!/bin/bash
+# Gives a Claude Code cloud container (Ubuntu 24.04) what building virtax takes. About a minute; safe to run again.
+# virtax's own ./setup does more, but needs ziglang.org and apt.llvm.org, which the container can't reach.
+set -euo pipefail
+
+# As virtax v0.1.20 pins them (setup, rust-toolchain.toml, worker/ebpf/rust-toolchain.toml).
+rust=1.100
+rust_ebpf=nightly-2026-11-26
+zig=0.17.1
+bpf_linker=0.13.0
+bpf_linker_sha256=0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410
+gitleaks=v8.30.0
+
+export PATH="$HOME/.cargo/bin:$PATH" DEBIAN_FRONTEND=noninteractive
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+say() { echo "cloud-setup: $*"; }
+
+say "packages"
+apt-get update -qq
+apt-get install -y -qq bc bison build-essential cpio erofs-utils flex libelf-dev libssl-dev linux-headers-gcp python3-venv shellcheck zstd >/dev/null
+
+say "Rust $rust, and $rust_ebpf for the eBPF programs"
+rustup toolchain install "$rust" --profile minimal --component clippy,rustfmt >/dev/null 2>&1
+rustup toolchain install "$rust_ebpf" --profile minimal --component rust-src >/dev/null 2>&1
+
+say "Zig $zig, from PyPI"
+if [ "$(zig version 2>/dev/null || true)" != "$zig" ]; then
+    python3 -m venv /opt/zig-venv
+    /opt/zig-venv/bin/pip install -q "ziglang==$zig"
+    ln -sfn "$(/opt/zig-venv/bin/python -c 'import os, ziglang; print(os.path.dirname(ziglang.__file__))')/zig" /usr/local/bin/zig
+fi
+
+say "bpf-linker $bpf_linker"
+if [ "$(bpf-linker --version 2>/dev/null || true)" != "bpf-linker $bpf_linker" ]; then
+    curl -fsSL --retry 3 -o "$scratch/bpf-linker.tar.zst" \
+        "https://github.com/aya-rs/bpf-linker/releases/download/v$bpf_linker/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+    echo "$bpf_linker_sha256  $scratch/bpf-linker.tar.zst" | sha256sum --check --quiet
+    tar --zstd -xf "$scratch/bpf-linker.tar.zst" -C "$scratch"
+    install -m 755 "$scratch/bpf-linker" "$HOME/.cargo/bin/bpf-linker"
+fi
+
+say "gitleaks $gitleaks, for scripts/check"
+command -v gitleaks >/dev/null || GOBIN=/usr/local/bin go install "github.com/zricethezav/gitleaks/v8@$gitleaks" >/dev/null 2>&1
+
+headers=$(find /usr/src -maxdepth 1 -name 'linux-headers-*-gcp' | sort -V | tail -1)
+say "done. To build virtax's worker, its module included:"
+echo "  cd upstream && VIRTAX_KERNEL_HEADERS=$headers cargo build --release --locked -p virtax-worker"
