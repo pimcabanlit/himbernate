@@ -1,6 +1,6 @@
 # Design: wake first, load the rest behind it
 
-Written on 25 December 2026 from the source of virtax v0.1.20 (`29f53836`); our patches are on v0.1.21 (`defc4b89`) since that evening, and nothing here changed with it. Paths are in virtax's repo. What is marked *to check* has not been tried yet.
+Written on 25 December 2026 from the source of virtax v0.1.20 (`29f53836`); our patches are on v0.1.21 (`defc4b89`) since that evening, and nothing here changed with it. Paths are in virtax's repo.
 
 ## The problem
 
@@ -23,7 +23,7 @@ virtax says this itself. Its post [It's all my faults](https://virtax.dev/blog/i
 1. **The module knows what is still to come.** Before the first page, storage hands the module the layer's list of pages from the index. The layer keeps one bit per page: *expected*. Without this, a page that has not arrived looks the same as one the layer never had, and the guest would read zeros or an older page from the layer below.
 2. **A layer can be used once its list is there.** `createRegion` accepts a layer that is whole or *expected*.
 3. **A fault on an expected page waits.** It notes the page as wanted, lets go of its locks, sleeps until the page is there or the layer has failed, then retries. The module already waits this way when it must make room (`Away.room`, `kernel.fault.waiting`), so the path through KVM exists.
-4. **Storage reads wanted pieces first.** It asks the module which pages are wanted, moves their pieces to the front, and otherwise carries on in the background until the layer is whole.
+4. **Storage brings wanted pages at once**, and carries on with the rest behind them until the layer is whole, out of the way of the machine that runs.
 5. **The worker starts the machine** when each layer is whole or expected, and leaves the rest arriving.
 6. **What a wake used first is remembered.** It is kept with the sleeping machine, and the next wake loads it before anything faults on it.
 
@@ -33,10 +33,10 @@ All six are built, in `patches/`. As built, starting early (steps 1 to 5):
 - A page is asked for by the fault that needs it, also by one that may not wait (KVM's asynchronous page fault asks, then tries again).
 - Looking first whether a page is still missing, and only then for the page, is what makes a page that arrives in between safe. Keep that order.
 - A wait ends with the page, with the death of the task, or with an error: the worker gives the layer up (`Control::give_up`), or nobody has handed it in for 120 seconds (the module's `arriving_seconds`). A layer given up is waited for again as soon as a page of it that was missing arrives. That storage only tries again changes nothing, so until then no machine is started on it.
-- Storage brings pieces in order until a machine asks for a page; that page's piece goes next. Only 16 reads are under way at once while machines run on the layer, not 1024, so that a wanted piece waits behind few. *To check* on the server: whether 16 keeps the pool busy.
+- What a machine waits for, and what it needs soon, goes ahead of the rest. How is below, under "Bringing it without slowing the machine down".
 - The worker asks the module how much of a layer is here (`Control::stands`) while it waits for the bring, and starts the machine as soon as each layer is whole or its list is known. It sees the rest through in the background: a bring that fails is ordered again, and after 60 seconds with nothing new, answered or not, the layer is given up. While a machine still runs on it, it is ordered again every 30 seconds, so a machine that never needed what was missing gets it once the pool can be read again. A worker that starts again looks for layers that miss something and sees those through too. When the storage server starts again, it is sent what is left of each order.
 - A machine that sleeps again before its memory is whole saves only what it wrote, as always. The layer goes on arriving, so the next wake finds it part way.
-- A machine that moves here still waits for all of its memory. So does every start when `[own] start_early = false` is set, when the module is virtax's own, or when a layer's list of pages is out of order. Those layers are brought exactly as virtax brings them: the order says whether a machine may start early on them, and only then is the list told and are the reads held to 16.
+- A machine that moves here still waits for all of its memory. So does every start when `[own] start_early = false` is set, when the module is virtax's own, or when a layer's list of pages is out of order. Those layers are brought exactly as virtax brings them: the order says whether a machine may start early on them, and only then is the list told and does the machine come first.
 - The storage server also reads and writes the machine's memory, for its disks. Those threads belong to one disk each and wait like the guest does. The pool's completion threads never touch the machine's memory, so the loading a disk's thread waits for can't be stuck behind it.
 - Touching a page that will never come is a signal that ends a program. In the machine's own process that is right: it fails, and only it. In the storage server or the worker it would take every machine's disks or control with it. So while a machine's memory may miss something, which the module tells (`is_whole`), the storage server has the kernel fetch each page (`MADV_POPULATE_READ`) before it touches it. That waits like a touch does, but ends with an error, and the disk request fails. A request whose own list of buffers is lost, or the place for its answer, can't even fail: it stays marked as in flight and is tried again every 5 seconds. Until it is answered the machine can't be saved, so putting it to sleep is refused rather than losing the request. A worker that must read a whole region to move it waits until all of it is here, and calls the move off if some was given up.
 
@@ -44,20 +44,32 @@ Learning (step 6):
 
 - The module notes, for each region made over layers, which stretches of 64 KiB were first touched, in order, at most 65,536 of them (`Control::used`).
 - When the machine sleeps or is captured, the worker puts that list behind the machine's saved state, joined with what earlier wakes used: this wake's first, older ones behind. It is one more field at the end of the state's message, so a worker without our change skips it, and ours takes it off before the machine's process sees the state. A damaged list is ignored.
-- The next wake sends the list with the order to bring. Storage reads what a machine waits for first, then the list, then the rest. A fork starts from its parent's list. A move has none.
+- The next wake sends the list with the order to bring. Storage brings the first 64 MiB of the list as fast as it can, then the rest of the list, then everything else; a page a machine waits for goes past all three. A fork starts from its parent's list. A move has none.
 - It changes only the order, so a wrong list costs time and never a byte. `[own] learn = false` turns it off.
 - Recording a wake and loading that first is known from [REAP](https://arxiv.org/abs/2101.09355) and [FaaSnap](https://www.sysnet.ucsd.edu/~voelker/pubs/faasnap-eurosys22.pdf).
+
+Bringing it without slowing the machine down:
+
+The first version ran early and learned, and a machine still took long to answer its first hundred requests on the server, though it waited for memory for only a small part of that time. It was standing in line for a processor, behind the loading that was meant to help it. What we found, and what storage does now:
+
+- **A priority does not help.** Storage and the machines are in control groups of their own, and Linux weighs groups against each other first: a priority counts only within one. So each thread that hands in the rest reads how long it stood in line for a processor (`/proc/thread-self/schedstat`). If it did stand in line, someone else wanted that processor, and it stays away for eight times as long, at most 10 ms after each piece. On an idle host it never waits.
+- **Half of the host's processors at most** hand in the rest, over all machines that wake at the time, in steps of 64 KiB: the kernel gives a machine's thread the processor at the end of a call, seldom within one.
+- **Eight threads each hear one page** that a machine waits for, and read, check and hand in what it asked for themselves, with no queue in between. The first page asked for in a piece brings the 64 KiB around it. The second brings all of the piece, once.
+- **A page that is asked for wakes one of them, and one that is laid wakes only who waits for it.** A fault asks once, and again after a second, in case storage started anew.
+- **Reads go past the host's file cache** into buffers the engine has a fixed number of, since copying out of the cache cost more than the reading. If the disk does not allow that, they are read as virtax reads them.
+- Between 2 and 16 pieces are read ahead, as many as keep the threads that hand them in busy.
+- Each piece's checksum is checked before any of it is handed in, whichever way it came. The first failure stops the whole bring, and the worker orders it again.
 
 ## What could go wrong
 
 | Risk | What we do about it |
 |---|---|
 | Storage stops or a piece is corrupt while the machine runs. It can't go back to waiting. | Bring the layer again. If it can't be, give the layer up, so that every waiting fault ends with an error and the machine stops where it needs the page, with the reason in the worker's log. Its sleeping copy in the pool is untouched, and other machines go on. |
-| The machine is hibernated, captured, forked or moved while a layer is still arriving. | Each needs only the machine's own top layer, or reads through the module, which waits page by page. Tested for sleeping and waking again; the others are *to check* on the server. Layers are not merged until they are whole. |
+| The machine is hibernated, captured, forked or moved while a layer is still arriving. | Each needs only the machine's own top layer, or reads through the module, which waits page by page. Sleeping, waking and copying a machine halfway are tested on the server ([results](results.md)). Moving one needs a second server, which we don't have, so a move first waits for all of the memory, as virtax does. Layers are not merged until they are whole. |
 | A page arrives late and covers something the guest wrote. | It can't by construction: guest writes go to the machine's own top layer, arriving pages to the layer below. A test must show it. |
 | Deadlock: loading needs memory or a lock that a waiting fault holds. | No wait under the module's lock or a bucket's lock. Test with memory nearly full. |
-| Many faults in a row, each waiting for a 1 MiB read, make the first seconds slow. | Measure, with and without step 6, and try smaller reads. |
-| virtax's health checks see a machine that is slow because it waits. | *To check* in `worker/bin`. |
+| Many faults in a row, each waiting for a 1 MiB read, make the first seconds slow. | Eight are brought at a time, 64 KiB handed in of each, and step 6 brings most before they are asked for. |
+| virtax's health checks see a machine that is slow because it waits. | They judge workers, not machines: nothing in `worker/bin` or `worker/vmm` ends a machine for being slow. |
 
 ## Other ways, and why not first
 

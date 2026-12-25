@@ -2,8 +2,15 @@
 # Runs the tests of virtax's kernel module in a virtual machine, on a computer without KVM such as a cloud container:
 # virtax's own worker/kernel/try/in-vm, with QEMU emulating the processor. Slower, so give it the tests you need:
 #
-#   test/module/in-emulated-vm bringing      the tests with "bringing" in their name
+#   test/module/in-emulated-vm bringing            the tests with "bringing" in their name
+#   test/module/in-emulated-vm --pack DIR [name]   builds the machine without running it, for test/module/on-server
 set -euo pipefail
+pack=
+if [ "${1:-}" = --pack ]; then
+    mkdir -p "${2:?which directory?}"
+    pack=$(cd "$2" && pwd)
+    shift 2
+fi
 cd "$(dirname "$0")/../.."
 [ -e upstream/worker/kernel ] || { echo "no upstream yet: scripts/upstream fetch" >&2; exit 1; }
 
@@ -38,5 +45,12 @@ if grep -qE 'enable-kvm -cpu host\)$|as_root=sudo' <(sed '/aarch64)/,/;;/d' "$sc
     echo "virtax's in-vm has changed: this script no longer fits it" >&2
     exit 1
 fi
+if [ -n "$pack" ]; then
+    # Up to where in-vm makes the disk and starts the machine.
+    grep -q '^disk=' "$script" || { echo "virtax's in-vm has changed: this script no longer fits it" >&2; exit 1; }
+    sed -i '/^disk=/,$d' "$script"
+    cp "$cache/vmlinuz" "$pack/vmlinuz"
+fi
 
 VIRTAX_TRY_FILTER=${1:-} VIRTAX_TRY_CACHE=$cache/try bash "$script" "$cache"
+[ -z "$pack" ] || cp "$cache/try/module-initramfs.gz" "$pack/"

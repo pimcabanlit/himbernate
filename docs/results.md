@@ -13,6 +13,8 @@ On our server: Vultr VX1 in Tokyo, 2 CPUs, 8 GB of memory, Ubuntu 26.04, kernel 
 | 2 GiB in use | 1,763 | 3,807 | 4,017 | 3,661 | 2,431 MiB |
 | Redis with 2 million keys | 1,947 | 2,682 | 2,939 | 2,542 | 2,407 MiB |
 
+The rows with 1 and 2 GiB in use hold a file of random bytes in the machine's file cache: the script meant to keep it in a file system in memory, but each command in a virtax machine has its own mounts.
+
 *Wake* is until virtax says the machine runs, *first answer* until a command in it (for Redis, a read of one key) succeeds. The parts with 3 GiB in use and with cached files did not run: the server had no room for the machine.
 
 ## Baseline: virtax v0.1.21 as released, 25 December 2026
@@ -25,7 +27,39 @@ The same server, script and machine, after the upgrade; worker `009c5ea5e0be`. M
 | 1 GiB in use | 316 | 2,163 | 2,366 | 1,972 | 1,336 MiB |
 | Redis with 2 million keys | 427 | 2,991 | 3,281 | 2,866 | 2,409 MiB |
 
-The single wakes of Redis took 2,675, 2,991 and 3,486 ms, so a difference of a few hundred ms says nothing. With 2 GiB in use the server had no room to wake the machine, and the parts with 3 GiB and with cached files did not run.
+The row with 1 GiB in use is a cached file here too. The single wakes of Redis took 2,675, 2,991 and 3,486 ms, so a difference of a few hundred ms says nothing. With 2 GiB in use the server had no room to wake the machine, and the parts with 3 GiB and with cached files did not run.
+
+## Real programs, three ways, 26 December 2026
+
+The proof of what Himbernate does. *Released* is virtax v0.1.21; *early* is our build with `learn = false`, so that a machine runs before its memory is whole; *learning* is our build as it is. Worker `009c5ea5e0be` as released and `a60bc77b9b00` as ours, in `run/compare-1`, and once more for Redis and PostgreSQL in `run/slow-1` (without a slower disk, despite its name).
+
+Made with `test/wake/compare`: each program gets a machine with 2 CPUs and 3 GiB, 2.3 to 3.1 GiB of it in use. It sleeps, the host's file cache is dropped, and it wakes and is asked for something picked at random, whose right answer is known. The three ways take turns, each time with a new machine and 5 or 6 wakes, of which the first does not count, as nothing is learned before it. So each row is 14 wakes, and 10 for Node: the median, and the least and most.
+
+| Program | Way | Running | First right answer | 100 more answers | All memory here |
+|---|---|---:|---:|---:|---:|
+| Redis, 2 million keys | released | 3,702 (2,799 to 4,955) | 3,982 (3,074 to 5,262) | 4,682 (3,709 to 6,035) | 3,702 |
+| | early | 194 (119 to 287) | 676 (557 to 1,007) | 2,362 (2,111 to 3,690) | 3,754 |
+| | learning | 339 (299 to 536) | 705 (619 to 888) | 2,560 (1,911 to 3,249) | 4,282 |
+| PostgreSQL, 10 million rows | released | 4,932 (3,784 to 6,971) | 5,605 (4,450 to 7,817) | 5,996 (4,846 to 8,263) | 4,932 |
+| | early | 202 (130 to 294) | 1,546 (1,346 to 2,053) | 2,623 (2,331 to 3,270) | 4,471 |
+| | learning | 233 (150 to 444) | 1,379 (1,188 to 1,743) | 2,404 (2,142 to 2,833) | 4,646 |
+| Node, 2.5 million objects | released | 1,882 (1,530 to 2,244) | 2,172 (1,791 to 2,525) | 2,671 (2,163 to 3,212) | 1,882 |
+| | early | 162 (124 to 272) | 724 (633 to 891) | 1,770 (1,589 to 2,056) | 2,164 |
+| | learning | 248 (198 to 533) | 614 (497 to 910) | 1,522 (1,355 to 4,822) | 2,064 |
+
+Times count from asking virtax to wake the machine. *100 more answers* is until all 101 are in. The same hundred take a machine that did not sleep 0.5 to 0.6 s for Redis, 0.13 s for PostgreSQL and 0.2 s for Node: each answer starts a client in the machine.
+
+What it says:
+
+- The first answer comes 5.6 (Redis), 4.1 (PostgreSQL) and 3.5 times (Node) as soon as on virtax as released, and the hundred and first 1.8, 2.5 and 1.8 times.
+- All of the memory is here about as soon as before: 6% sooner for PostgreSQL, 10% later for Node and 16% later for Redis.
+- **Learning adds little here**, with a disk in the same server: the first answers of PostgreSQL and Node come 11% and 15% sooner with it. Redis, asked for a random key each time, gets nothing from it: 4% later, as what is loaded first competes with the start. *See the slower disk below.*
+- One of Node's wakes with learning took 4.8 s for its hundred answers. We don't know why; virtax's own took up to 3.2 s.
+- Putting a machine to sleep takes 0.4 to 0.6 s, 0.04 to 0.12 s of it more than on virtax as released.
+
+### What a first touch costs on this server
+
+Reading 512 MiB for the first time after a wake takes a machine 9.1 s, and the second time 1.4 s, with all of it here (`run/faults2`). It is the same for virtax as released (14 and 2.2 s for 768 MiB, `run/mod-6`). The server is itself a virtual machine, so each page a machine touches first takes two hosts: of about 59 µs a page, our module's part is 3. On a server of one's own we expect much less, which is an estimate, not measured.
 
 ## How much memory Redis needs for its first answers
 
@@ -39,3 +73,18 @@ Measured on 25 December 2026 in a cloud container, without virtax: 2 million key
 | 20,000 | 199 MiB |
 
 This counts Redis alone, not the guest's kernel, so a real wake needs somewhat more.
+
+## Safety: what we tried to break, 26 December 2026
+
+On our server, with `test/wake/hard.py`: a machine of 1.5 GiB with 768 MiB of random files in memory, whose checksums are compared, and a program that writes 64 MiB of numbers over and over and checks each one it reads back. Every wake started before the memory was whole where the table says *halfway*. No byte was wrong in any of them. `run/hard-5` is worker `1a48ab1a4b8c`; `run/hard-6` is worker `a60bc77b9b00`, the build the numbers below are from.
+
+| What | Times, in hard-5 and hard-6 |
+|---|---:|
+| Sleep and wake in a row, every fifth time put to sleep again within 0.4 s of waking | 100 and 20 |
+| Captured halfway, copied, and the copy put to sleep and woken | 3 and 3 |
+| Storage server killed halfway | 4 and 4 |
+| Worker killed halfway | 4 and 4 |
+
+After a kill the files were read and right 23 to 29 s later. Most of that is not ours: systemd waits longer before each restart of a service that was killed often, 11 s the sixth time, and reading 768 MiB for the first time after a wake takes 14 s on this server with virtax as released too.
+
+The 101 tests of the kernel module, 9 of them ours, all pass in a virtual machine with 4 processors on the server (`run/mod-6`).

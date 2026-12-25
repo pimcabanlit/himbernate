@@ -25,7 +25,7 @@ keep_release() {
         [ -e "$file" ] || { curl -fsSL -o "$file.new" "$release/$file" && mv "$file.new" "$file"; }
         grep -E "[ *]$file\$" SHA256SUMS | sha256sum --check --quiet
     done
-    [ -e bin/virtax-worker ] || tar -xzf virtax-server-linux-x86_64.tar.gz bin/virtax-worker
+    [ -e bin/virtax-worker ] || tar -xzf virtax-server-linux-x86_64.tar.gz ./bin/virtax-worker
     cd - >/dev/null
 }
 

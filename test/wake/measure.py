@@ -3,85 +3,31 @@
 
 Makes three test machines, one after the other, and removes them and their disks at the end.
 """
-import json, re, statistics, subprocess, time
+import statistics, subprocess, time
 
-rows, made_machines, made_disks = [], [], []
-tag = f"waketest-{int(time.time())}"
+from virtax import done, forget_files, machine, made_machines, remove, sh, sleep, tag, wake
 
-
-def vx(*args, check=True):
-    done = subprocess.run(["vx", *args], text=True, capture_output=True)
-    if check and done.returncode:
-        raise RuntimeError(f"vx {' '.join(args)}: {done.stdout}{done.stderr}")
-    return done
-
-
-def sh(machine, script):
-    return vx("machine", "exec", machine, "--", "sh", "-c", script).stdout.strip()
-
-
-def machine(image, *command):
-    name = f"{tag}-{len(made_disks)}"
-    disk = json.loads(vx("disk", "from-image", image, "--name", name, "--json").stdout)["id"]
-    made_disks.append(disk)
-    vx("disk", "wait", disk)
-    it = json.loads(vx("machine", "create", disk, "--name", name, "--cpus", "2", "--memory", "4G", "--json", "--", *command).stdout)["id"]
-    made_machines.append(it)
-    vx("machine", "wait", it, "running")
-    answers(it)
-    return it
-
-
-def remove(it):
-    vx("machine", "stop", it, "--force", check=False)
-    vx("machine", "wait", it, "stopped", check=False)
-    vx("machine", "remove", it, check=False)
-
-
-def answers(it, probe=("true",)):
-    until = time.monotonic() + 120
-    while (got := vx("machine", "exec", it, "--", *probe, check=False)).returncode:
-        if time.monotonic() > until:
-            raise RuntimeError(f"the machine does not answer: {got.stderr}")
-        time.sleep(0.02)
-
-
-def to_ms(word):
-    number, unit = re.match(r"([\d.]+)(ns|µs|us|ms|s)", word).groups()
-    return float(number) * {"ns": 1e-6, "µs": 1e-3, "us": 1e-3, "ms": 1, "s": 1000}[unit]
+rows = []
 
 
 def cycle(it, label, probe=("true",)):
-    began = time.monotonic()
-    vx("machine", "hibernate", it, "--wait")
-    slept = time.monotonic() - began
+    slept = sleep(it)
     time.sleep(3)
-    # What the host remembers of the pool must not make the wake look faster than it is.
-    subprocess.run("sync; echo 3 >/proc/sys/vm/drop_caches", shell=True, check=True)
-    since, began = time.time(), time.monotonic()
-    vx("machine", "wake", it, "--wait")
-    running = time.monotonic() - began
-    answers(it, probe)
-    answered = time.monotonic() - began
-    time.sleep(0.5)
-    log = subprocess.run(["journalctl", "-u", "virtax-*", "-o", "cat", "--no-pager", f"--since=@{since:.3f}"],
-                         text=True, capture_output=True).stdout
-    log = re.sub(r"\x1b\[[0-9;]*m", "", log).splitlines()
-    brought = [line for line in log if "a layer of memory was brought" in line]
-    size = sum(int(found[1]) for line in brought if (found := re.search(r"\bbytes=(\d+)", line)))
-    took = max((to_ms(found[1]) for line in brought if (found := re.search(r"\btook=(\S+)", line))), default=0)
-    rows.append((label, slept * 1000, running * 1000, answered * 1000, took, size / 2**20))
-    print("  %-30s sleep %5.0f  wake %5.0f  answers %5.0f  loading %5.0f ms  loaded %5.0f MiB" % rows[-1], flush=True)
-    if not brought and len(rows) == 1:
-        print("\n".join(line[:300] for line in log[-12:]), flush=True)
+    forget_files()
+    woke = wake(it, probe)
+    rows.append((label, slept, woke["running"], woke["answered"], woke["loading"], woke["MiB"]))
+    print("  %-30s sleep %5.0f  wake %5.0f  answers %5.0f  loading %5.0f ms  loaded %5.0f MiB%s"
+          % (*rows[-1], "  early" if woke["early"] else ""), flush=True)
+    if not woke["MiB"] and len(rows) == 1:
+        print("\n".join(line[:300] for line in woke["log"][-12:]), flush=True)
 
 
 def ramp():
     it = machine("docker.io/library/busybox:1.37", "sleep", "86400")
-    sh(it, "mkdir -p /fill; mount -t tmpfs -o size=3300m tmpfs /fill")
+    sh(it, "mount -o remount,size=3300m /dev/shm")
     for gib in range(4):
         if gib:
-            sh(it, f"dd if=/dev/urandom of=/fill/{gib} bs=1M count=1024 2>/dev/null")
+            sh(it, f"dd if=/dev/urandom of=/dev/shm/{gib} bs=1M count=1024 2>/dev/null")
         for _ in range(3):
             cycle(it, f"{gib} GiB in use")
     return it
@@ -116,7 +62,7 @@ awk '/^(Rss|Referenced)/ {{printf "%s %d MiB  ", $1, $2 / 1024}}' /proc/$p/smaps
 
 
 print("test:", tag, flush=True)
-subprocess.run("uname -r; nproc; free -m | sed -n 2p; dd if=/var/lib/virtax/pool.img of=/dev/null bs=4M count=256 iflag=direct 2>&1 | tail -1", shell=True)
+subprocess.run("uname -r; nproc; free -m | sed -n 2p", shell=True)
 try:
     for part in (ramp, cache, redis):
         print(part.__name__, flush=True)
@@ -127,10 +73,7 @@ try:
             for it in made_machines:
                 remove(it)
 finally:
-    for it in made_machines:
-        remove(it)
-    for disk in made_disks:
-        vx("disk", "remove", disk, check=False)
+    done()
     print("\nMEDIANS, ms                      sleep  wake  answers  loading  loaded MiB")
     for label in dict.fromkeys(row[0] for row in rows):
         same = [row[1:] for row in rows if row[0] == label]
