@@ -20,3 +20,4 @@ __pycache__/
 # virtax source we build from (scripts/upstream), and build output
 /upstream/
 target/
+target-fast/
