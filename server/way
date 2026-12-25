@@ -1,0 +1,32 @@
+#!/bin/bash
+# Which virtax the server runs, for comparing them. Run as root, with no machine running:
+#
+#   server/way released              virtax as released
+#   server/way early DIRECTORY       our build (scripts/pack), without learning
+#   server/way learning DIRECTORY    our build as it is
+set -euo pipefail
+config=/etc/virtax/worker.toml
+here=$(cd "$(dirname "$0")" && pwd)
+ours() {
+    [[ $(modinfo -F version virtax_host) == *himbernate*.$(sed -nE 's/.*himbernate\.[0-9]+\.([0-9a-f]+)_all.*/\1/p' "$1/SHA256SUMS") ]] ||
+        "$here/swap" ours "$1"
+}
+# Our settings are not known to virtax's release, so they go before it comes back.
+sed -i '/^start_early = /d; /^learn = /d' "$config"
+case ${1:-} in
+released) [[ $(modinfo -F version virtax_host) != *himbernate* ]] || "$here/swap" release ;;
+early)
+    ours "${2:?which directory?}"
+    sed -i '0,/^\[own\]$/s//[own]\nlearn = false/' "$config"
+    grep -q '^learn = false$' "$config"
+    ;;
+learning) ours "${2:?which directory?}" ;;
+*) sed -n '2,6p' "$0"; exit 2 ;;
+esac
+systemctl restart virtax-worker
+for _ in $(seq 60); do
+    systemctl is-active -q virtax-worker && vx node list 2>/dev/null | grep -q '^worker-0 .* alive ' && break
+    sleep 1
+done
+sleep 3
+echo "== $1: worker $(sha256sum /usr/local/bin/virtax-worker | cut -c1-12), module $(modinfo -F version virtax_host)"

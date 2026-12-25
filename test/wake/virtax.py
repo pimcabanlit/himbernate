@@ -82,13 +82,25 @@ def forget_files():
     subprocess.run("sync; echo 3 >/proc/sys/vm/drop_caches", shell=True, check=True)
 
 
-def wake(it, probe=("true",), right=None):
-    """One wake. In ms: until virtax says it runs, until its first answer, and until its memory is whole."""
-    since, began = time.time(), time.monotonic()
-    vx("machine", "wake", it, "--wait")
-    running = (time.monotonic() - began) * 1000
+def wake(it, probe=("true",), right=None, then=None):
+    """One wake. In ms: until virtax says it runs, until its first answer, until `then` is answered too, and until all
+    its memory is here."""
+    waited = time.monotonic() + 60
+    while True:
+        since, began = time.time(), time.monotonic()
+        got = vx("machine", "wake", it, "--wait", check=False)
+        running = (time.monotonic() - began) * 1000
+        if got.returncode == 0:
+            break
+        # virtax counts a worker's room now and then: what just went to sleep may still be in the last count.
+        if "has room" not in got.stderr or time.monotonic() > waited:
+            raise RuntimeError(f"vx machine wake: {got.stdout}{got.stderr}")
+        time.sleep(1)
     answers(it, probe, right)
     answered = (time.monotonic() - began) * 1000
+    if then is not None:
+        answers(it, *then)
+    hundred = (time.monotonic() - began) * 1000
     # An early start says so, and says when the rest is here.
     time.sleep(0.5)
     until = time.monotonic() + 120
@@ -104,4 +116,5 @@ def wake(it, probe=("true",), right=None):
     brought = [line for line in log if "a layer of memory was brought" in line]
     size = sum(int(found[1]) for line in brought if (found := re.search(r"\bbytes=(\d+)", line)))
     took = max((to_ms(found[1]) for line in brought if (found := re.search(r"\btook=(\S+)", line))), default=0)
-    return {"running": running, "answered": answered, "loading": took, "MiB": size / 2**20, "early": early, "log": log}
+    whole = max((float(found[1]) for line in rest if (found := re.search(r"\btook_ms=(\d+)", line))), default=0)
+    return {"running": running, "whole": whole or running, "answered": answered, "hundred": hundred, "loading": took, "MiB": size / 2**20, "early": early, "log": log}
