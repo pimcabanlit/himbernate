@@ -1,0 +1,1902 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 10:49:37 +0000
+Subject: [PATCH] Bring first what a machine used first when it last woke
+
+Every fault on a page not here costs a read from the pool, one after the
+other. A region made over layers now records the stretches of 64 KiB its
+machine used first, in order. The worker keeps them behind the machine's
+saved state, which goes to the pool and to every worker that wakes it,
+joined with what its wakes before taught, and has storage bring them
+before the rest. A vmm is given the state as it saved it. What was
+learned changes only the order memory comes in: what a machine waits for
+still goes first, and all of it comes.
+
+A bring of several layers of which one is refused no longer keeps that
+one waiting for an answer.
+
+The idea of recording a machine's first pages and fetching them ahead is
+REAP's (Ustiugov et al., ASPLOS 2021).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ cluster/src/configuration.rs                  |   4 +
+ worker/bin/src/learned.rs                     | 228 ++++++++++++++++++
+ worker/bin/src/link.rs                        |  57 ++++-
+ worker/bin/src/main.rs                        |   2 +
+ worker/bin/src/memory.rs                      |  11 +
+ worker/bin/src/work.rs                        | 147 +++++++++--
+ worker/bin/src/work/tests/hibernation.rs      | 121 +++++++++-
+ worker/bin/src/work/tests/two_workers.rs      |   1 +
+ worker/kernel/src/abi.rs                      |  16 +-
+ worker/kernel/src/control.rs                  |  32 +++
+ worker/kernel/src/lib.rs                      |   2 +
+ worker/kernel/tests/memory/main.rs            |   1 +
+ worker/kernel/tests/memory/used.rs            |  89 +++++++
+ worker/kernel/zig/Region.zig                  |   7 +
+ worker/kernel/zig/Used.zig                    |  91 +++++++
+ worker/kernel/zig/abi.zig                     |  15 +-
+ worker/kernel/zig/control.zig                 |  18 ++
+ worker/kernel/zig/fault.zig                   |   1 +
+ .../proto/virtax/storage/storage.proto        |   9 +
+ worker/storage/src/engine/memory.rs           | 106 +++++++-
+ worker/storage/src/orders.rs                  |  23 +-
+ worker/storage/src/wire.rs                    |  23 +-
+ worker/storage/tests/engine/arriving.rs       |  29 +++
+ worker/storage/tests/server.rs                |   3 +
+ worker/try/stand-in/src/link.rs               |   1 +
+ worker/vmm/proto/virtax/vmm/saved.proto       |   3 +
+ 26 files changed, 988 insertions(+), 52 deletions(-)
+ create mode 100644 worker/bin/src/learned.rs
+ create mode 100644 worker/kernel/tests/memory/used.rs
+ create mode 100644 worker/kernel/zig/Used.zig
+
+diff --git a/cluster/src/configuration.rs b/cluster/src/configuration.rs
+index 2b16a74f1a2a451986e5cf909d0ecf51e96b9d19..ab24ada0447d6234b83c9db3ade998160556117a 100644
+--- a/cluster/src/configuration.rs
++++ b/cluster/src/configuration.rs
+@@ -705,6 +705,10 @@ pub struct Own {
+     /// asks for is here, the rest arriving behind it; yes unless given, where
+     /// the host module can. Read at start.
+     pub start_early: Option<bool>,
++    /// Whether what a machine uses first of its memory once it woke is
++    /// learned, kept with it as it sleeps, and brought first the next time;
++    /// yes unless given, where the host module can. Read at start.
++    pub learn: Option<bool>,
+     /// How a machine moves away from this worker: "straight", its memory sent
+     /// to the other worker in rounds while it runs, or "pool", held still and
+     /// handed over through the pool with no rounds; "straight" unless given.
+diff --git a/worker/bin/src/learned.rs b/worker/bin/src/learned.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d9a1433ac0c30cab0d5d6fa202bc34cca4b72316
+--- /dev/null
++++ b/worker/bin/src/learned.rs
+@@ -0,0 +1,228 @@
++//! What a machine used first of its memory once it woke, learned at each
++//! wake and kept with its saved state, so that the next wake, here or on
++//! another worker, brings that memory first.
++//!
++//! It is kept behind the state the vmm saved, and taken off before a vmm is
++//! given that state. It is one more field of the state's message
++//! (`virtax.vmm.saved.State`), so that a worker of a build before, which
++//! gives it to its vmm as it is, wakes the machine all the same: a field not
++//! known is skipped.
++
++use std::collections::BTreeSet;
++
++use prost::Message;
++
++/// The most stretches kept of a machine: 4 GiB of memory.
++const MOST: usize = 1 << 16;
++
++/// What a machine used first of the region at `at` of its memory: numbers of
++/// stretches of the host module's `STRETCH` bytes, in the order it did.
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub struct Learned {
++    pub at: u64,
++    pub stretches: Vec<u32>,
++}
++
++/// The state's message, as this alone writes and reads it.
++#[derive(Clone, PartialEq, Message)]
++struct State {
++    /// The field saved.proto leaves to this.
++    #[prost(message, optional, tag = "1000")]
++    kept: Option<Kept>,
++}
++
++#[derive(Clone, PartialEq, Message)]
++struct Kept {
++    #[prost(message, repeated, tag = "1")]
++    regions: Vec<Region>,
++    /// How many bytes `State` takes with this in it, and [`MAGIC`]: the last
++    /// two fields, so that they are found from the state's end.
++    #[prost(fixed32, tag = "2")]
++    bytes: u32,
++    #[prost(fixed32, tag = "3")]
++    magic: u32,
++}
++
++const MAGIC: u32 = u32::from_le_bytes(*b"lrnd");
++
++#[derive(Clone, PartialEq, Message)]
++struct Region {
++    #[prost(uint64, tag = "1")]
++    at: u64,
++    /// Each stretch's number less the one before it: neighbours, as most
++    /// are, take a byte.
++    #[prost(sint64, repeated, tag = "2")]
++    steps: Vec<i64>,
++}
++
++/// Puts `learned` behind a state the vmm saved.
++pub fn keep(state: &mut Vec<u8>, learned: &[Learned]) {
++    let regions: Vec<Region> = learned
++        .iter()
++        .filter(|region| !region.stretches.is_empty())
++        .map(|region| {
++            let mut before = 0;
++            let steps = region.stretches.iter().map(|stretch| {
++                let step = i64::from(*stretch) - before;
++                before = i64::from(*stretch);
++                step
++            });
++            Region {
++                at: region.at,
++                steps: steps.collect(),
++            }
++        })
++        .collect();
++    if regions.is_empty() {
++        return;
++    }
++    let mut kept = State {
++        kept: Some(Kept {
++            regions,
++            bytes: u32::MAX,
++            magic: MAGIC,
++        }),
++    };
++    let Ok(bytes) = u32::try_from(kept.encoded_len()) else {
++        return;
++    };
++    if let Some(kept) = kept.kept.as_mut() {
++        kept.bytes = bytes;
++    }
++    state.extend(kept.encode_to_vec());
++}
++
++/// The state as the vmm saved it, and what was put behind it.
++pub fn split(state: &[u8]) -> (&[u8], Vec<Learned>) {
++    match found(state) {
++        Some((saved, kept)) => (saved, kept.regions.into_iter().map(learned_of).collect()),
++        None => (state, Vec::new()),
++    }
++}
++
++fn found(state: &[u8]) -> Option<(&[u8], Kept)> {
++    // The two fields at the end are a key of one byte and four bytes each.
++    let magic = state.last_chunk::<4>()?;
++    let bytes = state
++        .get(..state.len().checked_sub(5)?)?
++        .last_chunk::<4>()?;
++    if u32::from_le_bytes(*magic) != MAGIC {
++        return None;
++    }
++    let bytes = u32::from_le_bytes(*bytes);
++    let at = state.len().checked_sub(usize::try_from(bytes).ok()?)?;
++    let (saved, behind) = state.split_at(at);
++    let kept = State::decode(behind).ok()?.kept?;
++    (kept.bytes == bytes && kept.magic == MAGIC).then_some((saved, kept))
++}
++
++fn learned_of(region: Region) -> Learned {
++    let mut at = 0i64;
++    let stretches = region.steps.into_iter().take(MOST).map_while(|step| {
++        at = at.checked_add(step)?;
++        u32::try_from(at).ok()
++    });
++    Learned {
++        at: region.at,
++        stretches: stretches.collect(),
++    }
++}
++
++/// `now`, what the machine used first since it last woke, and behind it what
++/// is left of `before`, what it used at earlier wakes: one short wake does
++/// not lose what the others taught, and what is used no more ends up last and
++/// drops out.
++pub fn joined(now: Vec<Learned>, before: &[Learned]) -> Vec<Learned> {
++    now.into_iter()
++        .map(|mut region| {
++            let mut known: BTreeSet<u32> = region.stretches.iter().copied().collect();
++            let earlier = before
++                .iter()
++                .filter(|before| before.at == region.at)
++                .flat_map(|before| &before.stretches);
++            for stretch in earlier {
++                if known.insert(*stretch) {
++                    region.stretches.push(*stretch);
++                }
++            }
++            region.stretches.truncate(MOST);
++            region
++        })
++        .collect()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn learned(at: u64, stretches: &[u32]) -> Learned {
++        Learned {
++            at,
++            stretches: stretches.to_vec(),
++        }
++    }
++
++    #[test]
++    fn what_is_put_behind_a_state_is_taken_off_and_a_vmm_given_both_reads_the_state() {
++        let state = virtax_vmm::proto::saved::State {
++            cpus: 4,
++            memory: 2 << 30,
++            assets: String::from("assets-of-a-build"),
++            ..Default::default()
++        };
++        let saved = virtax_vmm::saved::encode(&state);
++        assert_eq!(split(&saved), (saved.as_slice(), Vec::new()));
++        let all = [
++            learned(0, &[7, 8, 9, 3, u32::MAX, 0]),
++            learned(4 << 30, &[1]),
++        ];
++        let mut both = saved.clone();
++        keep(&mut both, &all);
++        assert_eq!(split(&both), (saved.as_slice(), all.to_vec()));
++        assert_eq!(virtax_vmm::saved::decode(&both), Ok(state));
++        // Nothing learned adds nothing.
++        let mut same = saved.clone();
++        keep(&mut same, &[learned(0, &[])]);
++        assert_eq!(same, saved);
++    }
++
++    #[test]
++    fn a_state_with_nothing_right_behind_it_is_left_as_it_is() {
++        let mut both = vec![5; 40];
++        keep(&mut both, &[learned(0, &[1, 2, 3])]);
++        let behind = both.len() - 40;
++        for at in 40..both.len() {
++            let mut damaged = both.clone();
++            damaged[at] ^= 0x80;
++            let (saved, _) = split(&damaged);
++            assert!(saved.len() == 40 || saved == damaged, "byte {at}");
++        }
++        for len in 0..both.len() {
++            assert_eq!(split(&both[..len]).0, &both[..len], "{len} bytes");
++        }
++        assert_eq!(split(&both[40..]).0.len(), 0);
++        assert_eq!(split(&both[41..]).0.len(), behind - 1);
++    }
++
++    #[test]
++    fn a_number_out_of_place_ends_what_is_read() {
++        let region = Region {
++            at: 6,
++            steps: vec![5, -6, 1],
++        };
++        assert_eq!(learned_of(region), learned(6, &[5]));
++    }
++
++    #[test]
++    fn the_last_wake_comes_first_and_what_earlier_ones_used_behind_it() {
++        let before = [learned(0, &[1, 2, 3]), learned(9, &[4])];
++        assert_eq!(
++            joined(vec![learned(0, &[3, 8]), learned(7, &[5])], &before),
++            [learned(0, &[3, 8, 1, 2]), learned(7, &[5])]
++        );
++        let many: Vec<u32> = (0..MOST as u32).collect();
++        let kept = joined(vec![learned(0, &[u32::MAX])], &[learned(0, &many)]);
++        assert_eq!(kept[0].stretches.len(), MOST);
++        assert_eq!(kept[0].stretches[..2], [u32::MAX, 0]);
++    }
++}
+diff --git a/worker/bin/src/link.rs b/worker/bin/src/link.rs
+index aa5db3a6b413f3c5f0c707a887e3076a28fe6c6e..0624a4fc5cf7a98f417d7f9a41ea81eff7f7987d 100644
+--- a/worker/bin/src/link.rs
++++ b/worker/bin/src/link.rs
+@@ -55,7 +55,12 @@ pub enum Order {
+         live: LayerName,
+     },
+     Save(MemoryLayerName),
+-    Bring(Vec<MemoryLayerName>),
++    /// Brings layers of memory from the pool, with what to begin with; that
++    /// changes only the order it comes in.
++    Bring {
++        layers: Vec<MemoryLayerName>,
++        first: Vec<First>,
++    },
+     Keep {
+         point: PointId,
+         state: Saved,
+@@ -172,8 +177,15 @@ fn ordered_wire(order: Order, trace: Option<virtax_program::TraceContext>) -> wi
+                 live: live.0,
+             }),
+             Order::Save(layer) => O::Save(wire::OrderSave { layer: layer.0 }),
+-            Order::Bring(layers) => O::Bring(wire::OrderBring {
++            Order::Bring { layers, first } => O::Bring(wire::OrderBring {
+                 layers: layers.into_iter().map(|layer| layer.0).collect(),
++                first: first
++                    .into_iter()
++                    .map(|first| wire::First {
++                        layers: first.layers.into_iter().map(|layer| layer.0).collect(),
++                        stretches: first.stretches,
++                    })
++                    .collect(),
+             }),
+             Order::Keep { point, state, seen } => O::Keep(wire::OrderKeep {
+                 point: point.0,
+@@ -283,6 +295,15 @@ fn local_layers(layers: Vec<wire::AnyLayer>) -> Result<Vec<LocalLayer>, ()> {
+     layers.into_iter().map(LocalLayer::try_from).collect()
+ }
+ 
++/// What a machine used first of its memory as it last woke, in order: what
++/// to bring first of each of `layers`, which lie on each other.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct First {
++    pub layers: Vec<MemoryLayerName>,
++    /// Numbers of stretches of the host module's `STRETCH` bytes.
++    pub stretches: Vec<u32>,
++}
++
+ impl TryFrom<wire::Ordered> for Order {
+     type Error = ();
+ 
+@@ -296,7 +317,17 @@ impl TryFrom<wire::Ordered> for Order {
+                 live: freeze.live.into(),
+             },
+             O::Save(save) => Order::Save(save.layer.into()),
+-            O::Bring(bring) => Order::Bring(bring.layers.into_iter().map(Into::into).collect()),
++            O::Bring(bring) => Order::Bring {
++                layers: bring.layers.into_iter().map(Into::into).collect(),
++                first: bring
++                    .first
++                    .into_iter()
++                    .map(|first| First {
++                        layers: first.layers.into_iter().map(Into::into).collect(),
++                        stretches: first.stretches,
++                    })
++                    .collect(),
++            },
+             O::Keep(keep) => Order::Keep {
+                 point: keep.point.into(),
+                 state: Saved(keep.state),
+@@ -659,7 +690,7 @@ impl Order {
+             | Order::WarmHeld(_)
+             | Order::Freeze { .. }
+             | Order::Save(_)
+-            | Order::Bring(_)
++            | Order::Bring { .. }
+             | Order::Keep { .. }
+             | Order::Fetch { .. }
+             | Order::Drop { .. }
+@@ -705,7 +736,7 @@ impl Order {
+             | Order::Delete(_) => true,
+             Order::Freeze { .. }
+             | Order::Save(_)
+-            | Order::Bring(_)
++            | Order::Bring { .. }
+             | Order::Grow { .. }
+             | Order::KnownStore { .. }
+             | Order::Forget(_)
+@@ -719,13 +750,14 @@ impl Order {
+     /// started again is not carrying out, and which skips a layer whole or
+     /// held already.
+     fn is_given_again(&self) -> bool {
+-        self.is_repeatable() || matches!(self, Order::Save(_) | Order::Bring(_))
++        self.is_repeatable() || matches!(self, Order::Save(_) | Order::Bring { .. })
+     }
+ 
+     /// Whether `other` is the same order, for the same thing.
+     fn same(&self, other: &Order) -> bool {
+         match (self, other) {
+             (Order::Keep { point, .. }, Order::Keep { point: other, .. }) => point == other,
++            (Order::Bring { layers, .. }, Order::Bring { layers: other, .. }) => layers == other,
+             _ => self == other,
+         }
+     }
+@@ -1202,7 +1234,7 @@ impl Link {
+             }),
+             Order::Freeze { .. }
+             | Order::Save(_)
+-            | Order::Bring(_)
++            | Order::Bring { .. }
+             | Order::Keep { .. }
+             | Order::Grow { .. }
+             | Order::KnownStore { .. }
+@@ -1476,7 +1508,14 @@ async fn hear<C: Cluster>(
+                         }
+                         heard.failed.push((order, failed.why));
+                     });
+-                    heard.answered(|waiting| waiting.same(&answered));
++                    heard.answered(|waiting| match (waiting, &answered) {
++                        // Each layer of a bring is refused by itself.
++                        (Order::Bring { layers, .. }, Order::Bring { layers: failed, .. }) => {
++                            layers.retain(|layer| !failed.contains(layer));
++                            layers.is_empty()
++                        }
++                        (waiting, _) => waiting.same(&answered),
++                    });
+                 }
+                 _ if unknown => {
+                     let releases = heard.unanswered(&|order| matches!(order, Order::Release(_)));
+@@ -1923,7 +1962,7 @@ async fn hear<C: Cluster>(
+                             }
+                             Change::Here { layer: here, .. } => {
+                                 heard.answered(|order| match order {
+-                                    Order::Bring(layers) => {
++                                    Order::Bring { layers, .. } => {
+                                         layers.retain(|layer| layer != here);
+                                         layers.is_empty()
+                                     }
+diff --git a/worker/bin/src/main.rs b/worker/bin/src/main.rs
+index b851951548d1e58f4e2df723197d045d99aba735..62ed59901b910deaa1e1be10acdea0a2c1a21b7d 100644
+--- a/worker/bin/src/main.rs
++++ b/worker/bin/src/main.rs
+@@ -7,6 +7,7 @@ mod dns;
+ mod ending;
+ mod gic;
+ mod inside;
++mod learned;
+ mod link;
+ #[cfg(test)]
+ mod machines_held;
+@@ -1229,6 +1230,7 @@ async fn serve<C: cluster::Cluster>(
+     .with_longest(usize::try_from(own.longest())?)
+     .with_move_way(own.move_way)
+     .with_start_early(own.start_early.unwrap_or(true))
++    .with_learn(own.learn.unwrap_or(true))
+     .with_stills(move_still, move_still_at_most)
+     .with_landing(landing)
+     .with_held_by_deletes(held_by_deletes)
+diff --git a/worker/bin/src/memory.rs b/worker/bin/src/memory.rs
+index f36a84db8e18d49d446952c9bbaeace13f12274a..41136b443175ee90c4cbb68a459af0ea59974733 100644
+--- a/worker/bin/src/memory.rs
++++ b/worker/bin/src/memory.rs
+@@ -54,6 +54,13 @@ pub trait Memory: Send + Sync + 'static {
+         bail!("this host module does not tell how much of the layer of memory {layer} is here")
+     }
+ 
++    /// The stretches of `region` its machine used first, in order; none from
++    /// a module that cannot tell.
++    fn used(&self, region: &RegionName) -> anyhow::Result<Vec<u32>> {
++        let _ = region;
++        Ok(Vec::new())
++    }
++
+     /// Says that what is missing of `layer`, still arriving, will not come:
+     /// what waits for it fails.
+     fn give_up(&self, layer: &MemoryLayerName) -> anyhow::Result<()> {
+@@ -909,6 +916,10 @@ impl Memory for Module {
+         Ok(control()?.stands(&layer(name)?)??)
+     }
+ 
++    fn used(&self, region: &RegionName) -> anyhow::Result<Vec<u32>> {
++        Ok(control()?.used(&region_name(region)?)??)
++    }
++
+     fn give_up(&self, name: &MemoryLayerName) -> anyhow::Result<()> {
+         control()?.give_up(&layer(name)?)??;
+         Ok(())
+diff --git a/worker/bin/src/work.rs b/worker/bin/src/work.rs
+index ea81277a27d6319632b7bf08072e12dbe104781a..b4d1525585921a8bd1bd012608ea4e38c5729bd7 100644
+--- a/worker/bin/src/work.rs
++++ b/worker/bin/src/work.rs
+@@ -14,7 +14,8 @@ use virtax_vmm as vmm;
+ 
+ use crate::cluster::Cluster;
+ use crate::config::Paths;
+-use crate::link::{Heard, Link, LocalLayer, Order, SeenFile};
++use crate::learned::{self, Learned};
++use crate::link::{First, Heard, Link, LocalLayer, Order, SeenFile};
+ use crate::maker::{ClusterHooks, Maker, Readability};
+ use crate::memory::{Memory, Outcome, Received};
+ use crate::names::*;
+@@ -348,13 +349,13 @@ fn brought(
+ 
+ /// How much of the layers a bring brings is waited for.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+-enum Enough {
++enum Enough<'a> {
+     /// All of them.
+     Whole,
+     /// That machines may run on them: where the host module can, the pages
+     /// they have are known, and each that is not here is waited for as it is
+-    /// touched.
+-    ToRun,
++    /// touched. What the machine used first when it last woke comes first.
++    ToRun(&'a [First]),
+ }
+ 
+ /// How long the rest of layers a machine runs on already is ordered again
+@@ -1101,8 +1102,12 @@ struct Shared<C, P> {
+     untapped: Mutex<Option<virtax_network::TapName>>,
+     called_off: Mutex<BTreeMap<MachineId, PointId>>,
+     bringing: Mutex<BTreeMap<MemoryLayerName, Instant>>,
++    /// What each machine that woke here used first at its wakes before.
++    learned: Mutex<BTreeMap<MachineId, Vec<Learned>>>,
+     /// Whether a machine may start on memory still on its way.
+     start_early: bool,
++    /// Whether what machines use first as they wake is learned and used.
++    learn: bool,
+     merge_failed: Mutex<BTreeMap<MachineId, Instant>>,
+     receiving: tokio::sync::Mutex<BTreeMap<MachineId, Receiving>>,
+     /// When this worker's view showed each machine whose last came straight
+@@ -2907,7 +2912,9 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
+                 untapped: Mutex::default(),
+                 called_off: Mutex::default(),
+                 bringing: Mutex::default(),
++                learned: Mutex::default(),
+                 start_early: true,
++                learn: true,
+                 merge_failed: Mutex::default(),
+                 receiving: tokio::sync::Mutex::default(),
+                 arrivals: Mutex::default(),
+@@ -3011,6 +3018,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
+         self
+     }
+ 
++    /// Whether what a machine uses first once it woke is learned, and brought
++    /// first the next time: yes unless given.
++    #[must_use]
++    pub fn with_learn(mut self, learn: bool) -> Self {
++        self.shared_mut().learn = learn;
++        self
++    }
++
+     /// How machines move away from this worker: straight, in rounds, unless
+     /// given.
+     /// Shares with whoever else asks this worker of its machines which ones
+@@ -5374,7 +5389,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+             .until_cluster(
+                 BRINGING,
+                 "its memory to come from the pool",
+-                |order| matches!(order, Order::Bring(brought) if brought.iter().any(|layer| layers.contains(layer))),
++                |order| matches!(order, Order::Bring { layers: brought, .. } if brought.iter().any(|layer| layers.contains(layer))),
+                 |_| {
+                     // One the cluster let go of meanwhile is not waited for.
+                     layers.iter().all(|layer| {
+@@ -5506,8 +5521,8 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+         self.forget_if_unlisted(layers).await;
+     }
+ 
+-    /// Orders `rest` brought, but for what a bring under way has yet to
+-    /// answer.
++    /// Orders those of `rest` brought that are not here yet, but for what a
++    /// bring under way has yet to answer.
+     fn order_rest(&self, mut rest: Vec<MemoryLayerName>) {
+         {
+             let mut bringing = lock(&self.bringing);
+@@ -5515,9 +5530,12 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+                 bringing.insert(layer.clone(), Instant::now());
+             }
+         }
+-        rest.retain(|layer| !self.bring_ordered(layer));
++        rest.retain(|layer| self.arrives(layer) && !self.bring_ordered(layer));
+         if !rest.is_empty() {
+-            self.parts.link.order(Order::Bring(rest));
++            self.parts.link.order(Order::Bring {
++                layers: rest,
++                first: Vec::new(),
++            });
+         }
+     }
+ 
+@@ -6030,7 +6048,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+                 let unanswered = heard.unanswered(&of);
+                 let silence = match unanswered
+                     .iter()
+-                    .any(|order| matches!(order, Order::Save(_) | Order::Bring(_)))
++                    .any(|order| matches!(order, Order::Save(_) | Order::Bring { .. }))
+                 {
+                     true => self.silences.saving,
+                     false => self.silences.any,
+@@ -7015,7 +7033,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+             if let Some(expected) = lock(&self.expecting).get_mut(id) {
+                 expected.layers.extend(ordered.iter().cloned());
+             }
+-            self.parts.link.order(Order::Bring(ordered));
++            self.parts.link.order(Order::Bring {
++                layers: ordered,
++                first: Vec::new(),
++            });
+         }
+         Ok(lacking)
+     }
+@@ -7505,7 +7526,9 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+             .parts
+             .link
+             .heard
+-            .unanswered(&|order| matches!(order, Order::Bring(layers) if layers.contains(layer)))
++            .unanswered(
++                &|order| matches!(order, Order::Bring { layers, .. } if layers.contains(layer)),
++            )
+             .is_empty()
+     }
+ }
+@@ -8910,7 +8933,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+         &mut self,
+         id: Option<&MachineId>,
+         layers: &[MemoryLayerName],
+-        enough: Enough,
++        enough: Enough<'_>,
+         until: Instant,
+     ) -> anyhow::Result<()> {
+         let node = self.node();
+@@ -8977,7 +9000,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+         &mut self,
+         id: Option<&MachineId>,
+         layers: &[MemoryLayerName],
+-        enough: Enough,
++        enough: Enough<'_>,
+     ) -> anyhow::Result<()> {
+         let node = self.node();
+         self.uses(layers.iter().cloned());
+@@ -9039,10 +9062,17 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+             ordered.push(layer.clone());
+         }
+         if !ordered.is_empty() {
+-            self.parts.link.order(Order::Bring(ordered));
++            let first = match enough {
++                Enough::ToRun(first) if self.start_early => first.to_vec(),
++                _ => Vec::new(),
++            };
++            self.parts.link.order(Order::Bring {
++                layers: ordered,
++                first,
++            });
+         }
+         match (enough, id) {
+-            (Enough::ToRun, Some(id)) if self.start_early => {
++            (Enough::ToRun(_), Some(id)) if self.start_early => {
+                 tokio::select! {
+                     biased;
+                     brought = self.until_brought(&names) => brought,
+@@ -9259,6 +9289,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+         let mut adopted = None;
+         let mut prepared = None;
+         let mut mapped: Option<Mapped> = None;
++        let mut learned = Vec::new();
+         let from = match &wanted.from {
+             Some(point) => {
+                 self.in_cluster(Some(id), &format!("point {point} to be taken"), || {
+@@ -9291,6 +9322,13 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+                     }
+                     None => {}
+                 }
++                let (saved, behind) = learned::split(&taken.state.0);
++                if self.learn {
++                    learned = behind;
++                }
++                if saved.len() < taken.state.0.len() {
++                    taken.state = Saved(saved.to_vec());
++                }
+                 Some(taken)
+             }
+             None => None,
+@@ -9387,7 +9425,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+         let held = match adopted {
+             Some(held) => held,
+             None => {
+-                self.make_or_bring(id, wanted, from.as_ref(), keeping, window)
++                self.make_or_bring(id, wanted, from.as_ref(), learned, keeping, window)
+                     .await?
+             }
+         };
+@@ -9507,6 +9545,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+         id: &MachineId,
+         wanted: &Machine,
+         from: Option<&Taken>,
++        learned: Vec<Learned>,
+         keeping: durable::Keeping,
+         window: &mut Option<durable::Window>,
+     ) -> anyhow::Result<HeldMachine> {
+@@ -9526,8 +9565,24 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+                 .iter()
+                 .flat_map(|region| region.layers.iter().cloned())
+                 .collect();
+-            self.bring_within(Some(id), &layers, Enough::ToRun, Instant::now() + HANDED)
+-                .await?;
++            let first: Vec<First> = learned
++                .iter()
++                .filter_map(|learned| {
++                    let region = regions.iter().find(|region| region.at == learned.at)?;
++                    Some(First {
++                        layers: region.layers.clone(),
++                        stretches: learned.stretches.clone(),
++                    })
++                })
++                .collect();
++            self.bring_within(
++                Some(id),
++                &layers,
++                Enough::ToRun(&first),
++                Instant::now() + HANDED,
++            )
++            .await?;
++            lock(&self.shared.learned).insert(id.clone(), learned);
+         }
+         match self.make(id, wanted, &regions, keeping) {
+             Ok(held) => Ok(held),
+@@ -10190,9 +10245,14 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+             HeldFor::Point => durable::Keeping::Synced,
+         });
+         waited?;
++        let mut state = saved.bytes;
++        // A machine that moves runs on, and does not wake.
++        if held_for == HeldFor::Point {
++            learned::keep(&mut state, &self.learned(id, &held.regions).await);
++        }
+         let taken = Taken {
+             on: self.shared.node(),
+-            state: Saved(saved.bytes),
++            state: Saved(state),
+             memory: held
+                 .regions
+                 .iter()
+@@ -10252,6 +10312,37 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+         Ok(taken)
+     }
+ 
++    /// What `id` used first of its `regions` since it woke, and at its wakes
++    /// before.
++    async fn learned(&self, id: &MachineId, regions: &[HeldRegion]) -> Vec<Learned> {
++        if !self.learn {
++            return Vec::new();
++        }
++        let memory = Arc::clone(&self.parts.memory);
++        let regions: Vec<(u64, RegionName)> = regions
++            .iter()
++            .map(|region| (region.at, region.name.clone()))
++            .collect();
++        let now = blocking(move || {
++            regions
++                .into_iter()
++                .map(|(at, region)| Learned {
++                    at,
++                    stretches: memory.used(&region).unwrap_or_else(|error| {
++                        tracing::debug!(%region, "what a machine used first of its memory is not known: {error:#}");
++                        Vec::new()
++                    }),
++                })
++                .collect()
++        })
++        .await;
++        let before = lock(&self.shared.learned)
++            .get(id)
++            .cloned()
++            .unwrap_or_default();
++        learned::joined(now, &before)
++    }
++
+     async fn capture(&mut self, point: &PointId, found: &Point) -> anyhow::Result<Taken> {
+         self.held_still(&found.of, point, &found.kept, HeldFor::Point)
+             .await
+@@ -10329,7 +10420,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+                     None => {
+                         let stopping = self.stopping.clone();
+                         match unless_stopped(&stopping, self.state_again()).await {
+-                            Ok(again) => taken.state = again,
++                            Ok(mut again) => {
++                                let regions = lock(&self.held)
++                                    .0
++                                    .get(id)
++                                    .map(|held| held.regions.clone())
++                                    .unwrap_or_default();
++                                let learned = self.learned(id, &regions).await;
++                                learned::keep(&mut again.0, &learned);
++                                taken.state = again;
++                            }
+                             Err(error) if stopping.is_cancelled() => return Err(error),
+                             Err(error) => return self.call_off(state, id, &point, &error).await,
+                         }
+@@ -10494,7 +10594,9 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+             bail!("no state was taken for it");
+         }
+         let kept = self.fetch_whole(Some(id), point).await?;
+-        if kept != *sent {
++        // A state taken again is the same, and what was learned with it may
++        // be less: what it learned at wakes before is known no more.
++        if learned::split(&kept.0).0 != learned::split(&sent.0).0 {
+             bail!(
+                 "what the pool keeps for its point {point} is {} bytes, not the {} bytes saved",
+                 kept.0.len(),
+@@ -11666,6 +11768,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+     }
+ 
+     async fn give_up_machine(&mut self, id: &MachineId, leaving: Leaving) -> anyhow::Result<()> {
++        lock(&self.shared.learned).remove(id);
+         lock(&self.shared.brought_back).remove(id);
+         match &self.still {
+             Some(still) => still.may_end()?,
+diff --git a/worker/bin/src/work/tests/hibernation.rs b/worker/bin/src/work/tests/hibernation.rs
+index 853b36dc388a9ffe1d11fb9f79ee52793fea6761..061375fe9762c2d2664c14e305e6be633db1a044 100644
+--- a/worker/bin/src/work/tests/hibernation.rs
++++ b/worker/bin/src/work/tests/hibernation.rs
+@@ -108,6 +108,8 @@ struct Kept {
+     /// The layers a region was made over before they were whole.
+     run_on: Vec<MemoryLayerName>,
+     given_up: Vec<MemoryLayerName>,
++    /// Where each write of a bring began, in the order they came.
++    laid: Vec<(MemoryLayerName, u64)>,
+ }
+ 
+ /// The host's memory module, as the worker and the storage server see it: a
+@@ -133,6 +135,8 @@ pub(super) struct Memories {
+     early: Arc<AtomicBool>,
+     /// The next brings, as many as this, fail once their pages are told.
+     failing_brings: Arc<AtomicUsize>,
++    /// The stretches every machine used first.
++    pub(super) uses: Arc<Mutex<Vec<u32>>>,
+ }
+ 
+ impl Memories {
+@@ -310,6 +314,10 @@ impl Memory for Memories {
+         }
+     }
+ 
++    fn used(&self, _: &RegionName) -> anyhow::Result<Vec<u32>> {
++        Ok(self.uses.lock().unwrap().clone())
++    }
++
+     fn give_up(&self, layer: &MemoryLayerName) -> anyhow::Result<()> {
+         self.kept.lock().unwrap().given_up.push(layer.clone());
+         Ok(())
+@@ -396,6 +404,7 @@ impl PageSink for Incoming {
+             );
+             kept.wrong.push(wrong);
+         }
++        kept.laid.push((self.layer.clone(), from));
+         let Some(bringing) = kept.bringing.get_mut(&self.layer) else {
+             let wrong = format!(
+                 "the layer {} was brought without being received",
+@@ -802,6 +811,7 @@ impl Staged {
+         serve_cluster(&control, control_at, true, &stop);
+ 
+         let memories = Memories::default();
++        *memories.uses.lock().unwrap() = vec![9, 2, 3];
+         let pools = directory.path().join("storage.toml");
+         std::fs::write(
+             &pools,
+@@ -1584,7 +1594,7 @@ async fn woken_early(staged: &Staged, id: &str) {
+ 
+ #[tokio::test(flavor = "multi_thread")]
+ async fn a_machine_wakes_before_its_memory_is_here_and_hibernates_and_wakes_meanwhile() {
+-    let staged = Staged::up(11).await;
++    let staged = Staged::up(49).await;
+     woken_early(&staged, "mch-early").await;
+     assert_eq!(
+         staged.states.restored_of("mch-early").last(),
+@@ -1632,9 +1642,112 @@ async fn a_machine_wakes_before_its_memory_is_here_and_hibernates_and_wakes_mean
+     staged.down().await;
+ }
+ 
++/// What it used first is kept with its state and brought first when it wakes,
++/// and what a wake teaches is put before what the ones before did.
++#[tokio::test(flavor = "multi_thread")]
++async fn what_a_machine_used_first_is_brought_first_when_it_wakes_again() {
++    let staged = Staged::up(15).await;
++    staged.memories.early.store(true, Ordering::SeqCst);
++    staged.machine("mch-learned", SMALL).await;
++    // Two mebibytes near the end of its 64, longer than any gap in a layer.
++    let late: Vec<u32> = (58 * 16..60 * 16).collect();
++    staged.memories.uses.lock().unwrap().clone_from(&late);
++    staged.hibernate("mch-learned").await;
++    staged
++        .until_phase("mch-learned", model::Phase::Hibernated)
++        .await;
++    staged.wake("mch-learned").await;
++    staged
++        .until_phase("mch-learned", model::Phase::Running)
++        .await;
++    until("the layer comes whole", || {
++        staged.memories.brought().len() == 1
++    })
++    .await;
++    let brought_first = || {
++        let kept = staged.memories.kept.lock().unwrap();
++        let first = kept
++            .laid
++            .iter()
++            .position(|(_, from)| (58 << 20..60 << 20).contains(from))
++            .expect("the layer has pages there");
++        assert!(
++            first < kept.laid.len() / 2,
++            "write {first} of {} was the first of what it used first",
++            kept.laid.len()
++        );
++    };
++    brought_first();
++
++    // The next time it is awake it uses something else, and what it used
++    // before is not forgotten.
++    staged.memories.kept.lock().unwrap().laid.clear();
++    *staged.memories.uses.lock().unwrap() = vec![7];
++    staged.hibernate("mch-learned").await;
++    staged
++        .until_phase("mch-learned", model::Phase::Hibernated)
++        .await;
++    staged.wake("mch-learned").await;
++    staged
++        .until_phase("mch-learned", model::Phase::Running)
++        .await;
++    until("both layers come whole", || {
++        staged.memories.brought().len() == 3
++    })
++    .await;
++    brought_first();
++    assert_eq!(
++        staged.states.restored_of("mch-learned").last(),
++        staged.states.last("mch-learned").as_ref(),
++        "the vmm is given the state it saved, and nothing with it"
++    );
++    assert_eq!(staged.memories.wrong(), Vec::<String>::new());
++    staged.down().await;
++}
++
++/// A layer of several that is refused is ordered again by itself.
++#[tokio::test(flavor = "multi_thread")]
++async fn one_of_several_layers_that_fails_to_come_is_ordered_again() {
++    let staged = Staged::up(16).await;
++    staged.memories.early.store(true, Ordering::SeqCst);
++    staged.machine("mch-several", SMALL).await;
++    for _ in 0..2 {
++        staged.hibernate("mch-several").await;
++        staged
++            .until_phase("mch-several", model::Phase::Hibernated)
++            .await;
++        staged.memories.kept.lock().unwrap().brought.clear();
++        staged.memories.brings_begun.store(0, Ordering::SeqCst);
++        staged.memories.failing_brings.store(1, Ordering::SeqCst);
++        staged.wake("mch-several").await;
++        staged
++            .until_phase("mch-several", model::Phase::Running)
++            .await;
++        let layers = staged
++            .memories
++            .kept
++            .lock()
++            .unwrap()
++            .regions
++            .values()
++            .map(|(under, _, _)| under.len())
++            .sum::<usize>();
++        until("every layer comes whole", || {
++            staged.memories.brought().len() == layers
++        })
++        .await;
++        assert_eq!(
++            staged.memories.brings_begun.load(Ordering::SeqCst),
++            layers + 1
++        );
++    }
++    assert_eq!(staged.memories.wrong(), Vec::<String>::new());
++    staged.down().await;
++}
++
+ #[tokio::test(flavor = "multi_thread")]
+ async fn memory_a_machine_runs_on_that_fails_to_come_is_ordered_again_until_it_does() {
+-    let staged = Staged::up(12).await;
++    let staged = Staged::up(50).await;
+     staged.memories.failing_brings.store(2, Ordering::SeqCst);
+     woken_early(&staged, "mch-again").await;
+     staged
+@@ -1653,7 +1766,7 @@ async fn memory_a_machine_runs_on_that_fails_to_come_is_ordered_again_until_it_d
+ 
+ #[tokio::test(flavor = "multi_thread")]
+ async fn memory_a_machine_runs_on_that_never_comes_is_given_up() {
+-    let staged = Staged::up(13).await;
++    let staged = Staged::up(51).await;
+     staged
+         .memories
+         .failing_brings
+@@ -1673,7 +1786,7 @@ async fn memory_a_machine_runs_on_that_never_comes_is_given_up() {
+ 
+ #[tokio::test(flavor = "multi_thread")]
+ async fn a_machine_whose_module_cannot_run_it_early_waits_for_all_its_memory() {
+-    let staged = Staged::up(14).await;
++    let staged = Staged::up(52).await;
+     staged.machine("mch-whole", SMALL).await;
+     staged.hibernate("mch-whole").await;
+     staged
+diff --git a/worker/bin/src/work/tests/two_workers.rs b/worker/bin/src/work/tests/two_workers.rs
+index 21186b05e60e5231101f50868850c435c315b1c7..fdb9edf3839b8e779890b294a5f754e297ddebcc 100644
+--- a/worker/bin/src/work/tests/two_workers.rs
++++ b/worker/bin/src/work/tests/two_workers.rs
+@@ -575,6 +575,7 @@ impl Side {
+         )
+         .unwrap();
+         let memories = Memories::default();
++        *memories.uses.lock().unwrap() = vec![9, 2, 3];
+         let storage = serve_storage(directory, &memories, stop);
+         let learner = Learner::Worker(virtax_cluster::Worker {
+             name: NodeName::from(name.to_owned()),
+diff --git a/worker/kernel/src/abi.rs b/worker/kernel/src/abi.rs
+index 8152185f4d3146d593e263418c513a7e37c72433..71655b36913b4ba10d2353eac6d083f2c96c6352 100644
+--- a/worker/kernel/src/abi.rs
++++ b/worker/kernel/src/abi.rs
+@@ -182,6 +182,19 @@ pub const ARRIVING: u32 = 1;
+ pub const UNKNOWN: u32 = 2;
+ pub const GIVEN_UP: u32 = 3;
+ 
++/// How many pages make a stretch of what a machine used first.
++pub const STRETCH_PAGES: u64 = 16;
++
++#[repr(C)]
++pub struct Used {
++    pub region: Name,
++    pub stretches: u64,
++    pub capacity: u64,
++    pub count: u64,
++    pub failure: u32,
++    pub reserved: u32,
++}
++
+ #[repr(C)]
+ pub struct Stands {
+     pub layer: Name,
+@@ -280,6 +293,7 @@ nix::ioctl_readwrite!(write, b'x', 15, Write);
+ nix::ioctl_readwrite!(regions, b'x', 16, Regions);
+ nix::ioctl_readwrite!(give_up, b'x', 17, GiveUp);
+ nix::ioctl_readwrite!(stands, b'x', 18, Stands);
++nix::ioctl_readwrite!(used, b'x', 19, Used);
+ nix::ioctl_readwrite!(take, b'x', 1, Take);
+ nix::ioctl_readwrite!(release, b'x', 2, Release);
+ nix::ioctl_none!(seal, b'x', 3);
+@@ -308,5 +322,5 @@ macro_rules! plain {
+ 
+ plain!(
+     Import, Create, Export, Map, Freeze, Merge, Read, Write, Written, Receive, Holds, Remove,
+-    Forget, GiveUp, Stands, PutAway, Held, Open, Runs, Take, Listed, Regions
++    Forget, GiveUp, Stands, Used, PutAway, Held, Open, Runs, Take, Listed, Regions
+ );
+diff --git a/worker/kernel/src/control.rs b/worker/kernel/src/control.rs
+index 38b842fdc609d55d740ee0acfed8511468d6d2a1..a2e1734795af13574c52672a270f6976bd7464c7 100644
+--- a/worker/kernel/src/control.rs
++++ b/worker/kernel/src/control.rs
+@@ -528,6 +528,38 @@ impl Control {
+         }
+     }
+ 
++    /// The stretches of [`STRETCH`](crate::STRETCH) bytes of a region its
++    /// machine used first, in the order it did: what to bring first when it
++    /// wakes again. None of a region made over no layer.
++    pub fn used(&self, region: &RegionName) -> io::Result<Result<Vec<u32>, NoSuchRegion>> {
++        let mut capacity = 1024;
++        loop {
++            let mut stretches = vec![0u32; capacity];
++            let mut argument = abi::Used::zeroed();
++            argument.region = region.encode();
++            argument.stretches = stretches.as_mut_ptr().addr() as u64;
++            argument.capacity = capacity as u64;
++            // SAFETY: the argument is the struct this ioctl takes and points at stretches, which has room for capacity of them; both live through the call.
++            let answer = unsafe { abi::used(self.0.as_raw_fd(), &mut *argument) };
++            let count = counted(answer, argument.count)?;
++            match argument.failure {
++                abi::NONE => {}
++                abi::NO_SUCH_REGION => {
++                    return Ok(Err(NoSuchRegion {
++                        region: region.clone(),
++                    }));
++                }
++                other => return Err(unknown(other)),
++            }
++            let count = usize::try_from(count).map_err(|_| io::ErrorKind::InvalidData)?;
++            if count <= capacity {
++                stretches.truncate(count);
++                return Ok(Ok(stretches));
++            }
++            capacity = count + count / 8 + 1;
++        }
++    }
++
+     /// Says that what is missing of a layer still arriving will not come:
+     /// every fault that waits for it, or comes on it later, is an error.
+     pub fn give_up(
+diff --git a/worker/kernel/src/lib.rs b/worker/kernel/src/lib.rs
+index 3c8f18c7317893a25cb80dc9ab9d380499030598..191939cb8629eacb6384b684a4a0c8f57d199d3d 100644
+--- a/worker/kernel/src/lib.rs
++++ b/worker/kernel/src/lib.rs
+@@ -29,6 +29,8 @@ pub const CONTROL: &str = "/dev/virtax-control";
+ pub const MEMORY: &str = "/dev/virtax-memory";
+ pub const STORAGE: &str = "/dev/virtax-storage";
+ pub const PAGE: u64 = 4096;
++/// How much of a region [`Control::used`] tells at a time.
++pub const STRETCH: u64 = abi::STRETCH_PAGES * PAGE;
+ 
+ const COPIES_OUTSIDE_LOCKS: &str = "/sys/module/virtax_host/parameters/copies_outside_locks";
+ /// Where the loaded host module says the number of the ABI it speaks.
+diff --git a/worker/kernel/tests/memory/main.rs b/worker/kernel/tests/memory/main.rs
+index 606901fb6462e4405dd5340d6fd9298a644cbc67..9450d1222b90e56892a117c39780d3916532e775 100644
+--- a/worker/kernel/tests/memory/main.rs
++++ b/worker/kernel/tests/memory/main.rs
+@@ -24,3 +24,4 @@ mod reading;
+ mod release;
+ mod removal;
+ mod storage_device;
++mod used;
+diff --git a/worker/kernel/tests/memory/used.rs b/worker/kernel/tests/memory/used.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..01207197c463e75eae5937be85b04304ddbd8431
+--- /dev/null
++++ b/worker/kernel/tests/memory/used.rs
+@@ -0,0 +1,89 @@
++//! What a machine used first, as a region over layers tells it: each stretch
++//! once, in order, read or written, also of pages it waited for.
++
++use virtax_host_module::{NoSuchRegion, STRETCH};
++use virtax_machine::Bytes;
++
++use crate::common::{Base, forgotten, freeze, frozen_layer, mapped, removed};
++
++const STRETCH_PAGES: u64 = STRETCH / virtax_host_module::PAGE;
++
++#[test]
++#[ignore = "needs root and the host module loaded"]
++fn a_region_over_layers_tells_what_its_machine_used_first_in_order() {
++    let control = crate::common::open().expect("the test machine can do this");
++    let pages = STRETCH_PAGES * 64;
++    let base = Base::imported(&control, "under-used", pages);
++    let (region, mapping) = mapped(&control, pages, &[base.layer.clone()], "used");
++    let used = || {
++        control
++            .used(&region.name)
++            .expect("the module tells what was used")
++            .expect("the region is there")
++    };
++    let address = mapping.address();
++    assert_eq!(used(), [0u32; 0], "nothing is used yet");
++
++    address.read(40 * STRETCH_PAGES + 3);
++    address.write(2 * STRETCH_PAGES, 0x11);
++    // Used already, on another page and in another way.
++    address.write(40 * STRETCH_PAGES, 0x22);
++    address.read(63 * STRETCH_PAGES + STRETCH_PAGES - 1);
++    assert_eq!(used(), [40, 2, 63]);
++
++    // Frozen, it goes on where it was: it is the same machine that runs.
++    let frozen = frozen_layer(&freeze(&control, &region));
++    address.write(40 * STRETCH_PAGES, 0x33);
++    address.read(7 * STRETCH_PAGES);
++    assert_eq!(used(), [40, 2, 63, 7]);
++
++    let name = region.name.clone();
++    removed(&control, vec![(region, mapping)]);
++    assert_eq!(
++        control.used(&name).expect("the module answers"),
++        Err(NoSuchRegion {
++            region: name.clone()
++        })
++    );
++    forgotten(&control, [&frozen]);
++    base.forgotten(&control);
++}
++
++/// More stretches than one asking has room for are told whole.
++#[test]
++#[ignore = "needs root and the host module loaded"]
++fn every_stretch_used_is_told_however_many_and_none_of_a_region_over_nothing() {
++    let control = crate::common::open().expect("the test machine can do this");
++    let stretches = 3000;
++    let pages = STRETCH_PAGES * stretches;
++    let base = Base::imported(&control, "under-many-used", 1);
++    let (region, mapping) = mapped(&control, pages, &[base.layer.clone()], "many-used");
++    let address = mapping.address();
++    std::thread::scope(|scope| {
++        for part in 0..4 {
++            let address = &address;
++            scope.spawn(move || {
++                for stretch in (0..stretches).rev().filter(|stretch| stretch % 4 == part) {
++                    address.read(stretch * STRETCH_PAGES);
++                }
++            });
++        }
++    });
++    let mut used = control
++        .used(&region.name)
++        .expect("the module tells what was used")
++        .expect("the region is there");
++    used.sort_unstable();
++    assert_eq!(used, (0..stretches as u32).collect::<Vec<_>>());
++    removed(&control, vec![(region, mapping)]);
++    base.forgotten(&control);
++
++    let (afresh, mapping) = mapped(&control, pages, &[], "used-afresh");
++    mapping.address().write(5, 0x11);
++    assert_eq!(
++        control.used(&afresh.name).expect("the module answers"),
++        Ok(Vec::new())
++    );
++    assert_eq!(afresh.size, Bytes(pages * virtax_host_module::PAGE));
++    removed(&control, vec![(afresh, mapping)]);
++}
+diff --git a/worker/kernel/zig/Region.zig b/worker/kernel/zig/Region.zig
+index bb6c614f89f0c1fdc37d7440ff7e10d457650f33..d8adfa65551f894acc734091d932f3f8cf6e710f 100644
+--- a/worker/kernel/zig/Region.zig
++++ b/worker/kernel/zig/Region.zig
+@@ -6,6 +6,7 @@ const names = @import("names.zig");
+ const Chain = @import("Chain.zig");
+ const Layer = @import("Layer.zig");
+ const Memory = @import("Memory.zig");
++const Used = @import("Used.zig");
+ 
+ const Region = @This();
+ 
+@@ -19,6 +20,9 @@ table: *kernel.Buckets,
+ memory: ?*Memory,
+ pins: u32,
+ at: u64,
++/// What its machine used first, of a region made over layers: what a machine
++/// that starts afresh uses first says nothing of what it needs as it wakes.
++used: ?*Used,
+ next: ?*Region,
+ sibling: ?*Region,
+ 
+@@ -50,6 +54,7 @@ pub fn create(under: []const *Layer, name: abi.Name, pages: u64) error{OutOfMemo
+     const region = kernel.heap.make(Region) orelse return error.OutOfMemory;
+     errdefer kernel.heap.free(region);
+     const own = Layer.create(name, .own, .kept, pages) orelse return error.OutOfMemory;
++    const used = if (under.len == 0) null else Used.create(pages);
+     chain.depth = @intCast(under.len + 1);
+     @memcpy(chain.layers[0..under.len], under);
+     chain.layers[under.len] = own;
+@@ -68,6 +73,7 @@ pub fn create(under: []const *Layer, name: abi.Name, pages: u64) error{OutOfMemo
+         .memory = null,
+         .pins = 0,
+         .at = 0,
++        .used = used,
+         .next = all,
+         .sibling = null,
+     };
+@@ -86,6 +92,7 @@ pub fn destroy(region: *Region) void {
+     kernel.heap.free(chain);
+     kernel.lock.freeBuckets(region.table);
+     kernel.heap.free(region.written);
++    if (region.used) |used| used.free();
+     kernel.heap.free(region);
+ }
+ 
+diff --git a/worker/kernel/zig/Used.zig b/worker/kernel/zig/Used.zig
+new file mode 100644
+index 0000000000000000000000000000000000000000..0b241913d074e4b5aa3fd6973e381676ad17a295
+--- /dev/null
++++ b/worker/kernel/zig/Used.zig
+@@ -0,0 +1,91 @@
++const abi = @import("abi.zig");
++const kernel = @import("kernel.zig");
++
++const E = kernel.E;
++
++/// Which parts of its memory a machine used first, in the order it did: what
++/// is brought first the next time it wakes. A region's first fault on a
++/// stretch of [`abi.stretch_pages`] pages tells it; a later one costs the look
++/// at one bit.
++const Used = @This();
++
++/// One bit for each stretch told already.
++seen: [*]u64,
++/// The stretches in order, each one more than its number: 0 is one whose
++/// fault has taken its place and not written it yet.
++order: [*]u32,
++capacity: u64,
++/// How many took a place, also of those that found none left.
++count: u64,
++
++/// The most stretches kept: 4 GiB of memory, far more than a machine needs
++/// before the rest of its memory is there.
++const most = 1 << 16;
++
++/// None when there is no room for it: the machine runs all the same, and
++/// nothing is learned.
++pub fn create(pages: u64) ?*Used {
++    const stretches = (pages + abi.stretch_pages - 1) / abi.stretch_pages;
++    if (stretches >= ~@as(u32, 0)) return null;
++    const used = kernel.heap.make(Used) orelse return null;
++    const seen = kernel.heap.words((stretches + 63) / 64) orelse {
++        kernel.heap.free(used);
++        return null;
++    };
++    const capacity = @min(stretches, most);
++    const order = kernel.heap.many(u32, capacity) orelse {
++        kernel.heap.free(seen);
++        kernel.heap.free(used);
++        return null;
++    };
++    used.* = .{ .seen = seen, .order = order, .capacity = capacity, .count = 0 };
++    return used;
++}
++
++pub fn free(used: *Used) void {
++    kernel.heap.free(used.order);
++    kernel.heap.free(used.seen);
++    kernel.heap.free(used);
++}
++
++/// Tells that the machine used the page at `index`, one of its region's.
++pub fn tell(used: *Used, index: u64) void {
++    const stretch = index / abi.stretch_pages;
++    const word = &used.seen[stretch / 64];
++    const bit = @as(u64, 1) << @intCast(stretch % 64);
++    if (@atomicLoad(u64, word, .monotonic) & bit != 0) return;
++    if (@atomicLoad(u64, &used.count, .monotonic) >= used.capacity) return;
++    if (@atomicRmw(u64, word, .Or, bit, .monotonic) & bit != 0) return;
++    const at = @atomicRmw(u64, &used.count, .Add, 1, .monotonic);
++    if (at >= used.capacity) return;
++    @atomicStore(u32, &used.order[at], @intCast(stretch + 1), .release);
++}
++
++/// Copies the stretches told so far to the caller, in order; with no lock
++/// held and the region pinned. `count` says how many there are, and the
++/// answer is ENOSPC when they are more than `capacity`.
++pub fn list(used: *Used, to: u64, capacity: u64, count: *u64) c_int {
++    const held = kernel.heap.many(u32, at_once) orelse return -E.NOMEM;
++    defer kernel.heap.free(held);
++    const all = @min(@atomicLoad(u64, &used.count, .monotonic), used.capacity);
++    var found: u64 = 0;
++    var copied: u64 = 0;
++    var pending: u64 = 0;
++    for (used.order[0..all]) |*place| {
++        const stretch = @atomicLoad(u32, place, .acquire);
++        if (stretch == 0) continue;
++        found += 1;
++        if (found > capacity) continue;
++        held[pending] = stretch - 1;
++        pending += 1;
++        if (pending < at_once) continue;
++        if (kernel.heap.copyToUser(to + copied * @sizeOf(u32), held, pending * @sizeOf(u32)) != 0) return -E.FAULT;
++        copied += pending;
++        pending = 0;
++    }
++    if (pending != 0 and kernel.heap.copyToUser(to + copied * @sizeOf(u32), held, pending * @sizeOf(u32)) != 0) return -E.FAULT;
++    count.* = found;
++    return if (found > capacity) -E.NOSPC else 0;
++}
++
++const at_once = 1024;
+diff --git a/worker/kernel/zig/abi.zig b/worker/kernel/zig/abi.zig
+index d8ff3de3c771d2eacf3450cf79fd2b055bad8f7b..f5f425c1e39b5878068fa30004d7a06bb9f7c999 100644
+--- a/worker/kernel/zig/abi.zig
++++ b/worker/kernel/zig/abi.zig
+@@ -1,6 +1,8 @@
+ pub const name_size = 64;
+ pub const path_size = 4096;
+ pub const most_layers = 64;
++/// How many pages make a stretch, as `Used` tells what a machine used first.
++pub const stretch_pages = 16;
+ /// The number of this ABI, as abi.h and src/abi.rs say it.
+ pub const version: u32 = 3;
+ 
+@@ -177,6 +179,16 @@ pub const Stands = extern struct {
+     standing: Standing,
+ };
+ 
++/// The stretches of a region its machine used first, each a u32, in order.
++pub const Used = extern struct {
++    region: Name,
++    stretches: u64,
++    capacity: u64,
++    count: u64,
++    failure: Failure,
++    reserved: u32,
++};
++
+ pub const PutAway = extern struct {
+     into: Path,
+     keep: u64,
+@@ -265,6 +277,7 @@ pub const control = struct {
+     pub const regions = readWrite(16, Regions);
+     pub const give_up = readWrite(17, GiveUp);
+     pub const stands = readWrite(18, Stands);
++    pub const used = readWrite(19, Used);
+ };
+ 
+ pub const memory = struct {
+@@ -281,7 +294,7 @@ pub const storage = struct {
+ };
+ 
+ comptime {
+-    for (.{ Import, Create, Export, Map, Freeze, Merge, Read, Write, Written, Receive, Holds, Remove, Forget, GiveUp, Stands, PutAway, Held, Open, Runs, Take }) |T| {
++    for (.{ Import, Create, Export, Map, Freeze, Merge, Read, Write, Written, Receive, Holds, Remove, Forget, GiveUp, Stands, Used, PutAway, Held, Open, Runs, Take }) |T| {
+         if (@sizeOf(T) >= 1 << 14) @compileError("an ioctl argument must stay under 16 KiB");
+     }
+ }
+diff --git a/worker/kernel/zig/control.zig b/worker/kernel/zig/control.zig
+index fa38002e77148fc516ce72022bc67326390c4510..1381a709c56e71e0739bfb9c477b66eba120bbd5 100644
+--- a/worker/kernel/zig/control.zig
++++ b/worker/kernel/zig/control.zig
+@@ -146,6 +146,23 @@ fn writtenPages(argument: *abi.Written) c_int {
+     return done(argument);
+ }
+ 
++/// Tells what the region's machine used first, in order, without the module's
++/// lock, as `writtenPages` does. None of a region made over no layer.
++fn usedPages(argument: *abi.Used) c_int {
++    kernel.lock.hold();
++    const region = Region.find(&argument.region) orelse {
++        kernel.lock.release();
++        return failed(argument, .no_such_region);
++    };
++    region.pin();
++    kernel.lock.release();
++    defer region.unpin();
++    argument.failure = .none;
++    argument.count = 0;
++    const used = region.used orelse return 0;
++    return used.list(argument.stretches, argument.capacity, &argument.count);
++}
++
+ /// The most regions told in one call, so that the module's buffer for them
+ /// stays small (about 1.5 MiB): a caller asks again from where it got to.
+ const most_listed = 4096;
+@@ -292,6 +309,7 @@ export fn virtax_control_ioctl(command: u32, argument: [*]u8) callconv(.c) c_int
+     if (command == abi.control.read) return readPages(@ptrCast(@alignCast(argument)));
+     if (command == abi.control.write) return writePages(@ptrCast(@alignCast(argument)));
+     if (command == abi.control.written) return writtenPages(@ptrCast(@alignCast(argument)));
++    if (command == abi.control.used) return usedPages(@ptrCast(@alignCast(argument)));
+     if (command == abi.control.holds) return holdsLayer(@ptrCast(@alignCast(argument)));
+     if (command == abi.control.regions) return listRegions(@ptrCast(@alignCast(argument)));
+     kernel.lock.hold();
+diff --git a/worker/kernel/zig/fault.zig b/worker/kernel/zig/fault.zig
+index 59471d782d351d2d608b9513819168f61db8577b..3ae7a37fcf05dfed7399ab22816505fc28c77eef 100644
+--- a/worker/kernel/zig/fault.zig
++++ b/worker/kernel/zig/fault.zig
+@@ -118,6 +118,7 @@ fn arrived(region: *Region, bucket: u32, index: u64, fault: *kernel.VmFault, map
+ export fn virtax_fault(memory: *Memory, offset: u64, fault: *kernel.VmFault, write: bool, current: ?*kernel.Page) callconv(.c) c_int {
+     var index: u64 = 0;
+     const region = memory.locate(offset, &index) orelse return -E.FAULT;
++    if (region.used) |used| used.tell(index);
+     const bucket = Region.bucketOf(index);
+     kernel.lock.holdBucket(region.table, bucket);
+     if (arrived(region, bucket, index, fault, current != null)) |answer| return answer;
+diff --git a/worker/storage/proto/virtax/storage/storage.proto b/worker/storage/proto/virtax/storage/storage.proto
+index 3386c1a777413f8038aa112bc03060651daa5571..e999c773ac98a97f23d60af275961a4ecc0d77ca 100644
+--- a/worker/storage/proto/virtax/storage/storage.proto
++++ b/worker/storage/proto/virtax/storage/storage.proto
+@@ -470,6 +470,15 @@ message OrderSave {
+ 
+ message OrderBring {
+   repeated string layers = 1;
++  repeated First first = 2;
++}
++
++// What a machine used first of its memory as it last woke, which lay on
++// `layers`: the numbers of stretches of 64 KiB, in the order it used them. Of
++// those layers they are brought first. It changes only the order.
++message First {
++  repeated string layers = 1;
++  repeated uint32 stretches = 2;
+ }
+ 
+ message OrderKeep {
+diff --git a/worker/storage/src/engine/memory.rs b/worker/storage/src/engine/memory.rs
+index 1a27164433c4e6e999469e59d7955e8f871168ff..0553c32d36c4bffb3757f5488ef20377eb5afa4e 100644
+--- a/worker/storage/src/engine/memory.rs
++++ b/worker/storage/src/engine/memory.rs
+@@ -22,6 +22,8 @@ use super::{EngineError, PageSink, PageSource};
+ 
+ const IN_FLIGHT: usize = 16;
+ const BRING_IN_FLIGHT: u64 = 1024;
++/// The host module's stretch, by which it says what a machine used first.
++const STRETCH: u64 = virtax_host_module::STRETCH;
+ /// The same while machines run on the layer as it arrives: a piece asked for
+ /// waits behind the reads under way, so few are, yet enough to keep the
+ /// pool busy.
+@@ -153,6 +155,32 @@ impl Runs {
+         (within < self.pages[index].size.0).then(|| (self.starts[index] + within) / PIECE)
+     }
+ 
++    /// The pieces with any page of `stretches`, in their order, each once.
++    fn pieces_of(&self, stretches: &[u32]) -> Vec<u64> {
++        let mut listed = vec![false; self.total.div_ceil(PIECE) as usize];
++        let mut pieces = Vec::new();
++        for stretch in stretches {
++            let from = u64::from(*stretch) * STRETCH;
++            let end = from + STRETCH;
++            let first = self
++                .pages
++                .partition_point(|run| run.from.0 + run.size.0 <= from);
++            for (run, start) in self.pages[first..].iter().zip(&self.starts[first..]) {
++                if run.from.0 >= end {
++                    break;
++                }
++                let lo = start + from.saturating_sub(run.from.0);
++                let hi = start + run.size.0.min(end - run.from.0);
++                for piece in lo / PIECE..hi.div_ceil(PIECE) {
++                    if !std::mem::replace(&mut listed[piece as usize], true) {
++                        pieces.push(piece);
++                    }
++                }
++            }
++        }
++        pieces
++    }
++
+     /// Whether the runs lie in the order of their places, as
+     /// [`Self::piece_of`] looks for them.
+     fn in_order(&self) -> bool {
+@@ -167,12 +195,14 @@ impl Runs {
+ }
+ 
+ /// Which pieces of a layer to bring next: those machines wait for, in the
+-/// order they asked, then the rest from the first on, each once.
++/// order they asked, then those a machine used first when it last woke, then
++/// the rest from the first on, each once.
+ struct Turns {
+     issued: Vec<bool>,
+     asked: VecDeque<u64>,
++    learned: VecDeque<u64>,
+     next: u64,
+-    /// How many were brought ahead of their turn.
++    /// How many were brought because a machine waited for them.
+     ahead: u64,
+ }
+ 
+@@ -181,11 +211,17 @@ impl Turns {
+         Self {
+             issued: vec![false; pieces as usize],
+             asked: VecDeque::new(),
++            learned: VecDeque::new(),
+             next: 0,
+             ahead: 0,
+         }
+     }
+ 
++    /// Brings `pieces`, in order, before all but those asked for.
++    fn begin_with(&mut self, pieces: &[u64]) {
++        self.learned = pieces.iter().copied().collect();
++    }
++
+     fn ask(&mut self, piece: u64) {
+         if !self.issued[piece as usize] && !self.asked.contains(&piece) {
+             self.asked.push_back(piece);
+@@ -203,6 +239,11 @@ impl Turns {
+         if !others {
+             return None;
+         }
++        while let Some(piece) = self.learned.pop_front() {
++            if !std::mem::replace(&mut self.issued[piece as usize], true) {
++                return Some(piece);
++            }
++        }
+         while self.next < self.issued.len() as u64 {
+             let piece = self.next;
+             self.next += 1;
+@@ -715,6 +756,17 @@ impl Engine {
+         &self,
+         layer: &MemoryLayerName,
+         sink: &dyn PageSink,
++    ) -> Result<(), EngineError> {
++        self.bring_memory_first(layer, sink, &[])
++    }
++
++    /// [`Self::bring_memory`], beginning with the stretches of [`STRETCH`]
++    /// bytes numbered in `first`, in that order.
++    pub fn bring_memory_first(
++        &self,
++        layer: &MemoryLayerName,
++        sink: &dyn PageSink,
++        first: &[u32],
+     ) -> Result<(), EngineError> {
+         let _bringing = self.working_on(layer, InUse::Brought)?;
+         let started = Instant::now();
+@@ -727,6 +779,7 @@ impl Engine {
+                 index,
+                 "this worker's disk",
+                 started,
++                first,
+             ) {
+                 Ok(()) => return Ok(()),
+                 // What the copy reads wrong, the pool may read right: a wake
+@@ -747,7 +800,9 @@ impl Engine {
+         let segments = self.shared.cluster.layer(layer)?;
+         let places = self.shared.find(&any, &segments)?.memory;
+         let (header, index) = self.whole_index(layer, &places)?;
+-        self.bring_from(layer, sink, &places, header, index, "the pool", started)
++        self.bring_from(
++            layer, sink, &places, header, index, "the pool", started, first,
++        )
+     }
+ 
+     /// Brings `layer`, read from `places` with its `header` and `index`, into
+@@ -762,6 +817,7 @@ impl Engine {
+         index: MemoryIndex,
+         from: &str,
+         started: Instant,
++        first: &[u32],
+     ) -> Result<(), EngineError> {
+         let any = AnyLayer::Memory(layer.clone());
+         let layout = Stream {
+@@ -873,6 +929,10 @@ impl Engine {
+             }
+             drop(done);
+             let mut turns = Turns::new(pieces);
++            if behind {
++                turns.begin_with(&runs.pieces_of(first));
++            }
++            let learned = turns.learned.len();
+             let mut issued = 0u64;
+             let mut landed = 0u64;
+             let mut failure = None;
+@@ -1015,9 +1075,9 @@ impl Engine {
+                 what: format!("finishing layer of memory {layer}"),
+                 source,
+             })?;
+-            Ok((finishing.elapsed(), turns.ahead))
++            Ok((finishing.elapsed(), learned, turns.ahead))
+         });
+-        let (finishing, ahead) = brought?;
++        let (finishing, learned, ahead) = brought?;
+         tracing::info!(
+             %layer,
+             bytes = runs.total,
+@@ -1027,6 +1087,7 @@ impl Engine {
+             buffers_wait_ms = buffers.ms(1),
+             finish_ms = ms(finishing),
+             behind,
++            learned,
+             ahead,
+             from,
+             "a layer of memory was brought"
+@@ -1208,3 +1269,38 @@ fn one_answer(
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use virtax_machine::Bytes;
++
++    use super::*;
++
++    #[test]
++    fn the_pieces_of_a_stretch_are_those_its_pages_lie_in() {
++        // Runs that begin and end within stretches, some with several in one.
++        let mut pages = Vec::new();
++        let mut at = 0;
++        for turn in 0..400u64 {
++            at += turn % 5 * BLOCK_U64;
++            let size = (1 + turn * 37 % 90) * BLOCK_U64;
++            pages.push(Pages {
++                from: Bytes(at),
++                size: Bytes(size),
++            });
++            at += size;
++        }
++        let runs = Runs::new(pages);
++        for stretch in 0..=(at / STRETCH + 2) {
++            let mut lie_in: Vec<u64> = (0..STRETCH / BLOCK_U64)
++                .filter_map(|page| runs.piece_of(stretch * STRETCH + page * BLOCK_U64))
++                .collect();
++            lie_in.dedup();
++            assert_eq!(runs.pieces_of(&[stretch as u32]), lie_in, "{stretch}");
++        }
++        assert_eq!(
++            runs.pieces_of(&[3, 0, 3, u32::MAX]),
++            runs.pieces_of(&[3, 0])
++        );
++    }
++}
+diff --git a/worker/storage/src/orders.rs b/worker/storage/src/orders.rs
+index eb79d25d21b8719ebdfd61f9afd2c1fd175dd530..8c8e9def748ad376a2b3af876fc20e7fd692c27e 100644
+--- a/worker/storage/src/orders.rs
++++ b/worker/storage/src/orders.rs
+@@ -13,7 +13,7 @@ use crate::engine::{
+ };
+ use crate::link::Link;
+ use crate::memory::Module;
+-use crate::wire::{self, Order};
++use crate::wire::{self, Brought, Order};
+ 
+ /// How often the places of an order to delete still running are said
+ /// again to the worker: well within the bound it holds them by (600 s).
+@@ -59,7 +59,7 @@ enum Job {
+         live: LayerName,
+     },
+     Save(MemoryLayerName),
+-    Bring(MemoryLayerName),
++    Bring(Brought),
+     Keep {
+         point: PointId,
+         state: Vec<u8>,
+@@ -132,7 +132,9 @@ impl Job {
+             | Self::TakeOver { volume, .. }
+             | Self::Unfollow(volume)
+             | Self::KeepLog { volume, .. } => Subject::Volume(volume.clone()),
+-            Self::Save(layer) | Self::Bring(layer) => Subject::Memory(layer.clone()),
++            Self::Save(layer) | Self::Bring(Brought { layer, .. }) => {
++                Subject::Memory(layer.clone())
++            }
+             Self::Keep { point, .. } | Self::Fetch { point, .. } => Subject::Point(point.clone()),
+             Self::Forget(_) | Self::Local | Self::KnownStore { .. } => Subject::Local,
+         }
+@@ -157,8 +159,9 @@ impl Job {
+                 Self::Save(layer) => crate::ordered::Order::Save(crate::OrderSave {
+                     layer: layer.as_str().to_owned(),
+                 }),
+-                Self::Bring(layer) => crate::ordered::Order::Bring(crate::OrderBring {
+-                    layers: vec![layer.as_str().to_owned()],
++                Self::Bring(brought) => crate::ordered::Order::Bring(crate::OrderBring {
++                    layers: vec![brought.layer.as_str().to_owned()],
++                    first: Vec::new(),
+                 }),
+                 Self::Keep { point, state, seen } => {
+                     crate::ordered::Order::Keep(crate::OrderKeep {
+@@ -742,7 +745,7 @@ impl Orders {
+                         .refused(Job::Forget(kept).ordered(), in_use(&refused));
+                 }
+             }
+-            Job::Bring(layer) => {
++            Job::Bring(Brought { layer, first }) => {
+                 let sink = match self.module.incoming(layer) {
+                     Ok(sink) => sink,
+                     Err(refused)
+@@ -755,7 +758,8 @@ impl Orders {
+                     }
+                     Err(refused) => return Err(Failed::Module(refused)),
+                 };
+-                self.engine.bring_memory(layer, sink.as_ref())?;
++                self.engine
++                    .bring_memory_first(layer, sink.as_ref(), first)?;
+                 tracing::info!(%layer, "brought");
+                 self.link.tell(Told::Here(layer.clone()));
+             }
+@@ -964,7 +968,10 @@ mod tests {
+         ));
+         let orders = Orders::new(engine, link.clone(), Arc::new(HeldWhole), blocks);
+         let layer = MemoryLayerName::try_from("mem_here".to_owned()).unwrap();
+-        orders.order(Order::Bring(vec![layer.clone()]));
++        orders.order(Order::Bring(vec![Brought {
++            layer: layer.clone(),
++            first: Vec::new(),
++        }]));
+         let started = Instant::now();
+         while !link.said_here(&layer) {
+             assert!(
+diff --git a/worker/storage/src/wire.rs b/worker/storage/src/wire.rs
+index 3fce91cb28574dac0d4b2b7f9ae0ab56dd55c55f..4051c902f34f9c5b5e8da66634d555a6453c2ae6 100644
+--- a/worker/storage/src/wire.rs
++++ b/worker/storage/src/wire.rs
+@@ -444,6 +444,14 @@ pub fn told(told: &Told) -> crate::Told {
+     }
+ }
+ 
++/// A layer of memory to bring, and the numbers of its stretches to bring
++/// first.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Brought {
++    pub layer: MemoryLayerName,
++    pub first: Vec<u32>,
++}
++
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub enum Order {
+     /// Layers and points' states to keep whole on this worker's disk.
+@@ -459,7 +467,7 @@ pub enum Order {
+         live: LayerName,
+     },
+     Save(MemoryLayerName),
+-    Bring(Vec<MemoryLayerName>),
++    Bring(Vec<Brought>),
+     Keep {
+         point: PointId,
+         state: Vec<u8>,
+@@ -536,7 +544,18 @@ pub fn order(ordered: crate::Ordered) -> Result<Order, Unreadable> {
+         Some(crate::ordered::Order::Bring(bring)) => bring
+             .layers
+             .into_iter()
+-            .map(memory_layer_name)
++            .map(|layer| {
++                let first = bring
++                    .first
++                    .iter()
++                    .filter(|first| first.layers.contains(&layer))
++                    .flat_map(|first| first.stretches.iter().copied())
++                    .collect();
++                Ok(Brought {
++                    layer: memory_layer_name(layer)?,
++                    first,
++                })
++            })
+             .collect::<Result<_, _>>()
+             .map(Order::Bring),
+         Some(crate::ordered::Order::Keep(keep)) => Ok(Order::Keep {
+diff --git a/worker/storage/tests/engine/arriving.rs b/worker/storage/tests/engine/arriving.rs
+index 5b8901e05a4d9a151d449b96806492da6747c84e..613dc9a685154311b9ec3994e628e833c7101fb3 100644
+--- a/worker/storage/tests/engine/arriving.rs
++++ b/worker/storage/tests/engine/arriving.rs
+@@ -221,3 +221,32 @@ fn a_bring_machines_run_on_that_fails_ends_and_never_finishes_its_layer() {
+     );
+     assert!(!sink.finished.load(Ordering::SeqCst));
+ }
++
++#[test]
++fn what_a_machine_used_first_comes_next_and_all_of_it_comes_once() {
++    let place = Place::small();
++    let size = 100 * MIB;
++    let memory = pattern(64, size as usize);
++    let pages = [run(0, 3 * 4096), run(MIB + 4096, 96 * MIB)];
++    let layer = saved(&place, "point-learned", &pages, &memory);
++    let sink = Running::asking(size, &[97 * MIB]);
++    let stretch = |at: u64| (at / (64 << 10)) as u32;
++    // Out of order, one told twice, one in no run and one past the end.
++    let first = [
++        stretch(90 * MIB),
++        stretch(64 * MIB),
++        stretch(MIB / 2),
++        stretch(90 * MIB),
++        u32::MAX,
++        stretch(77 * MIB),
++    ];
++    place
++        .worker_with("worker-1", place.base() as Arc<dyn PoolIo>, 32)
++        .bring_memory_first(&layer, &sink, &first)
++        .expect("bring");
++    whole(&sink, &pages, &memory);
++    for at in [90 * MIB, 64 * MIB, 77 * MIB, 97 * MIB] {
++        let place = sink.place_of(at);
++        assert!(place < 32, "the byte at {at} came after {place} writes");
++    }
++}
+diff --git a/worker/storage/tests/server.rs b/worker/storage/tests/server.rs
+index 7ed8f0d7dde2f74b320c5c09f78998ad70089d88..b2fb31c5e68beed2bd9020b6666bc9d07128c877 100644
+--- a/worker/storage/tests/server.rs
++++ b/worker/storage/tests/server.rs
+@@ -721,6 +721,7 @@ async fn a_saved_layer_of_memory_is_told_whole_and_a_brought_one_is_handed_in_an
+ 
+     worker.order(ordered::Order::Bring(virtax_storage::OrderBring {
+         layers: vec!["point-1".to_owned()],
++        first: Vec::new(),
+     }));
+     let asked = worker.asked().await;
+     assert_eq!(
+@@ -1305,6 +1306,7 @@ async fn a_layer_of_memory_goes_from_the_module_to_the_pool_and_back_into_the_mo
+     control.receive(&shared, size).unwrap().unwrap();
+     worker.order(ordered::Order::Bring(virtax_storage::OrderBring {
+         layers: vec![shared.as_str().to_owned()],
++        first: Vec::new(),
+     }));
+     assert_eq!(
+         worker.told().await,
+@@ -1476,6 +1478,7 @@ async fn a_layer_of_memory_and_a_frozen_layer_of_a_disk_go_into_the_pool_and_mem
+             let started = tokio::time::Instant::now();
+             worker.order(ordered::Order::Bring(virtax_storage::OrderBring {
+                 layers: vec![layer.clone()],
++                first: Vec::new(),
+             }));
+             assert_eq!(
+                 worker.told().await,
+diff --git a/worker/try/stand-in/src/link.rs b/worker/try/stand-in/src/link.rs
+index 831f08410c8d7ad910eb1499bf948a6d38a7a66c..243c66c90246ed640bb48f9c1cbeb141772b79c3 100644
+--- a/worker/try/stand-in/src/link.rs
++++ b/worker/try/stand-in/src/link.rs
+@@ -40,6 +40,7 @@ impl From<Order> for wire::Ordered {
+                 Order::Save(layer) => O::Save(wire::OrderSave { layer: layer.0 }),
+                 Order::Bring(layers) => O::Bring(wire::OrderBring {
+                     layers: layers.into_iter().map(|layer| layer.0).collect(),
++                    first: Vec::new(),
+                 }),
+                 Order::Keep { point, state } => O::Keep(wire::OrderKeep {
+                     point: point.0,
+diff --git a/worker/vmm/proto/virtax/vmm/saved.proto b/worker/vmm/proto/virtax/vmm/saved.proto
+index 23f33378b37dd332ce25477cc89b3dff812afe79..825abd997378e8612698e59370fe38595fb09e39 100644
+--- a/worker/vmm/proto/virtax/vmm/saved.proto
++++ b/worker/vmm/proto/virtax/vmm/saved.proto
+@@ -18,6 +18,9 @@ message State {
+   // The slots whose device was taken away before the machine let go of it,
+   // and whose eject it still owes: none from a build before.
+   repeated uint32 owed = 13;
++  // The worker's: what the machine used first of its memory once it woke
++  // (worker/bin/src/learned.rs). Nothing to the vmm.
++  reserved 1000;
+ }
+ 
+ enum Architecture {

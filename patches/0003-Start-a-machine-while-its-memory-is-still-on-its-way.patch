@@ -1,0 +1,909 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 10:29:03 +0000
+Subject: [PATCH] Start a machine while its memory is still on its way
+
+A machine that wakes ran only once every layer of its memory was here
+whole. It now runs as soon as the host module knows what is missing of
+them: what it asks for comes first, the rest behind it. The worker sees
+the rest through, orders again what is refused, and gives up what does
+not come, so that a machine fails rather than waits for ever. A layer
+still arriving is not forgotten, merged or told here. Where the module
+cannot run on such a layer, or with own.start_early = false, it waits
+for the whole memory as before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ cluster/src/configuration.rs             |   4 +
+ worker/bin/src/main.rs                   |   1 +
+ worker/bin/src/memory.rs                 |  22 +-
+ worker/bin/src/work.rs                   | 333 ++++++++++++++++++++---
+ worker/bin/src/work/tests/giving_up.rs   |   2 +-
+ worker/bin/src/work/tests/hibernation.rs | 215 ++++++++++++++-
+ 6 files changed, 533 insertions(+), 44 deletions(-)
+
+diff --git a/cluster/src/configuration.rs b/cluster/src/configuration.rs
+index 65cc37de60b32a1f466910552899e9933e13bfd0..2b16a74f1a2a451986e5cf909d0ecf51e96b9d19 100644
+--- a/cluster/src/configuration.rs
++++ b/cluster/src/configuration.rs
+@@ -701,6 +701,10 @@ pub struct Own {
+     /// `put_away`.
+     #[serde(default)]
+     pub move_self_check: bool,
++    /// Whether a machine that starts from a point may run once the memory it
++    /// asks for is here, the rest arriving behind it; yes unless given, where
++    /// the host module can. Read at start.
++    pub start_early: Option<bool>,
+     /// How a machine moves away from this worker: "straight", its memory sent
+     /// to the other worker in rounds while it runs, or "pool", held still and
+     /// handed over through the pool with no rounds; "straight" unless given.
+diff --git a/worker/bin/src/main.rs b/worker/bin/src/main.rs
+index 746e2b0da95c4031568bb68fc47584e1309cf77d..b851951548d1e58f4e2df723197d045d99aba735 100644
+--- a/worker/bin/src/main.rs
++++ b/worker/bin/src/main.rs
+@@ -1228,6 +1228,7 @@ async fn serve<C: cluster::Cluster>(
+     .with_guests(guests)
+     .with_longest(usize::try_from(own.longest())?)
+     .with_move_way(own.move_way)
++    .with_start_early(own.start_early.unwrap_or(true))
+     .with_stills(move_still, move_still_at_most)
+     .with_landing(landing)
+     .with_held_by_deletes(held_by_deletes)
+diff --git a/worker/bin/src/memory.rs b/worker/bin/src/memory.rs
+index ed626fd5d0dabfcf8cdaac5075036557bc28fe13..f36a84db8e18d49d446952c9bbaeace13f12274a 100644
+--- a/worker/bin/src/memory.rs
++++ b/worker/bin/src/memory.rs
+@@ -1,4 +1,4 @@
+-use anyhow::Context;
++use anyhow::{Context, bail};
+ use virtax_host_module as module;
+ use virtax_machine::Bytes;
+ 
+@@ -49,6 +49,17 @@ pub trait Memory: Send + Sync + 'static {
+ 
+     fn receive(&self, layer: &MemoryLayerName, size: u64) -> anyhow::Result<Received>;
+ 
++    /// How much of `layer` is here; an error from a module that cannot tell.
++    fn stands(&self, layer: &MemoryLayerName) -> anyhow::Result<module::Standing> {
++        bail!("this host module does not tell how much of the layer of memory {layer} is here")
++    }
++
++    /// Says that what is missing of `layer`, still arriving, will not come:
++    /// what waits for it fails.
++    fn give_up(&self, layer: &MemoryLayerName) -> anyhow::Result<()> {
++        bail!("this host module does not give up the layer of memory {layer}")
++    }
++
+     fn remove(&self, region: &RegionName) -> anyhow::Result<Outcome>;
+ 
+     fn forget(&self, layer: &MemoryLayerName) -> anyhow::Result<Outcome>;
+@@ -894,6 +905,15 @@ impl Memory for Module {
+         })
+     }
+ 
++    fn stands(&self, name: &MemoryLayerName) -> anyhow::Result<module::Standing> {
++        Ok(control()?.stands(&layer(name)?)??)
++    }
++
++    fn give_up(&self, name: &MemoryLayerName) -> anyhow::Result<()> {
++        control()?.give_up(&layer(name)?)??;
++        Ok(())
++    }
++
+     fn remove(&self, region: &RegionName) -> anyhow::Result<Outcome> {
+         for regions in lock_placed(&self.placed).values_mut() {
+             regions.retain(|(_, known)| known != region);
+diff --git a/worker/bin/src/work.rs b/worker/bin/src/work.rs
+index b24c9b5209d890fdc787b04e15a50971636a7361..ea81277a27d6319632b7bf08072e12dbe104781a 100644
+--- a/worker/bin/src/work.rs
++++ b/worker/bin/src/work.rs
+@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+ use anyhow::{Context, anyhow, bail};
+ use serde::{Deserialize, Serialize};
+ use tokio_util::sync::CancellationToken;
++use virtax_host_module::Standing;
+ use virtax_machine::proto as machine;
+ use virtax_vmm as vmm;
+ 
+@@ -345,6 +346,24 @@ fn brought(
+     })
+ }
+ 
++/// How much of the layers a bring brings is waited for.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Enough {
++    /// All of them.
++    Whole,
++    /// That machines may run on them: where the host module can, the pages
++    /// they have are known, and each that is not here is waited for as it is
++    /// touched.
++    ToRun,
++}
++
++/// How long the rest of layers a machine runs on already is ordered again
++/// while none of it comes, before it is given up.
++#[cfg(not(test))]
++const SEEN_THROUGH: Duration = Duration::from_secs(60);
++#[cfg(test)]
++const SEEN_THROUGH: Duration = Duration::from_secs(1);
++
+ /// How many layers the host module lets a region of memory have under it.
+ const MOST_LAYERS: usize = 64;
+ 
+@@ -1082,6 +1101,8 @@ struct Shared<C, P> {
+     untapped: Mutex<Option<virtax_network::TapName>>,
+     called_off: Mutex<BTreeMap<MachineId, PointId>>,
+     bringing: Mutex<BTreeMap<MemoryLayerName, Instant>>,
++    /// Whether a machine may start on memory still on its way.
++    start_early: bool,
+     merge_failed: Mutex<BTreeMap<MachineId, Instant>>,
+     receiving: tokio::sync::Mutex<BTreeMap<MachineId, Receiving>>,
+     /// When this worker's view showed each machine whose last came straight
+@@ -2886,6 +2907,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
+                 untapped: Mutex::default(),
+                 called_off: Mutex::default(),
+                 bringing: Mutex::default(),
++                start_early: true,
+                 merge_failed: Mutex::default(),
+                 receiving: tokio::sync::Mutex::default(),
+                 arrivals: Mutex::default(),
+@@ -2981,6 +3003,14 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
+         self
+     }
+ 
++    /// Whether a machine may start on memory still on its way: yes unless
++    /// given, where the host module can.
++    #[must_use]
++    pub fn with_start_early(mut self, early: bool) -> Self {
++        self.shared_mut().start_early = early;
++        self
++    }
++
+     /// How machines move away from this worker: straight, in rounds, unless
+     /// given.
+     /// Shares with whoever else asks this worker of its machines which ones
+@@ -3165,6 +3195,7 @@ impl<C: Cluster, P: Processes> Worker<C, P> {
+             .asked
+             .take()
+             .map(|asked| self.answer_calls(asked, stop.clone()));
++        self.shared.see_all_through();
+         let mut changes = self.shared.parts.cluster.changes();
+         let mut ticked = true;
+         loop {
+@@ -5335,6 +5366,212 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+         forgot.map(Some)
+     }
+ 
++    /// Waits until each of `layers`, whose bring is ordered, is here whole, or
++    /// one is refused.
++    async fn until_brought(&self, layers: &[MemoryLayerName]) -> anyhow::Result<()> {
++        let node = self.node();
++        let brought = self
++            .until_cluster(
++                BRINGING,
++                "its memory to come from the pool",
++                |order| matches!(order, Order::Bring(brought) if brought.iter().any(|layer| layers.contains(layer))),
++                |_| {
++                    // One the cluster let go of meanwhile is not waited for.
++                    layers.iter().all(|layer| {
++                        self.parts
++                            .cluster
++                            .memory_layer(layer)
++                            .is_none_or(|found| found.here.contains(&node))
++                    })
++                },
++            )
++            .await;
++        if brought.is_ok()
++            || brought
++                .as_ref()
++                .is_err_and(|error| error.downcast_ref::<Refused>().is_some())
++        {
++            let mut bringing = lock(&self.bringing);
++            for layer in layers {
++                bringing.remove(layer);
++            }
++        }
++        brought
++    }
++
++    /// Waits until machines may run on each of `layers`, whole or not; for
++    /// ever where the host module cannot tell.
++    async fn until_run_on(&self, layers: &[MemoryLayerName]) {
++        let began = Instant::now();
++        loop {
++            let mut all = true;
++            for layer in layers {
++                match self.parts.memory.stands(layer) {
++                    Ok(Standing::Whole | Standing::Arriving) => {}
++                    Ok(Standing::Unknown | Standing::GivenUp) => all = false,
++                    Err(error) => {
++                        tracing::debug!(%layer, "a machine starts once its memory is whole: {error:#}");
++                        std::future::pending::<()>().await;
++                    }
++                }
++            }
++            if all {
++                return;
++            }
++            // The pages of a layer are known within one read of the pool:
++            // looked for often at first, then less.
++            let next = began.elapsed() / 10;
++            tokio::time::sleep(next.clamp(Duration::from_millis(1), Duration::from_millis(20)))
++                .await;
++        }
++    }
++
++    /// Whether `layer` is in the host module in part, with what is missing
++    /// known.
++    fn arrives(&self, layer: &MemoryLayerName) -> bool {
++        matches!(self.parts.memory.stands(layer), Ok(Standing::Arriving))
++    }
++
++    /// Whether what is missing of `layer` is being brought: ordered and not
++    /// answered, however long ago.
++    fn still_comes(&self, layer: &MemoryLayerName) -> bool {
++        self.arrives(layer) && self.bring_ordered(layer)
++    }
++
++    /// Whether a region this worker holds lies on `layer`.
++    fn held_on(&self, layer: &MemoryLayerName) -> bool {
++        lock(&self.held).0.values().any(|machine| {
++            machine
++                .regions
++                .iter()
++                .any(|region| region.own == *layer || region.under.contains(layer))
++        })
++    }
++
++    /// Sees the rest of `layers` through, which machine `id` runs on already:
++    /// what is refused is ordered again, and once nothing more comes for
++    /// [`SEEN_THROUGH`] it is given up, so that what waits for it fails
++    /// rather than waits for ever, or reads what is not its memory.
++    async fn see_through(self: Arc<Self>, id: MachineId, layers: Vec<MemoryLayerName>) {
++        let began = Instant::now();
++        let mut stuck: Option<(Instant, u64)> = None;
++        loop {
++            let error = match self.until_brought(&layers).await {
++                // One the cluster lists no more while a machine here runs on
++                // it is seen through all the same.
++                Ok(())
++                    if layers
++                        .iter()
++                        .any(|layer| self.held_on(layer) && self.arrives(layer)) =>
++                {
++                    anyhow!("the cluster no longer waits for it")
++                }
++                Ok(()) => {
++                    tracing::info!(%id, ?layers, took_ms = began.elapsed().as_millis(), "the rest of the memory the machine started on is here");
++                    break;
++                }
++                Err(error) => error,
++            };
++            let rest: Vec<MemoryLayerName> = layers
++                .iter()
++                .filter(|layer| self.arrives(layer))
++                .cloned()
++                .collect();
++            if rest.is_empty() {
++                tracing::warn!(%id, ?layers, "memory the machine started on is not brought, and none of it is still on its way: {error:#}");
++                break;
++            }
++            let got = rest
++                .iter()
++                .map(|layer| self.parts.memory.held(layer).unwrap_or(0))
++                .sum();
++            let since = match stuck {
++                Some((since, before)) if before == got => since,
++                _ => Instant::now(),
++            };
++            stuck = Some((since, got));
++            if since.elapsed() >= SEEN_THROUGH {
++                tracing::error!(%id, layers = ?rest, "the rest of the memory the machine runs on does not come: it is given up, and the machine fails where it needs it: {error:#}");
++                for layer in &rest {
++                    if let Err(error) = self.parts.memory.give_up(layer) {
++                        tracing::warn!(%id, %layer, "a layer of memory that does not come is not given up: {error:#}");
++                    }
++                }
++                break;
++            }
++            tracing::warn!(%id, layers = ?rest, "the rest of the memory the machine runs on is not brought yet; what is not on its way is ordered again: {error:#}");
++            tokio::time::sleep(Duration::from_millis(200)).await;
++            self.order_rest(rest);
++        }
++        self.forget_if_unlisted(layers).await;
++    }
++
++    /// Orders `rest` brought, but for what a bring under way has yet to
++    /// answer.
++    fn order_rest(&self, mut rest: Vec<MemoryLayerName>) {
++        {
++            let mut bringing = lock(&self.bringing);
++            for layer in &rest {
++                bringing.insert(layer.clone(), Instant::now());
++            }
++        }
++        rest.retain(|layer| !self.bring_ordered(layer));
++        if !rest.is_empty() {
++            self.parts.link.order(Order::Bring(rest));
++        }
++    }
++
++    /// Forgets those of `layers` the cluster does not list here, which no
++    /// pass gives up, unless something here uses them.
++    async fn forget_if_unlisted(self: &Arc<Self>, layers: Vec<MemoryLayerName>) {
++        let node = self.node();
++        let shared = Arc::clone(self);
++        blocking(move || {
++            for layer in layers {
++                let listed = shared
++                    .parts
++                    .cluster
++                    .memory_layer(&layer)
++                    .is_some_and(|found| found.here.contains(&node));
++                if listed {
++                    continue;
++                }
++                if let Err(error) = shared.forget_unused(&layer, &BTreeSet::new(), None) {
++                    tracing::warn!(%layer, "a layer of memory that was not brought whole is not given up: {error:#}");
++                }
++            }
++        })
++        .await;
++    }
++
++    /// Sees through the memory of every machine held here that was still on
++    /// its way when this program started again.
++    fn see_all_through(self: &Arc<Self>) {
++        let arriving: Vec<(MachineId, Vec<MemoryLayerName>)> = lock(&self.held)
++            .0
++            .iter()
++            .map(|(id, held)| {
++                let layers: BTreeSet<&MemoryLayerName> = held
++                    .regions
++                    .iter()
++                    .flat_map(|region| &region.under)
++                    .collect();
++                let layers = layers
++                    .into_iter()
++                    .filter(|layer| self.arrives(layer))
++                    .cloned()
++                    .collect::<Vec<_>>();
++                (id.clone(), layers)
++            })
++            .filter(|(_, layers)| !layers.is_empty())
++            .collect();
++        for (id, layers) in arriving {
++            tracing::info!(%id, ?layers, "memory of the machine was still on its way when this worker started again: it is seen through");
++            self.order_rest(layers.clone());
++            tokio::spawn(Arc::clone(self).see_through(id, layers));
++        }
++    }
++
+     /// Waits until none of `layers` is being forgotten (`forget_unused`),
+     /// and says so once in the log when that takes long.
+     async fn forgotten(&self, layers: &[MemoryLayerName]) {
+@@ -5576,6 +5813,10 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+                 tracing::info!(%layer, "a layer of memory still being saved to the pool is kept here: it is given up once the pool has it");
+                 continue;
+             }
++            if self.still_comes(layer) {
++                tracing::info!(%layer, "a layer of memory still on its way here is kept: it is given up once it is here");
++                continue;
++            }
+             let forgot = match self.forget_unused(layer, regions, kept_of) {
+                 Ok(None) => {
+                     tracing::info!(%layer, "a layer of memory a region given up here had is used again: it is kept");
+@@ -6758,7 +6999,7 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+             let Some(found) = state.memory.get(layer).filter(|found| found.whole) else {
+                 continue;
+             };
+-            let under_way = self.bringing(layer);
++            let under_way = self.bringing(layer) || self.still_comes(layer);
+             if under_way {
+                 continue;
+             }
+@@ -7255,14 +7496,17 @@ impl<C: Cluster, P: Processes> Shared<C, P> {
+         lock(&self.bringing)
+             .get(layer)
+             .is_some_and(|since| since.elapsed() < BRINGING)
+-            && !self
+-                .parts
+-                .link
+-                .heard
+-                .unanswered(
+-                    &|order| matches!(order, Order::Bring(layers) if layers.contains(layer)),
+-                )
+-                .is_empty()
++            && self.bring_ordered(layer)
++    }
++
++    /// Whether a bring of `layer` is ordered and not answered.
++    fn bring_ordered(&self, layer: &MemoryLayerName) -> bool {
++        !self
++            .parts
++            .link
++            .heard
++            .unanswered(&|order| matches!(order, Order::Bring(layers) if layers.contains(layer)))
++            .is_empty()
+     }
+ }
+ 
+@@ -8202,6 +8446,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+         else {
+             return Ok(());
+         };
++        if run.iter().any(|layer| self.arrives(layer)) {
++            tracing::debug!(%id, "layers of its memory are not merged while one of them is still on its way here");
++            return Ok(());
++        }
+         let merged = MemoryLayerName::from(fresh(&id.0));
+         let made = {
+             let (name, run, merged) = (region.name.clone(), run.clone(), merged.clone());
+@@ -8614,7 +8862,10 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+             if under.is_empty() {
+                 break;
+             }
+-            let failed = self.bring_within(Some(id), &under, until).await.err();
++            let failed = self
++                .bring_within(Some(id), &under, Enough::Whole, until)
++                .await
++                .err();
+             let held: Vec<MemoryLayerName> = under
+                 .iter()
+                 .filter(|layer| self.parts.memory.held(layer).is_ok())
+@@ -8648,7 +8899,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+         id: Option<&MachineId>,
+         layers: &[MemoryLayerName],
+     ) -> anyhow::Result<()> {
+-        self.bring_within(id, layers, Instant::now() + HANDED).await
++        self.bring_within(id, layers, Enough::Whole, Instant::now() + HANDED)
++            .await
+     }
+ 
+     /// [`Self::bring`], its wait for the layers to be in the pool and its
+@@ -8658,6 +8910,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+         &mut self,
+         id: Option<&MachineId>,
+         layers: &[MemoryLayerName],
++        enough: Enough,
+         until: Instant,
+     ) -> anyhow::Result<()> {
+         let node = self.node();
+@@ -8693,7 +8946,7 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+         let bringing = async {
+             let mut said = false;
+             loop {
+-                let brought = self.bring_once(layers).await;
++                let brought = self.bring_once(id, layers, enough).await;
+                 match brought {
+                     Err(error)
+                         if error.downcast_ref::<Refused>().is_some() && Instant::now() < until =>
+@@ -8720,7 +8973,12 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+         }
+     }
+ 
+-    async fn bring_once(&mut self, layers: &[MemoryLayerName]) -> anyhow::Result<()> {
++    async fn bring_once(
++        &mut self,
++        id: Option<&MachineId>,
++        layers: &[MemoryLayerName],
++        enough: Enough,
++    ) -> anyhow::Result<()> {
+         let node = self.node();
+         self.uses(layers.iter().cloned());
+         self.forgotten(layers).await;
+@@ -8759,11 +9017,16 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+         let names: Vec<MemoryLayerName> = lacking.iter().map(|(layer, _)| layer.clone()).collect();
+         let mut ordered = Vec::new();
+         for (layer, size) in &lacking {
+-            let under_way = self.bringing(layer);
++            let under_way = self.bringing(layer) || self.still_comes(layer);
+             if under_way {
+                 tracing::info!(%layer, "a layer of memory is being brought already; it is waited for, not ordered again");
+                 continue;
+             }
++            // One given up stays so: it is made anew.
++            if matches!(self.parts.memory.stands(layer), Ok(Standing::GivenUp)) {
++                let forgot = self.parts.memory.forget(layer)?;
++                tracing::info!(%layer, ?forgot, "a layer of memory given up before it was whole is let go, to be brought again");
++            }
+             let received = self
+                 .parts
+                 .memory
+@@ -8778,33 +9041,20 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+         if !ordered.is_empty() {
+             self.parts.link.order(Order::Bring(ordered));
+         }
+-        let brought = self
+-            .until_cluster(
+-                BRINGING,
+-                "its memory to come from the pool",
+-                |order| matches!(order, Order::Bring(brought) if brought.iter().any(|layer| names.contains(layer))),
+-                |_| {
+-                    // One the cluster let go of meanwhile is not waited for.
+-                    names.iter().all(|layer| {
+-                        self.parts
+-                            .cluster
+-                            .memory_layer(layer)
+-                            .is_none_or(|found| found.here.contains(&node))
+-                    })
+-                },
+-            )
+-            .await;
+-        if brought.is_ok()
+-            || brought
+-                .as_ref()
+-                .is_err_and(|error| error.downcast_ref::<Refused>().is_some())
+-        {
+-            let mut bringing = lock(&self.bringing);
+-            for layer in &names {
+-                bringing.remove(layer);
++        match (enough, id) {
++            (Enough::ToRun, Some(id)) if self.start_early => {
++                tokio::select! {
++                    biased;
++                    brought = self.until_brought(&names) => brought,
++                    () = self.until_run_on(&names) => {
++                        tracing::info!(%id, layers = ?names, "the machine starts on memory still on its way: what it asks for comes first, the rest behind it");
++                        tokio::spawn(Arc::clone(&self.shared).see_through(id.clone(), names));
++                        Ok(())
++                    }
++                }
+             }
++            _ => self.until_brought(&names).await,
+         }
+-        brought
+     }
+ 
+     /// Starts the machine here, unless this worker said it does not run it
+@@ -9276,7 +9526,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+                 .iter()
+                 .flat_map(|region| region.layers.iter().cloned())
+                 .collect();
+-            self.bring(Some(id), &layers).await?;
++            self.bring_within(Some(id), &layers, Enough::ToRun, Instant::now() + HANDED)
++                .await?;
+         }
+         match self.make(id, wanted, &regions, keeping) {
+             Ok(held) => Ok(held),
+@@ -9977,6 +10228,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+             .memory
+             .iter()
+             .flat_map(|region| &region.layers)
++            // One still on its way is told here once it is whole.
++            .filter(|layer| !self.arrives(layer))
+             .collect::<BTreeSet<_>>()
+         {
+             self.parts.cluster.register(Change::Here {
+diff --git a/worker/bin/src/work/tests/giving_up.rs b/worker/bin/src/work/tests/giving_up.rs
+index 252a7a827ffe45ff8cba6104b49eec62cd836400..7159dfb0dda0f816b50b62192ee13d48867d0fb9 100644
+--- a/worker/bin/src/work/tests/giving_up.rs
++++ b/worker/bin/src/work/tests/giving_up.rs
+@@ -275,7 +275,7 @@ async fn bringing_a_layer_being_forgotten_waits_and_finds_it_gone() {
+     let mut hand = hand(&shared);
+     let _ = tokio::time::timeout(
+         Duration::from_secs(2),
+-        hand.bring_once(std::slice::from_ref(&layer)),
++        hand.bring_once(None, std::slice::from_ref(&layer), Enough::Whole),
+     )
+     .await;
+     assert!(
+diff --git a/worker/bin/src/work/tests/hibernation.rs b/worker/bin/src/work/tests/hibernation.rs
+index 8261693f0b95ed2b63bdcd7c9e38dc25abead945..853b36dc388a9ffe1d11fb9f79ee52793fea6761 100644
+--- a/worker/bin/src/work/tests/hibernation.rs
++++ b/worker/bin/src/work/tests/hibernation.rs
+@@ -15,6 +15,7 @@ use virtax_cluster::proto as cluster;
+ use virtax_cluster::state::{Points, Taken as PointsTaken};
+ use virtax_cluster::{Cluster as Nodes, Common, Learner, Node, NodeAddress, NodeName, ports};
+ use virtax_host_module::Pages;
++use virtax_host_module::Standing;
+ use virtax_machine::Bytes;
+ use virtax_machine::proto as model;
+ use virtax_storage::engine::{PageSink, PageSource};
+@@ -90,6 +91,8 @@ fn runs(seed: u64, size: u64) -> Vec<(u64, u64)> {
+ struct Bringing {
+     size: u64,
+     pages: Vec<bool>,
++    /// The pages it will have are told: machines may run on it.
++    told: bool,
+ }
+ 
+ #[derive(Default)]
+@@ -102,6 +105,9 @@ struct Kept {
+     saved: Vec<MemoryLayerName>,
+     wrong: Vec<String>,
+     merged: usize,
++    /// The layers a region was made over before they were whole.
++    run_on: Vec<MemoryLayerName>,
++    given_up: Vec<MemoryLayerName>,
+ }
+ 
+ /// The host's memory module, as the worker and the storage server see it: a
+@@ -122,6 +128,11 @@ pub(super) struct Memories {
+     saves_begun: Arc<AtomicUsize>,
+     holding_brings: Arc<AtomicBool>,
+     brings_begun: Arc<AtomicUsize>,
++    /// Whether machines may run on a layer whose pages are told and still
++    /// arrive, as a module that can lets them.
++    early: Arc<AtomicBool>,
++    /// The next brings, as many as this, fail once their pages are told.
++    failing_brings: Arc<AtomicUsize>,
+ }
+ 
+ impl Memories {
+@@ -142,8 +153,18 @@ impl Memory for Memories {
+         own: &MemoryLayerName,
+     ) -> anyhow::Result<Made> {
+         let mut kept = self.kept.lock().unwrap();
+-        if let Some(missing) = over.iter().find(|layer| !kept.here.contains_key(*layer)) {
+-            bail!("the layer {missing} is not here");
++        for layer in over {
++            if kept.here.contains_key(layer) {
++                continue;
++            }
++            match kept
++                .bringing
++                .get(layer)
++                .is_some_and(|bringing| bringing.told)
++            {
++                true => kept.run_on.push(layer.clone()),
++                false => bail!("the layer {layer} is not here"),
++            }
+         }
+         kept.counter += 1;
+         let name = RegionName::from(format!("region-{}", kept.counter));
+@@ -241,12 +262,20 @@ impl Memory for Memories {
+     fn receive(&self, layer: &MemoryLayerName, size: u64) -> anyhow::Result<Received> {
+         let mut kept = self.kept.lock().unwrap();
+         let pages = usize::try_from(size.div_ceil(PAGE as u64))?;
++        if kept
++            .bringing
++            .get(layer)
++            .is_some_and(|bringing| bringing.told)
++        {
++            return Ok(Received::HeldAlready);
++        }
+         let was = kept.here.remove(layer).is_some();
+         kept.bringing.insert(
+             layer.clone(),
+             Bringing {
+                 size,
+                 pages: vec![false; pages],
++                told: false,
+             },
+         );
+         Ok(match was {
+@@ -263,6 +292,29 @@ impl Memory for Memories {
+         })
+     }
+ 
++    fn stands(&self, layer: &MemoryLayerName) -> anyhow::Result<Standing> {
++        if !self.early.load(Ordering::SeqCst) {
++            bail!("a module from before it could tell");
++        }
++        let kept = self.kept.lock().unwrap();
++        if kept.given_up.contains(layer) {
++            return Ok(Standing::GivenUp);
++        }
++        if kept.here.contains_key(layer) {
++            return Ok(Standing::Whole);
++        }
++        match kept.bringing.get(layer) {
++            Some(Bringing { told: true, .. }) => Ok(Standing::Arriving),
++            Some(_) => Ok(Standing::Unknown),
++            None => bail!("no such layer {layer}"),
++        }
++    }
++
++    fn give_up(&self, layer: &MemoryLayerName) -> anyhow::Result<()> {
++        self.kept.lock().unwrap().given_up.push(layer.clone());
++        Ok(())
++    }
++
+     fn forget(&self, layer: &MemoryLayerName) -> anyhow::Result<Outcome> {
+         let mut kept = self.kept.lock().unwrap();
+         if kept
+@@ -272,8 +324,11 @@ impl Memory for Memories {
+         {
+             return Ok(Outcome::InUse);
+         }
++        kept.given_up.retain(|given_up| given_up != layer);
++        let arriving = kept.bringing.remove(layer).is_some();
+         Ok(match kept.here.remove(layer) {
+             Some(_) => Outcome::Done,
++            None if arriving => Outcome::Done,
+             None => Outcome::Missing,
+         })
+     }
+@@ -319,6 +374,7 @@ impl PageSource for Outgoing {
+ struct Incoming {
+     memories: Memories,
+     layer: MemoryLayerName,
++    failing: AtomicBool,
+ }
+ 
+ impl PageSink for Incoming {
+@@ -326,6 +382,9 @@ impl PageSink for Incoming {
+         while self.memories.holding_brings.load(Ordering::SeqCst) {
+             std::thread::sleep(Duration::from_millis(20));
+         }
++        if self.failing.load(Ordering::SeqCst) {
++            return Err(std::io::Error::other("the pages are not taken in"));
++        }
+         let mut wanted = vec![0u8; data.len()];
+         content(seed(&self.layer.0), from, &mut wanted);
+         let mut kept = self.memories.kept.lock().unwrap();
+@@ -358,6 +417,30 @@ impl PageSink for Incoming {
+         Ok(())
+     }
+ 
++    fn expect(&self, pages: &[Pages]) -> std::io::Result<bool> {
++        self.failing
++            .store(take_one(&self.memories.failing_brings), Ordering::SeqCst);
++        if !self.memories.early.load(Ordering::SeqCst) {
++            return Ok(false);
++        }
++        let mut kept = self.memories.kept.lock().unwrap();
++        if let Some(bringing) = kept.bringing.get_mut(&self.layer) {
++            let told: Vec<(u64, u64)> = pages.iter().map(|run| (run.from.0, run.size.0)).collect();
++            let right = told == runs(seed(&self.layer.0), bringing.size);
++            bringing.told = true;
++            if !right {
++                let wrong = format!("the layer {} was told with other pages", self.layer);
++                kept.wrong.push(wrong);
++            }
++        }
++        Ok(true)
++    }
++
++    fn wanted(&self) -> std::io::Result<Vec<u64>> {
++        std::thread::sleep(Duration::from_millis(5));
++        Ok(Vec::new())
++    }
++
+     fn finish(&self) -> std::io::Result<()> {
+         let mut kept = self.memories.kept.lock().unwrap();
+         let Some(bringing) = kept.bringing.remove(&self.layer) else {
+@@ -427,6 +510,7 @@ impl virtax_storage::memory::Module for Memories {
+         Ok(Box::new(Incoming {
+             memories: self.clone(),
+             layer: MemoryLayerName::from(layer.as_str()),
++            failing: AtomicBool::new(false),
+         }))
+     }
+ }
+@@ -1476,6 +1560,133 @@ async fn a_bring_that_says_nothing_for_long_is_waited_for_and_never_ordered_twic
+     staged.down().await;
+ }
+ 
++async fn until(what: &str, done: impl Fn() -> bool) {
++    tokio::time::timeout(PATIENCE, async {
++        while !done() {
++            tokio::time::sleep(Duration::from_millis(20)).await;
++        }
++    })
++    .await
++    .unwrap_or_else(|_| panic!("{what}"));
++}
++
++/// A machine that hibernates, and that wakes with nothing of its memory here
++/// but what it is: the storage server has told its pages and brings none.
++async fn woken_early(staged: &Staged, id: &str) {
++    staged.memories.early.store(true, Ordering::SeqCst);
++    staged.machine(id, SMALL).await;
++    staged.hibernate(id).await;
++    staged.until_phase(id, model::Phase::Hibernated).await;
++    staged.memories.holding_brings.store(true, Ordering::SeqCst);
++    staged.wake(id).await;
++    staged.until_phase(id, model::Phase::Running).await;
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn a_machine_wakes_before_its_memory_is_here_and_hibernates_and_wakes_meanwhile() {
++    let staged = Staged::up(11).await;
++    woken_early(&staged, "mch-early").await;
++    assert_eq!(
++        staged.states.restored_of("mch-early").last(),
++        staged.states.last("mch-early").as_ref()
++    );
++    {
++        let kept = staged.memories.kept.lock().unwrap();
++        assert_eq!(kept.run_on.len(), 1, "it runs on a layer not here yet");
++        assert_eq!(kept.brought, Vec::new());
++    }
++    // What it wrote since is saved, though what it lies on is not here.
++    staged.hibernate("mch-early").await;
++    staged
++        .until_phase("mch-early", model::Phase::Hibernated)
++        .await;
++    staged.wake("mch-early").await;
++    staged.until_phase("mch-early", model::Phase::Running).await;
++    assert_eq!(
++        staged.states.restored_of("mch-early").last(),
++        staged.states.last("mch-early").as_ref()
++    );
++    let layers = staged.memories.kept.lock().unwrap().run_on.clone();
++    assert_eq!(layers.len(), 3, "the first layer and then both: {layers:?}");
++    assert_eq!(layers[0], layers[1], "the first is kept, and still comes");
++    assert_eq!(
++        staged.memories.brings_begun.load(Ordering::SeqCst),
++        2,
++        "each layer is brought once, for both wakes"
++    );
++    staged
++        .memories
++        .holding_brings
++        .store(false, Ordering::SeqCst);
++    until("both layers come whole", || {
++        staged.memories.brought().len() == 2
++    })
++    .await;
++    assert_eq!(staged.memories.wrong(), Vec::<String>::new());
++    staged.memories.early.store(false, Ordering::SeqCst);
++    staged.hibernate("mch-early").await;
++    staged
++        .until_phase("mch-early", model::Phase::Hibernated)
++        .await;
++    staged.wake_and_compare("mch-early").await;
++    staged.down().await;
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn memory_a_machine_runs_on_that_fails_to_come_is_ordered_again_until_it_does() {
++    let staged = Staged::up(12).await;
++    staged.memories.failing_brings.store(2, Ordering::SeqCst);
++    woken_early(&staged, "mch-again").await;
++    staged
++        .memories
++        .holding_brings
++        .store(false, Ordering::SeqCst);
++    until("the layer comes whole", || {
++        staged.memories.brought().len() == 1
++    })
++    .await;
++    assert_eq!(staged.memories.brings_begun.load(Ordering::SeqCst), 3);
++    assert_eq!(staged.memories.wrong(), Vec::<String>::new());
++    assert!(staged.memories.kept.lock().unwrap().given_up.is_empty());
++    staged.down().await;
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn memory_a_machine_runs_on_that_never_comes_is_given_up() {
++    let staged = Staged::up(13).await;
++    staged
++        .memories
++        .failing_brings
++        .store(usize::MAX, Ordering::SeqCst);
++    woken_early(&staged, "mch-never").await;
++    staged
++        .memories
++        .holding_brings
++        .store(false, Ordering::SeqCst);
++    until("the layer is given up", || {
++        !staged.memories.kept.lock().unwrap().given_up.is_empty()
++    })
++    .await;
++    assert_eq!(staged.memories.brought(), Vec::new());
++    staged.down().await;
++}
++
++#[tokio::test(flavor = "multi_thread")]
++async fn a_machine_whose_module_cannot_run_it_early_waits_for_all_its_memory() {
++    let staged = Staged::up(14).await;
++    staged.machine("mch-whole", SMALL).await;
++    staged.hibernate("mch-whole").await;
++    staged
++        .until_phase("mch-whole", model::Phase::Hibernated)
++        .await;
++    staged.wake("mch-whole").await;
++    staged.until_phase("mch-whole", model::Phase::Running).await;
++    let kept = staged.memories.kept.lock().unwrap();
++    assert_eq!((kept.run_on.len(), kept.brought.len()), (0, 1));
++    drop(kept);
++    staged.down().await;
++}
++
+ #[tokio::test(flavor = "multi_thread")]
+ async fn a_hibernation_asked_for_the_instant_one_is_called_off_goes_through_every_time() {
+     let staged = Staged::up(9).await;
