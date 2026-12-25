@@ -1,0 +1,16 @@
+#!/bin/bash
+# What the server does for a push to run/... : change this file on that branch (.github/workflows/server.yml).
+# As it stands, it only says that the server and virtax on it are well.
+set -euo pipefail
+
+echo "$(hostname): kernel $(uname -r), $(nproc) CPUs"
+free -m
+df -h /
+export HOME=/root
+set +u
+# shellcheck disable=SC1091
+. /root/.virtax-env
+set -u
+vx cluster version
+vx node list
+vx machine list

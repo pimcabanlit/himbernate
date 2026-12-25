@@ -1,0 +1,29 @@
+#!/bin/bash
+# Everything this repo checks about itself, in a few seconds. Run it before every commit.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+echo "== settings are valid JSON"
+for file in .claude/settings.json .mcp.json; do
+    python3 -m json.tool "$file" >/dev/null || { echo "$file is not valid JSON" >&2; exit 1; }
+done
+
+echo "== the hook that stops secrets"
+node .claude/hooks/block-secrets.mjs --self-test
+
+echo "== shell scripts"
+git ls-files --cached --others --exclude-standard -z | xargs -0 grep -lE '^#!(/usr/bin/env |/bin/)(ba)?sh' -- | xargs shellcheck --severity=warning
+
+echo "== Python scripts"
+git ls-files --cached --others --exclude-standard -z '*.py' | xargs -0 -r python3 -c 'import ast, sys
+for path in sys.argv[1:]: ast.parse(open(path).read(), path)'
+
+echo "== secrets, in the files and in the whole history"
+command -v gitleaks >/dev/null || { echo "gitleaks is missing: scripts/cloud-setup installs it" >&2; exit 1; }
+gitleaks git --no-banner --redact --log-level warn .
+files=$(mktemp -d)
+trap 'rm -rf "$files"' EXIT
+git ls-files --cached --others --exclude-standard -z | xargs -0 cp --parents -t "$files"
+gitleaks dir --no-banner --redact --log-level warn "$files"
+
+echo "check: all passed"

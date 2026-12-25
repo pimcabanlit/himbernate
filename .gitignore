@@ -16,3 +16,7 @@ __pycache__/
 .venv/
 .DS_Store
 *.log
+
+# virtax source we build from (scripts/upstream), and build output
+/upstream/
+target/
