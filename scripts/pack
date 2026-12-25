@@ -1,0 +1,37 @@
+#!/bin/bash
+# Builds our virtax worker and kernel module, and packs them for the server (server/swap):
+#
+#   scripts/pack <directory>           as a release is built, about 20 minutes on 4 CPUs
+#   scripts/pack --fast <directory>    quicker to build, for trying things; never for a number we quote
+#
+# To hand it over, push the directory's contents as a branch build/<name>, which goes before the repo is public.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+target="target"
+if [ "${1:-}" = --fast ]; then
+    export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+    target="target-fast"
+    shift
+fi
+[ $# = 1 ] || { sed -n '2,8p' "$0"; exit 2; }
+mkdir -p "$1"
+out=$(cd "$1" && pwd)
+cd upstream
+[ -z "$(git status --porcelain)" ] || { echo "upstream/ has changes that are not committed" >&2; exit 1; }
+commit=$(git rev-parse --short=8 HEAD)
+: "${VIRTAX_KERNEL_HEADERS:=$(find /usr/src -maxdepth 1 -name 'linux-headers-*-gcp' | sort -V | tail -1)}"
+export VIRTAX_KERNEL_HEADERS CARGO_TARGET_DIR=$target
+cargo build --locked --release -p virtax-worker --bin virtax-worker
+
+rm -f "$out"/virtax-worker.zst.* "$out"/virtax-host-dkms_*.deb "$out/SHA256SUMS"
+stripped=$(mktemp)
+trap 'rm -f "$stripped"' EXIT
+strip -o "$stripped" "$target/release/virtax-worker"
+# In parts, since GitHub takes no file over 100 MB.
+zstd -19 -T0 -qc "$stripped" | split -b 45M - "$out/virtax-worker.zst."
+packages=$(mktemp -d)
+release/build-host-dkms "0.1.20+himbernate.$(git rev-list --count HEAD ^29f53836).$commit" "$packages" >/dev/null
+mv "$packages"/*.deb "$out/"
+rm -rf "$packages"
+(cd "$out" && sha256sum virtax-worker.zst.* virtax-host-dkms_*.deb >SHA256SUMS)
+ls -l "$out"

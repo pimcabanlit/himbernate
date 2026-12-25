@@ -1,0 +1,111 @@
+#!/bin/bash
+# Puts our build of virtax's worker and kernel module on the server, or virtax's own release back. Run as root:
+#
+#   server/swap ours <directory>    what scripts/pack wrote: virtax-worker.zst (in parts) and the module's package
+#   server/swap release             virtax's worker and module, as v0.1.20 has them
+#
+# No machine may run meanwhile: the module can only be changed while nothing uses it. Sleeping machines stay as they
+# are, in the pool. If the new build does not come up, virtax's release is put back.
+set -euo pipefail
+version=0.1.20
+release=https://storage.googleapis.com/virtax-releases/releases/$version
+kept=/root/virtax/release-$version
+binary=/usr/local/bin/virtax-worker
+
+say() { echo "== $*"; }
+die() { echo "server/swap: $*" >&2; exit 1; }
+
+# virtax's own files, kept the first time and checked against the sums of its release.
+keep_release() {
+    local files="virtax-server-linux-x86_64.tar.gz virtax-host-dkms_${version}_all.deb"
+    mkdir -p "$kept"
+    cd "$kept"
+    [ -e SHA256SUMS ] || { curl -fsSL -o SHA256SUMS.new "$release/SHA256SUMS" && mv SHA256SUMS.new SHA256SUMS; }
+    for file in $files; do
+        [ -e "$file" ] || { curl -fsSL -o "$file.new" "$release/$file" && mv "$file.new" "$file"; }
+        grep -E "[ *]$file\$" SHA256SUMS | sha256sum --check --quiet
+    done
+    [ -e bin/virtax-worker ] || tar -xzf virtax-server-linux-x86_64.tar.gz bin/virtax-worker
+    cd - >/dev/null
+}
+
+nothing_runs() {
+    local running
+    running=$(vx machine list --json | python3 -c '
+import json, sys
+found = json.load(sys.stdin)
+found = found if isinstance(found, list) else found.get("machines", [])
+print(" ".join(m["id"] for m in found if str(m.get("phase", "")).lower() not in ("hibernated", "stopped")))')
+    [ -z "$running" ] || die "these machines are neither stopped nor sleeping: $running"
+}
+
+# What only the module has (a sleeping machine's memory on its way to the pool, say) would go with it.
+module_empties() {
+    grep -q '^virtax_host ' /proc/modules || return 0
+    for _ in $(seq 120); do
+        # As virtax's own installer asks it (module_holds in install-node.sh): pages put away, layers, regions.
+        held=$(python3 -c '
+import fcntl, os, struct
+answer = bytearray(40)
+fcntl.ioctl(os.open("/dev/virtax-control", os.O_RDWR), 3 << 30 | 40 << 16 | ord("x") << 8 | 12, answer, True)
+_, away, _, layers, regions = struct.unpack("<5Q", answer)
+print(away, layers, regions)')
+        [ "$held" = "0 0 0" ] && return 0
+        sleep 1
+    done
+    die "the module still holds memory after two minutes (put away, layers, regions: $held)"
+}
+
+# put <worker binary> <module package>
+put() {
+    systemctl stop virtax-worker virtax-storage
+    # Processes made ahead for machines to come hold the module.
+    pkill -x virtax-vmm || true
+    for _ in $(seq 50); do
+        ! grep -q '^virtax_host ' /proc/modules && break
+        rmmod virtax_host 2>/dev/null && break
+        sleep 0.2
+    done
+    ! grep -q '^virtax_host ' /proc/modules || die "the kernel module is still in use"
+    DEBIAN_FRONTEND=noninteractive dpkg -i "$2" | tail -3
+    modprobe virtax_host
+    install -m 0755 "$1" "$binary.new"
+    mv -f "$binary.new" "$binary"
+    systemctl start virtax-storage virtax-worker
+    for _ in $(seq 60); do
+        if systemctl is-active -q virtax-storage virtax-worker && vx node list >/dev/null 2>&1; then
+            sleep 2
+            systemctl is-active -q virtax-storage virtax-worker && return 0
+        fi
+        sleep 1
+    done
+    journalctl -u virtax-worker -u virtax-storage -n 40 --no-pager
+    return 1
+}
+
+put_release() { put "$kept/bin/virtax-worker" "$kept/virtax-host-dkms_${version}_all.deb"; }
+
+keep_release
+nothing_runs
+module_empties
+case ${1:-} in
+ours)
+    from=$(cd "${2:?which directory?}" && pwd)
+    (cd "$from" && sha256sum --check --quiet SHA256SUMS)
+    new=$(mktemp)
+    trap 'rm -f "$new"' EXIT
+    cat "$from"/virtax-worker.zst.* | zstd -dqf -o "$new"
+    say "putting our build on the server"
+    if ! (put "$new" "$from"/virtax-host-dkms_*.deb); then
+        say "our build does not come up: virtax's release goes back"
+        put_release
+        exit 1
+    fi
+    ;;
+release)
+    say "putting virtax $version back"
+    put_release
+    ;;
+*) die "say \"ours <directory>\" or \"release\"" ;;
+esac
+say "worker $(sha256sum "$binary" | cut -c1-12), module $(modinfo -F version virtax_host), ABI $(cat /sys/module/virtax_host/parameters/abi 2>/dev/null || echo '?')"

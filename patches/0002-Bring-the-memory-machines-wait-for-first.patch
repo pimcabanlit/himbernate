@@ -1,0 +1,939 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 09:54:53 +0000
+Subject: [PATCH] Bring the memory machines wait for first
+
+Storage tells the module the pages a layer will have before the first is brought, and then brings the pieces its machines ask for ahead of the others, with fewer reads under way so that they wait behind few. A module or a layer that cannot be told so is brought whole first, as before.
+---
+ worker/kernel/c/arriving.c              |  15 +-
+ worker/kernel/c/virtax.h                |   1 +
+ worker/kernel/src/abi.rs                |  15 +-
+ worker/kernel/src/control.rs            |  33 ++++
+ worker/kernel/src/lib.rs                |   2 +-
+ worker/kernel/src/storage.rs            |   7 +
+ worker/kernel/tests/memory/arriving.rs  |  12 +-
+ worker/kernel/zig/Layer.zig             |   9 +-
+ worker/kernel/zig/abi.zig               |  19 +-
+ worker/kernel/zig/control.zig           |   7 +
+ worker/kernel/zig/kernel.zig            |   2 +
+ worker/storage/src/engine/memory.rs     | 162 +++++++++++++++--
+ worker/storage/src/engine/mod.rs        |  15 ++
+ worker/storage/src/memory.rs            |  41 ++++-
+ worker/storage/tests/engine.rs          |   3 +
+ worker/storage/tests/engine/arriving.rs | 223 ++++++++++++++++++++++++
+ 16 files changed, 531 insertions(+), 35 deletions(-)
+ create mode 100644 worker/storage/tests/engine/arriving.rs
+
+diff --git a/worker/kernel/c/arriving.c b/worker/kernel/c/arriving.c
+index f658b1820a01662a0f476ec060eba36117716abb..df9174b67e590097f43997d535f7530c6f97ac87 100644
+--- a/worker/kernel/c/arriving.c
++++ b/worker/kernel/c/arriving.c
+@@ -16,6 +16,8 @@
+ struct arrivals {
+ 	wait_queue_head_t arrived;
+ 	wait_queue_head_t asked;
++	/* Set once nothing more is asked for: the layer is whole, or given up. */
++	bool over;
+ 	/* One more each time pages were laid or the layer's state changed. */
+ 	atomic64_t generation;
+ 	unsigned long last;
+@@ -67,6 +69,13 @@ void virtax_arrivals_tell(struct arrivals *arrivals)
+ 		wake_up_all(&arrivals->arrived);
+ }
+ 
++/* Lets who waits to be asked for a page go: none will be. */
++void virtax_arrivals_end(struct arrivals *arrivals)
++{
++	WRITE_ONCE(arrivals->over, true);
++	wake_up_all(&arrivals->asked);
++}
++
+ /*
+  * Waits for the next telling after `seen`, for a second at most, so that the
+  * caller looks again at what no telling says; -EINTR when the task is dying.
+@@ -123,10 +132,12 @@ bool virtax_arrivals_take(struct arrivals *arrivals, u64 *index)
+ 	return taken;
+ }
+ 
+-/* Waits until a page is asked for, a tenth of a second at most; -EINTR on a signal. */
++/* Waits until a page is asked for or none will be, a tenth of a second at most; -EINTR on a signal. */
+ int virtax_arrivals_asked(struct arrivals *arrivals)
+ {
+-	long waited = wait_event_interruptible_timeout(arrivals->asked, READ_ONCE(arrivals->count) != 0, HZ / 10);
++	long waited = wait_event_interruptible_timeout(arrivals->asked,
++						       READ_ONCE(arrivals->count) != 0 || READ_ONCE(arrivals->over),
++						       HZ / 10);
+ 
+ 	return waited < 0 ? -EINTR : 0;
+ }
+diff --git a/worker/kernel/c/virtax.h b/worker/kernel/c/virtax.h
+index c6f213d5fd62da159bb30d99dd2a88b6d15c0564..a51ebc10421938c4aaea38830063278f23d04b28 100644
+--- a/worker/kernel/c/virtax.h
++++ b/worker/kernel/c/virtax.h
+@@ -97,6 +97,7 @@ struct arrivals *virtax_arrivals_new(void);
+ void virtax_arrivals_free(struct arrivals *arrivals);
+ u64 virtax_arrivals_seen(struct arrivals *arrivals);
+ void virtax_arrivals_tell(struct arrivals *arrivals);
++void virtax_arrivals_end(struct arrivals *arrivals);
+ int virtax_arrivals_wait(struct arrivals *arrivals, u64 seen);
+ bool virtax_arrivals_stalled(struct arrivals *arrivals);
+ void virtax_arrivals_ask(struct arrivals *arrivals, u64 index);
+diff --git a/worker/kernel/src/abi.rs b/worker/kernel/src/abi.rs
+index dd75ad654bf9885b7c2f04cfdd3c30df41e88753..8152185f4d3146d593e263418c513a7e37c72433 100644
+--- a/worker/kernel/src/abi.rs
++++ b/worker/kernel/src/abi.rs
+@@ -177,6 +177,18 @@ pub struct GiveUp {
+     pub reserved: u32,
+ }
+ 
++pub const WHOLE: u32 = 0;
++pub const ARRIVING: u32 = 1;
++pub const UNKNOWN: u32 = 2;
++pub const GIVEN_UP: u32 = 3;
++
++#[repr(C)]
++pub struct Stands {
++    pub layer: Name,
++    pub failure: u32,
++    pub standing: u32,
++}
++
+ #[repr(C)]
+ pub struct Open {
+     pub layer: Name,
+@@ -267,6 +279,7 @@ nix::ioctl_readwrite!(read, b'x', 14, Read);
+ nix::ioctl_readwrite!(write, b'x', 15, Write);
+ nix::ioctl_readwrite!(regions, b'x', 16, Regions);
+ nix::ioctl_readwrite!(give_up, b'x', 17, GiveUp);
++nix::ioctl_readwrite!(stands, b'x', 18, Stands);
+ nix::ioctl_readwrite!(take, b'x', 1, Take);
+ nix::ioctl_readwrite!(release, b'x', 2, Release);
+ nix::ioctl_none!(seal, b'x', 3);
+@@ -295,5 +308,5 @@ macro_rules! plain {
+ 
+ plain!(
+     Import, Create, Export, Map, Freeze, Merge, Read, Write, Written, Receive, Holds, Remove,
+-    Forget, GiveUp, PutAway, Held, Open, Runs, Take, Listed, Regions
++    Forget, GiveUp, Stands, PutAway, Held, Open, Runs, Take, Listed, Regions
+ );
+diff --git a/worker/kernel/src/control.rs b/worker/kernel/src/control.rs
+index 19a5c4faa42c9ddd9ad554b0093ad36023742c53..38b842fdc609d55d740ee0acfed8511468d6d2a1 100644
+--- a/worker/kernel/src/control.rs
++++ b/worker/kernel/src/control.rs
+@@ -28,6 +28,17 @@ fn path(file: &HostFile) -> Result<abi::Path, Unencodable> {
+     }
+ }
+ 
++/// How much of a layer of memory is here ([`Control::stands`]).
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Standing {
++    Whole,
++    /// Regions may run on it, and wait for what is missing.
++    Arriving,
++    /// Nothing says yet what is missing: no region may be made over it.
++    Unknown,
++    GivenUp,
++}
++
+ pub struct Control(File);
+ 
+ /// A piece of the pages written since last asked.
+@@ -495,6 +506,28 @@ impl Control {
+         })
+     }
+ 
++    /// How much of the layer is here.
++    pub fn stands(&self, layer: &MemoryLayerName) -> io::Result<Result<Standing, NoSuchLayer>> {
++        let mut argument = abi::Stands::zeroed();
++        argument.layer = layer.encode();
++        // SAFETY: the argument is the struct this ioctl takes, and lives through the call.
++        unsafe { abi::stands(self.0.as_raw_fd(), &mut *argument) }?;
++        match (argument.failure, argument.standing) {
++            (abi::NONE, abi::WHOLE) => Ok(Ok(Standing::Whole)),
++            (abi::NONE, abi::ARRIVING) => Ok(Ok(Standing::Arriving)),
++            (abi::NONE, abi::UNKNOWN) => Ok(Ok(Standing::Unknown)),
++            (abi::NONE, abi::GIVEN_UP) => Ok(Ok(Standing::GivenUp)),
++            (abi::NO_SUCH_LAYER, _) => Ok(Err(NoSuchLayer {
++                layer: layer.clone(),
++            })),
++            (abi::NONE, other) => Err(io::Error::new(
++                io::ErrorKind::InvalidData,
++                format!("the host module says an unknown standing {other} of a layer"),
++            )),
++            (other, _) => Err(unknown(other)),
++        }
++    }
++
+     /// Says that what is missing of a layer still arriving will not come:
+     /// every fault that waits for it, or comes on it later, is an error.
+     pub fn give_up(
+diff --git a/worker/kernel/src/lib.rs b/worker/kernel/src/lib.rs
+index bf223e59910c4e6ef8015c006c074637bf1e1750..3c8f18c7317893a25cb80dc9ab9d380499030598 100644
+--- a/worker/kernel/src/lib.rs
++++ b/worker/kernel/src/lib.rs
+@@ -13,7 +13,7 @@ use std::fs::{File, OpenOptions};
+ use std::io;
+ use std::path::Path;
+ 
+-pub use control::{Control, Held, Keeping, Listed, Told};
++pub use control::{Control, Held, Keeping, Listed, Standing, Told};
+ pub use failures::{
+     CreateFailure, Error, ExportFailure, ForgetFailure, FreezeFailure, LayerExists, LayerInUse,
+     LayerIncomplete, MergeFailure, NoRoom, NoSuchLayer, NoSuchMemory, NoSuchRegion, NotShared,
+diff --git a/worker/kernel/src/storage.rs b/worker/kernel/src/storage.rs
+index 4fdb049ff8f3533d65d5d317e8dc19de9d988cc8..2c286f0187b82a1f3af8cbbac646b292bd7f4086 100644
+--- a/worker/kernel/src/storage.rs
++++ b/worker/kernel/src/storage.rs
+@@ -156,7 +156,14 @@ impl Incoming {
+         Ok(runs.into_iter().map(|run| run.from).collect())
+     }
+ 
++    /// The layer is whole; nothing is written after.
+     pub fn finish(self) -> io::Result<()> {
++        self.complete()
++    }
++
++    /// As [`Self::finish`], for one shared with who asks what is
++    /// [`Self::wanted`], which ends then.
++    pub fn complete(&self) -> io::Result<()> {
+         // SAFETY: finish takes no argument.
+         unsafe { abi::finish(self.file.as_raw_fd()) }?;
+         Ok(())
+diff --git a/worker/kernel/tests/memory/arriving.rs b/worker/kernel/tests/memory/arriving.rs
+index 17b29e570e5866148ffd67590f66151bad209061..2f6b59bd08fc7132d68e45a7774443aea793e2b1 100644
+--- a/worker/kernel/tests/memory/arriving.rs
++++ b/worker/kernel/tests/memory/arriving.rs
+@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::mpsc;
+ use std::time::{Duration, Instant};
+ 
+-use virtax_host_module::{Control, Incoming, MemoryLayerName, PAGE, Pages, Storage};
++use virtax_host_module::{Control, Incoming, MemoryLayerName, PAGE, Pages, Standing, Storage};
+ use virtax_machine::Bytes;
+ 
+ use crate::common::{Base, forgotten, freeze, layer, mapped, read_out, removed};
+@@ -203,6 +203,13 @@ fn a_layer_that_is_arriving_keeps_to_what_was_told_of_it() {
+     let storage = Storage::open().expect("the test machine can do this");
+     let refused = |answer: io::Result<()>| answer.map_err(|error| error.raw_os_error());
+     let (name, incoming) = expected(&control, &storage, "told", 64, &[run(8, 8)]);
++    let stands = |layer: &MemoryLayerName| {
++        control
++            .stands(layer)
++            .expect("the test machine can do this")
++            .expect("the test machine can do this")
++    };
++    assert_eq!(stands(&name), Standing::Arriving);
+     let page = vec![1u8; PAGE as usize];
+     for (at, bytes, why) in [
+         (8 * PAGE, &page[..100], "a part of a page"),
+@@ -240,6 +247,8 @@ fn a_layer_that_is_arriving_keeps_to_what_was_told_of_it() {
+         "the pages laid first"
+     );
+ 
++    assert_eq!(stands(&name), Standing::Whole);
++
+     let late = layer(&format!("told-late-{}", std::process::id()));
+     control
+         .receive(&late, Bytes(64 * PAGE))
+@@ -273,6 +282,7 @@ fn a_layer_that_is_arriving_keeps_to_what_was_told_of_it() {
+         Err(Some(libc::EBUSY)),
+         "a layer that has pages already"
+     );
++    assert_eq!(stands(&late), Standing::Unknown);
+     drop(incoming);
+     forgotten(&control, [&name, &late]);
+ }
+diff --git a/worker/kernel/zig/Layer.zig b/worker/kernel/zig/Layer.zig
+index 5a9dc29e157a6c2ad84c5bf57803260b4db9f228..c6f0744ac637baf13615b670aebec10f503b09ca 100644
+--- a/worker/kernel/zig/Layer.zig
++++ b/worker/kernel/zig/Layer.zig
+@@ -165,7 +165,7 @@ pub fn isWhole(layer: *const Layer) bool {
+ 
+ pub fn markWhole(layer: *Layer) void {
+     @atomicStore(bool, &layer.whole, true, .release);
+-    layer.tell();
++    layer.over();
+ }
+ 
+ /// Whether a region may be made over the layer: it is whole, or the pages it
+@@ -185,7 +185,7 @@ pub fn isGivenUp(layer: *const Layer) bool {
+ /// Says that what is missing of the layer will not come.
+ pub fn giveUp(layer: *Layer) void {
+     @atomicStore(bool, &layer.given_up, true, .release);
+-    layer.tell();
++    layer.over();
+ }
+ 
+ /// Makes known the pages the layer will have, their bits in `pages`, which
+@@ -228,6 +228,11 @@ pub fn tell(layer: *Layer) void {
+     if (@atomicLoad(?*kernel.Arrivals, &layer.arrivals, .acquire)) |arrivals| kernel.arrivals.tell(arrivals);
+ }
+ 
++fn over(layer: *Layer) void {
++    layer.tell();
++    if (@atomicLoad(?*kernel.Arrivals, &layer.arrivals, .acquire)) |arrivals| kernel.arrivals.end(arrivals);
++}
++
+ /// Asks storage for the page at `index` before the others.
+ pub fn ask(layer: *Layer, index: u64) void {
+     if (@atomicLoad(?*kernel.Arrivals, &layer.arrivals, .acquire)) |arrivals| kernel.arrivals.ask(arrivals, index);
+diff --git a/worker/kernel/zig/abi.zig b/worker/kernel/zig/abi.zig
+index 4a25397b6662f460f4a031726d1b23b0fd7da4d9..d8ff3de3c771d2eacf3450cf79fd2b055bad8f7b 100644
+--- a/worker/kernel/zig/abi.zig
++++ b/worker/kernel/zig/abi.zig
+@@ -161,6 +161,22 @@ pub const GiveUp = extern struct {
+     reserved: u32,
+ };
+ 
++/// How much of a layer is here.
++pub const Standing = enum(u32) {
++    whole = 0,
++    /// Regions may run on it, and wait for what is missing.
++    arriving = 1,
++    /// Nothing says yet what is missing: no region may be made over it.
++    unknown = 2,
++    given_up = 3,
++};
++
++pub const Stands = extern struct {
++    layer: Name,
++    failure: Failure,
++    standing: Standing,
++};
++
+ pub const PutAway = extern struct {
+     into: Path,
+     keep: u64,
+@@ -248,6 +264,7 @@ pub const control = struct {
+     pub const write = readWrite(15, Write);
+     pub const regions = readWrite(16, Regions);
+     pub const give_up = readWrite(17, GiveUp);
++    pub const stands = readWrite(18, Stands);
+ };
+ 
+ pub const memory = struct {
+@@ -264,7 +281,7 @@ pub const storage = struct {
+ };
+ 
+ comptime {
+-    for (.{ Import, Create, Export, Map, Freeze, Merge, Read, Write, Written, Receive, Holds, Remove, Forget, GiveUp, PutAway, Held, Open, Runs, Take }) |T| {
++    for (.{ Import, Create, Export, Map, Freeze, Merge, Read, Write, Written, Receive, Holds, Remove, Forget, GiveUp, Stands, PutAway, Held, Open, Runs, Take }) |T| {
+         if (@sizeOf(T) >= 1 << 14) @compileError("an ioctl argument must stay under 16 KiB");
+     }
+ }
+diff --git a/worker/kernel/zig/control.zig b/worker/kernel/zig/control.zig
+index 65110e608b1ac0f36cbc2a56c80aed1cf267797c..fa38002e77148fc516ce72022bc67326390c4510 100644
+--- a/worker/kernel/zig/control.zig
++++ b/worker/kernel/zig/control.zig
+@@ -236,6 +236,12 @@ fn giveUpLayer(argument: *abi.GiveUp) c_int {
+     return done(argument);
+ }
+ 
++fn standsLayer(argument: *abi.Stands) c_int {
++    const layer = Layer.find(&argument.layer) orelse return failed(argument, .no_such_layer);
++    argument.standing = if (layer.isWhole()) .whole else if (layer.isGivenUp()) .given_up else if (layer.isExpected()) .arriving else .unknown;
++    return done(argument);
++}
++
+ /// Finds the region under the module's lock and pins it, so that it is not
+ /// removed, then reads it without that lock: the pages are copied to the
+ /// caller, which may fault on a region's mapping, and such a fault takes the
+@@ -301,6 +307,7 @@ export fn virtax_control_ioctl(command: u32, argument: [*]u8) callconv(.c) c_int
+         abi.control.put_away => putAway(@ptrCast(@alignCast(argument))),
+         abi.control.held => Away.held(@ptrCast(@alignCast(argument))),
+         abi.control.give_up => giveUpLayer(@ptrCast(@alignCast(argument))),
++        abi.control.stands => standsLayer(@ptrCast(@alignCast(argument))),
+         abi.control.merge => mergeLayers(@ptrCast(@alignCast(argument))),
+         else => -E.NOTTY,
+     };
+diff --git a/worker/kernel/zig/kernel.zig b/worker/kernel/zig/kernel.zig
+index 48a0d9dd6d72d9b606ab382577be6f4be2201e36..3c35e348cec2e9031600e1162d68f9f330315b14 100644
+--- a/worker/kernel/zig/kernel.zig
++++ b/worker/kernel/zig/kernel.zig
+@@ -195,6 +195,8 @@ pub const arrivals = struct {
+     extern fn virtax_arrivals_free(which: *Arrivals) void;
+     extern fn virtax_arrivals_seen(of: *Arrivals) u64;
+     extern fn virtax_arrivals_tell(of: *Arrivals) void;
++    extern fn virtax_arrivals_end(of: *Arrivals) void;
++    pub const end = virtax_arrivals_end;
+     extern fn virtax_arrivals_wait(of: *Arrivals, seen: u64) c_int;
+     extern fn virtax_arrivals_stalled(of: *Arrivals) bool;
+     extern fn virtax_arrivals_ask(of: *Arrivals, index: u64) void;
+diff --git a/worker/storage/src/engine/memory.rs b/worker/storage/src/engine/memory.rs
+index 5998f0aa0b44b22688c6a750e933a9f6d361230b..1a27164433c4e6e999469e59d7955e8f871168ff 100644
+--- a/worker/storage/src/engine/memory.rs
++++ b/worker/storage/src/engine/memory.rs
+@@ -1,4 +1,4 @@
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, VecDeque};
+ use std::fs;
+ use std::mem::DropGuard;
+ use std::sync::atomic::{AtomicU64, Ordering};
+@@ -22,6 +22,10 @@ use super::{EngineError, PageSink, PageSource};
+ 
+ const IN_FLIGHT: usize = 16;
+ const BRING_IN_FLIGHT: u64 = 1024;
++/// The same while machines run on the layer as it arrives: a piece asked for
++/// waits behind the reads under way, so few are, yet enough to keep the
++/// pool busy.
++const BRING_IN_FLIGHT_BEHIND: u64 = 16;
+ /// Writers handing a brought layer in to the host module: the module lays
+ /// each write's pages in one pass, and its rate grows up to eight of them.
+ const BRING_WRITERS: usize = 8;
+@@ -139,11 +143,84 @@ impl Runs {
+         parts
+     }
+ 
++    /// The piece the page at `at` is in, or None when no run has it.
++    fn piece_of(&self, at: u64) -> Option<u64> {
++        let index = self
++            .pages
++            .partition_point(|run| run.from.0 <= at)
++            .checked_sub(1)?;
++        let within = at - self.pages[index].from.0;
++        (within < self.pages[index].size.0).then(|| (self.starts[index] + within) / PIECE)
++    }
++
++    /// Whether the runs lie in the order of their places, as
++    /// [`Self::piece_of`] looks for them.
++    fn in_order(&self) -> bool {
++        self.pages
++            .windows(2)
++            .all(|two| two[0].from.0 + two[0].size.0 <= two[1].from.0)
++    }
++
+     fn piece_len(&self, piece: u64) -> u64 {
+         PIECE.min(self.total - piece * PIECE)
+     }
+ }
+ 
++/// Which pieces of a layer to bring next: those machines wait for, in the
++/// order they asked, then the rest from the first on, each once.
++struct Turns {
++    issued: Vec<bool>,
++    asked: VecDeque<u64>,
++    next: u64,
++    /// How many were brought ahead of their turn.
++    ahead: u64,
++}
++
++impl Turns {
++    fn new(pieces: u64) -> Self {
++        Self {
++            issued: vec![false; pieces as usize],
++            asked: VecDeque::new(),
++            next: 0,
++            ahead: 0,
++        }
++    }
++
++    fn ask(&mut self, piece: u64) {
++        if !self.issued[piece as usize] && !self.asked.contains(&piece) {
++            self.asked.push_back(piece);
++        }
++    }
++
++    /// The next piece, marked as taken: one asked for, or with `others` any.
++    fn take(&mut self, others: bool) -> Option<u64> {
++        while let Some(piece) = self.asked.pop_front() {
++            if !std::mem::replace(&mut self.issued[piece as usize], true) {
++                self.ahead += 1;
++                return Some(piece);
++            }
++        }
++        if !others {
++            return None;
++        }
++        while self.next < self.issued.len() as u64 {
++            let piece = self.next;
++            self.next += 1;
++            if !std::mem::replace(&mut self.issued[piece as usize], true) {
++                return Some(piece);
++            }
++        }
++        None
++    }
++}
++
++/// What a bring hears as it goes on.
++enum Word {
++    Landed(Result<(), EngineError>),
++    /// A machine waits for the page there.
++    Asked(u64),
++}
++
+ fn check_pages(layer: &MemoryLayerName, pages: &[Pages]) -> Result<(), EngineError> {
+     let mut sorted: Vec<&Pages> = pages.iter().collect();
+     sorted.sort_by_key(|run| run.from.0);
+@@ -699,14 +776,27 @@ impl Engine {
+         let stopped = || shared.is_stopped();
+         let (arrived, pending) = mpsc::channel::<(u64, Result<Vec<u8>, EngineError>)>();
+         let pending = Mutex::new(pending);
+-        let (done, finished) = mpsc::channel::<Result<(), EngineError>>();
++        let (done, finished) = mpsc::channel::<Word>();
+         let (pool, module, buffers) = (Spent::default(), Spent::default(), Spent::default());
+         let (pool, module, buffers) = (&pool, &module, &buffers);
+         // Set by the first write that fails: the other writers write
+         // nothing more, and the bring fails as soon as what was issued is in.
+         let given_up = std::sync::atomic::AtomicBool::new(false);
+         let given_up = &given_up;
+-        let failure = thread::scope(|scope| {
++        // From here on machines may run on the layer, and ask for pages. A
++        // layer whose runs were saved out of order is brought whole first.
++        let behind = runs.in_order()
++            && sink.expect(&runs.pages).map_err(|source| EngineError::Io {
++                what: format!("telling the pages of {any}"),
++                source,
++            })?;
++        let window = match behind {
++            true => BRING_IN_FLIGHT_BEHIND,
++            false => BRING_IN_FLIGHT,
++        };
++        let over = std::sync::atomic::AtomicBool::new(false);
++        let over = &over;
++        let brought = thread::scope(|scope| {
+             for _ in 0..BRING_WRITERS {
+                 let done = done.clone();
+                 let pending = &pending;
+@@ -753,19 +843,44 @@ impl Engine {
+                         if written.is_err() {
+                             given_up.store(true, std::sync::atomic::Ordering::Release);
+                         }
+-                        if done.send(written).is_err() {
++                        if done.send(Word::Landed(written)).is_err() {
+                             return;
+                         }
+                     }
+                 });
+             }
++            if behind {
++                let done = done.clone();
++                scope.spawn(move || {
++                    while !over.load(Ordering::Acquire) {
++                        match sink.wanted() {
++                            Ok(wanted) => {
++                                for at in wanted {
++                                    let _ = done.send(Word::Asked(at));
++                                }
++                            }
++                            // Then nothing is brought ahead of its turn, and
++                            // everything still comes.
++                            Err(error) => {
++                                if !over.load(Ordering::Acquire) {
++                                    tracing::warn!(%layer, %error, "what machines wait for of a layer of memory is not known: it is brought in order");
++                                }
++                                return;
++                            }
++                        }
++                    }
++                });
++            }
+             drop(done);
++            let mut turns = Turns::new(pieces);
+             let mut issued = 0u64;
+             let mut landed = 0u64;
+             let mut failure = None;
+             loop {
+-                while failure.is_none() && issued < pieces && issued - landed < BRING_IN_FLIGHT {
+-                    let piece = issued;
++                while failure.is_none() {
++                    let Some(piece) = turns.take(issued - landed < window) else {
++                        break;
++                    };
+                     let len = runs.piece_len(piece);
+                     let spans = layout.spans(header.data_at + piece * PIECE, len);
+                     if let [(ordinal, within, span)] = spans[..]
+@@ -872,11 +987,16 @@ impl Engine {
+                     break;
+                 }
+                 match finished.recv() {
+-                    Ok(Ok(())) => landed += 1,
+-                    Ok(Err(error)) => {
++                    Ok(Word::Landed(Ok(()))) => landed += 1,
++                    Ok(Word::Landed(Err(error))) => {
+                         landed += 1;
+                         failure.get_or_insert(error);
+                     }
++                    Ok(Word::Asked(at)) => {
++                        if let Some(piece) = runs.piece_of(at) {
++                            turns.ask(piece);
++                        }
++                    }
+                     Err(_) => {
+                         failure.get_or_insert(EngineError::Stopped);
+                         break;
+@@ -884,16 +1004,20 @@ impl Engine {
+                 }
+             }
+             drop(arrived);
+-            failure
++            over.store(true, Ordering::Release);
++            if let Some(failure) = failure {
++                return Err(failure);
++            }
++            // Finished here, which lets the thread that hears what is asked
++            // go at once.
++            let finishing = Instant::now();
++            sink.finish().map_err(|source| EngineError::Io {
++                what: format!("finishing layer of memory {layer}"),
++                source,
++            })?;
++            Ok((finishing.elapsed(), turns.ahead))
+         });
+-        if let Some(failure) = failure {
+-            return Err(failure);
+-        }
+-        let finishing = Instant::now();
+-        sink.finish().map_err(|source| EngineError::Io {
+-            what: format!("finishing layer of memory {layer}"),
+-            source,
+-        })?;
++        let (finishing, ahead) = brought?;
+         tracing::info!(
+             %layer,
+             bytes = runs.total,
+@@ -901,7 +1025,9 @@ impl Engine {
+             pool_wait_ms = pool.ms(BRING_WRITERS),
+             module_write_ms = module.ms(BRING_WRITERS),
+             buffers_wait_ms = buffers.ms(1),
+-            finish_ms = ms(finishing.elapsed()),
++            finish_ms = ms(finishing),
++            behind,
++            ahead,
+             from,
+             "a layer of memory was brought"
+         );
+diff --git a/worker/storage/src/engine/mod.rs b/worker/storage/src/engine/mod.rs
+index 48fba5b655042e1e3b51d80a97e48c8067fa5553..fae9f3262677365ca7e53b4c8168c3ec9056a988 100644
+--- a/worker/storage/src/engine/mod.rs
++++ b/worker/storage/src/engine/mod.rs
+@@ -176,5 +176,20 @@ pub trait PageSource {
+ 
+ pub trait PageSink: Sync {
+     fn write(&self, from: u64, data: &[u8]) -> io::Result<()>;
++
++    /// Tells the pages that will be written, before any is, so that machines
++    /// may run on the layer while it arrives; false from a sink that lets
++    /// none run before it is whole.
++    fn expect(&self, pages: &[Pages]) -> io::Result<bool> {
++        let _ = pages;
++        Ok(false)
++    }
++
++    /// Where the pages lie that machines wait for, having waited a moment for
++    /// one to be asked for; only of a sink that said true to [`Self::expect`].
++    fn wanted(&self) -> io::Result<Vec<u64>> {
++        Ok(Vec::new())
++    }
++
+     fn finish(&self) -> io::Result<()>;
+ }
+diff --git a/worker/storage/src/memory.rs b/worker/storage/src/memory.rs
+index ba47f51f999161ef4414f0fc423b8abb9c417015..0863786e6d81dc07c705ed966e3c10103a678cae 100644
+--- a/worker/storage/src/memory.rs
++++ b/worker/storage/src/memory.rs
+@@ -54,29 +54,52 @@ struct In {
+     layer: RwLock<Option<Incoming>>,
+ }
+ 
+-impl PageSink for In {
+-    fn write(&self, from: u64, data: &[u8]) -> io::Result<()> {
++/// The most pages asked for that are taken from the module at once.
++const WANTED: usize = 64;
++
++impl In {
++    fn with<T>(&self, use_it: impl FnOnce(&Incoming) -> io::Result<T>) -> io::Result<T> {
+         match self
+             .layer
+             .read()
+             .unwrap_or_else(PoisonError::into_inner)
+             .as_ref()
+         {
+-            Some(layer) => layer.write(from, data),
++            Some(layer) => use_it(layer),
+             None => Err(io::Error::other("the layer of memory is finished already")),
+         }
+     }
++}
++
++impl PageSink for In {
++    fn write(&self, from: u64, data: &[u8]) -> io::Result<()> {
++        self.with(|layer| layer.write(from, data))
++    }
++
++    fn expect(&self, pages: &[Pages]) -> io::Result<bool> {
++        match self.with(|layer| layer.expect(pages)) {
++            Ok(()) => Ok(true),
++            // A module from before it could (ENOTTY), or a layer an earlier
++            // hand-in left pages in (EBUSY): it is brought whole first.
++            Err(refused) if matches!(refused.raw_os_error(), Some(libc::ENOTTY | libc::EBUSY)) => {
++                Ok(false)
++            }
++            Err(error) => Err(error),
++        }
++    }
++
++    fn wanted(&self) -> io::Result<Vec<u64>> {
++        self.with(|layer| layer.wanted(WANTED))
++    }
+ 
+     fn finish(&self) -> io::Result<()> {
+-        let taken = self
+-            .layer
++        self.with(Incoming::complete)?;
++        // Who still asks what is wanted ends now, and lets go of the lock.
++        self.layer
+             .write()
+             .unwrap_or_else(PoisonError::into_inner)
+             .take();
+-        match taken {
+-            Some(layer) => layer.finish(),
+-            None => Err(io::Error::other("the layer of memory is finished already")),
+-        }
++        Ok(())
+     }
+ }
+ 
+diff --git a/worker/storage/tests/engine.rs b/worker/storage/tests/engine.rs
+index 18d128d18e046ec8f843395935fab739b5a76ed8..d057b4134c7a543c492145a6f5dfc2a76bf787ca 100644
+--- a/worker/storage/tests/engine.rs
++++ b/worker/storage/tests/engine.rs
+@@ -4968,6 +4968,9 @@ mod bucket_bench;
+ #[path = "engine/shared_layer.rs"]
+ mod shared_layer;
+ 
++#[path = "engine/arriving.rs"]
++mod arriving;
++
+ #[path = "engine/pin.rs"]
+ mod pin;
+ 
+diff --git a/worker/storage/tests/engine/arriving.rs b/worker/storage/tests/engine/arriving.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b8901e05a4d9a151d449b96806492da6747c84e
+--- /dev/null
++++ b/worker/storage/tests/engine/arriving.rs
+@@ -0,0 +1,223 @@
++//! A layer of memory brought while machines run on it already: what they
++//! wait for comes first, and all of it comes, each byte once.
++
++use std::collections::BTreeSet;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::{Arc, Condvar, Mutex};
++use std::time::Duration;
++
++use virtax_machine::Bytes;
++use virtax_storage::engine::{MemoryLayerName, PageSink, Pages, PoolIo};
++
++use crate::{MIB, Place, Source, pattern};
++
++/// A sink machines run on while it fills: they ask for `asks`, once, and
++/// nothing is taken in before they did.
++struct Running {
++    memory: Mutex<Vec<u8>>,
++    /// The start of every write, in the order they came.
++    written: Mutex<Vec<(u64, u64)>>,
++    told: Mutex<Vec<Pages>>,
++    asks: Mutex<Vec<u64>>,
++    asked: (Mutex<bool>, Condvar),
++    /// Whether what is asked for cannot be heard.
++    deaf: bool,
++    /// The byte whose write is refused.
++    refused: Option<u64>,
++    listened: AtomicU64,
++    finished: AtomicBool,
++}
++
++impl Running {
++    fn asking(size: u64, asks: &[u64]) -> Self {
++        Self {
++            memory: Mutex::new(vec![0; size as usize]),
++            written: Mutex::new(Vec::new()),
++            told: Mutex::new(Vec::new()),
++            asks: Mutex::new(asks.to_vec()),
++            asked: (Mutex::new(false), Condvar::new()),
++            deaf: false,
++            refused: None,
++            listened: AtomicU64::new(0),
++            finished: AtomicBool::new(false),
++        }
++    }
++
++    /// How many writes came before the one that has the byte at `at`.
++    fn place_of(&self, at: u64) -> usize {
++        self.written
++            .lock()
++            .expect("sink")
++            .iter()
++            .position(|(from, len)| (*from..from + len).contains(&at))
++            .expect("the byte was written")
++    }
++}
++
++impl PageSink for Running {
++    fn write(&self, from: u64, data: &[u8]) -> std::io::Result<()> {
++        assert!(
++            !self.told.lock().expect("sink").is_empty(),
++            "the pages are told before any is written"
++        );
++        let (asked, woken) = &self.asked;
++        let waited = woken
++            .wait_timeout_while(
++                asked.lock().expect("sink"),
++                Duration::from_secs(30),
++                |asked| !*asked,
++            )
++            .expect("sink");
++        assert!(
++            !waited.1.timed_out(),
++            "what is wanted is asked while pages come"
++        );
++        drop(waited);
++        // Long enough for what was asked to reach the bring.
++        std::thread::sleep(Duration::from_millis(10));
++        if self
++            .refused
++            .is_some_and(|refused| (from..from + data.len() as u64).contains(&refused))
++        {
++            return Err(std::io::Error::other("the module refuses the write"));
++        }
++        self.memory.lock().expect("sink")[from as usize..from as usize + data.len()]
++            .copy_from_slice(data);
++        self.written
++            .lock()
++            .expect("sink")
++            .push((from, data.len() as u64));
++        Ok(())
++    }
++
++    fn expect(&self, pages: &[Pages]) -> std::io::Result<bool> {
++        self.told.lock().expect("sink").extend_from_slice(pages);
++        Ok(true)
++    }
++
++    fn wanted(&self) -> std::io::Result<Vec<u64>> {
++        if self.listened.fetch_add(1, Ordering::SeqCst) != 0 {
++            std::thread::sleep(Duration::from_millis(5));
++        }
++        let (asked, woken) = &self.asked;
++        *asked.lock().expect("sink") = true;
++        woken.notify_all();
++        if self.deaf {
++            return Err(std::io::Error::other("nobody can be heard"));
++        }
++        Ok(std::mem::take(&mut *self.asks.lock().expect("sink")))
++    }
++
++    fn finish(&self) -> std::io::Result<()> {
++        assert!(!self.finished.swap(true, Ordering::SeqCst), "finished once");
++        Ok(())
++    }
++}
++
++fn saved(place: &Place, name: &str, pages: &[Pages], memory: &[u8]) -> MemoryLayerName {
++    let layer = MemoryLayerName::try_from(name).expect("a name");
++    let source = Source {
++        pages: pages.to_vec(),
++        memory: memory.to_vec(),
++        fail_after: None,
++        reads: AtomicU64::new(0),
++    };
++    place
++        .worker_with("worker-0", place.base() as Arc<dyn PoolIo>, 32)
++        .save_memory(&layer, &source)
++        .expect("save");
++    layer
++}
++
++fn run(from: u64, size: u64) -> Pages {
++    Pages {
++        from: Bytes(from),
++        size: Bytes(size),
++    }
++}
++
++fn whole(sink: &Running, pages: &[Pages], memory: &[u8]) {
++    assert!(
++        sink.finished.load(Ordering::SeqCst),
++        "the layer is finished"
++    );
++    let brought = sink.memory.lock().expect("sink");
++    for run in pages {
++        let (from, to) = (run.from.0 as usize, (run.from.0 + run.size.0) as usize);
++        assert!(
++            brought[from..to] == memory[from..to],
++            "the run at {from} came back whole"
++        );
++    }
++    let written = sink.written.lock().expect("sink");
++    let starts: BTreeSet<u64> = written.iter().map(|(from, _)| *from).collect();
++    assert_eq!(starts.len(), written.len(), "nothing is written twice");
++    assert_eq!(
++        written.iter().map(|(_, len)| len).sum::<u64>(),
++        pages.iter().map(|run| run.size.0).sum::<u64>(),
++        "and nothing but the pages is"
++    );
++}
++
++#[test]
++fn what_machines_wait_for_is_brought_ahead_of_the_rest_and_all_of_it_comes_once() {
++    let place = Place::small();
++    let size = 100 * MIB;
++    let memory = pattern(61, size as usize);
++    // Pieces are cut over the runs one after the other, so the second run's
++    // are not where its places would say.
++    let pages = [run(0, 3 * 4096), run(MIB + 4096, 96 * MIB)];
++    let layer = saved(&place, "point-running", &pages, &memory);
++    let (last, middle) = (97 * MIB, 70 * MIB + 12 * 4096);
++    // One in no run is left alone: the module asks for none such.
++    let sink = Running::asking(size, &[last, last + 4096, 4 * 4096, middle]);
++    place
++        .worker_with("worker-1", place.base() as Arc<dyn PoolIo>, 32)
++        .bring_memory(&layer, &sink)
++        .expect("bring");
++    assert_eq!(*sink.told.lock().expect("sink"), pages);
++    whole(&sink, &pages, &memory);
++    // At most 16 pieces were under way when they were asked for, and each of
++    // the eight writers may have taken one more by the time they landed.
++    for at in [last, middle] {
++        let place = sink.place_of(at);
++        assert!(place < 32, "the byte at {at} came after {place} writes");
++    }
++}
++
++#[test]
++fn a_layer_whose_wanted_pages_cannot_be_heard_is_brought_whole_all_the_same() {
++    let place = Place::small();
++    let size = 24 * MIB;
++    let memory = pattern(62, size as usize);
++    let pages = [run(0, size)];
++    let layer = saved(&place, "point-deaf", &pages, &memory);
++    let sink = Running {
++        deaf: true,
++        ..Running::asking(size, &[])
++    };
++    place
++        .worker_with("worker-1", place.base() as Arc<dyn PoolIo>, 32)
++        .bring_memory(&layer, &sink)
++        .expect("bring");
++    whole(&sink, &pages, &memory);
++}
++
++#[test]
++fn a_bring_machines_run_on_that_fails_ends_and_never_finishes_its_layer() {
++    let place = Place::small();
++    let size = 48 * MIB;
++    let memory = pattern(63, size as usize);
++    let layer = saved(&place, "point-refused", &[run(0, size)], &memory);
++    let sink = Running {
++        refused: Some(40 * MIB),
++        ..Running::asking(size, &[40 * MIB])
++    };
++    assert!(
++        place
++            .worker_with("worker-1", place.base() as Arc<dyn PoolIo>, 32)
++            .bring_memory(&layer, &sink)
++            .is_err()
++    );
++    assert!(!sink.finished.load(Ordering::SeqCst));
++}
