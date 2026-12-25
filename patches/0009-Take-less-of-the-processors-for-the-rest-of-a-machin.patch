@@ -1,0 +1,604 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 16:54:51 +0000
+Subject: [PATCH] Take less of the processors for the rest of a machine's
+ memory
+
+It is read straight into memory a disk can write to, not copied once more.
+It is handed in by steps of 64 KiB, since the kernel gives a machine's
+thread the processor at the end of a call and seldom within one, and on half
+of the processors at most, so that a thread that wakes finds one free.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ worker/storage/src/engine/memory.rs    | 105 ++++++++++++------
+ worker/storage/src/engine/mod.rs       |   2 +-
+ worker/storage/src/engine/pool.rs      | 145 +++++++++++++------------
+ worker/storage/src/engine/turns.rs     |  23 ++--
+ worker/storage/tests/engine/through.rs |  19 +++-
+ 5 files changed, 179 insertions(+), 115 deletions(-)
+
+diff --git a/worker/storage/src/engine/memory.rs b/worker/storage/src/engine/memory.rs
+index e29c21058d76d5238db496d8084f4c279fff0e08..01eca75e2878715765f4eafc89d3b2f67ab6383b 100644
+--- a/worker/storage/src/engine/memory.rs
++++ b/worker/storage/src/engine/memory.rs
+@@ -19,7 +19,7 @@ use super::pin::Said;
+ use super::place::{PoolPlace, Stream, flush_all};
+ use super::pool::{Aside, FilePool, PoolIo};
+ use super::store::escaped;
+-use super::turns::{Lanes, Read, STRETCH, Turn, Turns, Window};
++use super::turns::{Data, Lanes, Read, STRETCH, Turn, Turns, Window};
+ use super::{EngineError, PageSink, PageSource};
+ 
+ const IN_FLIGHT: usize = 16;
+@@ -29,7 +29,8 @@ const BRING_IN_FLIGHT: u64 = 1024;
+ const BRING_WRITERS: usize = 8;
+ /// As many hand in what machines will need soon, while machines run on the
+ /// layer as it arrives; the rest is left to writers that let machines go
+-/// first, no more of them than the host has processors.
++/// first, on half of the host's processors at most: a machine's thread that
++/// wakes finds another free, and need not wait for one of theirs.
+ const BRING_WRITERS_AHEAD: usize = 4;
+ /// As many hear what machines wait for, and each reads and hands in what it
+ /// hears of itself: every hand it went through on the way would add a wait
+@@ -816,7 +817,7 @@ impl Engine {
+         let (ahead, rest) = match behind {
+             true => (
+                 BRING_WRITERS_AHEAD.min(processors),
+-                BRING_WRITERS.min(processors),
++                BRING_WRITERS.min(processors / 2).max(1),
+             ),
+             false => (0, BRING_WRITERS),
+         };
+@@ -842,20 +843,27 @@ impl Engine {
+                     format!("its piece {piece} does not match its checksum"),
+                 ));
+             }
+-            turn.order(&runs.parts(piece * PIECE, data.len() as u64))
+-                .into_iter()
+-                .try_for_each(|(from, offset, part)| {
+-                    sink.write(from, &data[offset..offset + part])
+-                        .map_err(|source| EngineError::Io {
+-                            what: format!("handing in {part} bytes at {from} of {any}"),
+-                            source,
+-                        })
+-                })
++            // The rest in small steps: the kernel lets a machine have the
++            // processor at the end of a call, seldom within one.
++            let step = match behind && !turn.ahead {
++                true => STRETCH as usize,
++                false => PIECE as usize,
++            };
++            for (from, offset, part) in turn.order(&runs.parts(piece * PIECE, data.len() as u64)) {
++                for (nth, bytes) in data[offset..offset + part].chunks(step).enumerate() {
++                    let from = from + (nth * step) as u64;
++                    sink.write(from, bytes).map_err(|source| EngineError::Io {
++                        what: format!("handing in {} bytes at {from} of {any}", bytes.len()),
++                        source,
++                    })?;
++                }
++            }
++            Ok(())
+         };
+         // Reads and hands in, on this thread, what a machine waits for.
+         let answer = |turn: &Turn, aside: &mut Aside| {
+             let len = runs.piece_len(turn.piece);
+-            let data = aside.of(len as usize);
++            let data = aside.room(len as usize);
+             let mut offset = 0;
+             for (ordinal, within, span) in layout.spans(header.data_at + turn.piece * PIECE, len) {
+                 let place = places
+@@ -869,7 +877,11 @@ impl Engine {
+             }
+             hand_in(turn, data)
+         };
+-        let (hand_in, answer, turns) = (&hand_in, &answer, &turns);
++        // The memory pieces were read into, the last used first: this host's
++        // processors may have it at hand still.
++        let asides = Mutex::new(Vec::<Aside>::new());
++        let asides = || asides.lock().unwrap_or_else(PoisonError::into_inner);
++        let (hand_in, answer, turns, asides) = (&hand_in, &answer, &turns, &asides);
+         let brought = thread::scope(|scope| {
+             for writer in 0..ahead + rest {
+                 let done = done.clone();
+@@ -885,10 +897,18 @@ impl Engine {
+                             return;
+                         };
+                         let handing = Instant::now();
+-                        let written = data.and_then(|data| {
+-                            let handed = hand_in(&turn, &data);
+-                            shared.pieces.give(data);
+-                            handed
++                        let written = data.and_then(|data| match data {
++                            Data::Pooled(data) => {
++                                let handed = hand_in(&turn, &data);
++                                shared.pieces.give(data);
++                                handed
++                            }
++                            Data::Aside(data) => {
++                                let handed = hand_in(&turn, data.read());
++                                asides().push(data);
++                                handed
++                            }
++                            Data::Unread => answer(&turn, &mut Aside::default()),
+                         });
+                         module.since(handing);
+                         if written.is_err() {
+@@ -949,12 +969,6 @@ impl Engine {
+                 });
+             }
+             drop(done);
+-            let read = |place: &PoolPlace, within: u64, into, ahead, done| match behind {
+-                true => place
+-                    .pool
+-                    .read_behind_then(place.at + within, into, ahead, done),
+-                false => place.pool.read_into_then(place.at + within, into, done),
+-            };
+             let mut issued = 0u64;
+             let mut landed = 0u64;
+             let mut answered = 0u64;
+@@ -970,6 +984,30 @@ impl Engine {
+                     let piece = turn.piece;
+                     let len = runs.piece_len(piece);
+                     let spans = layout.spans(header.data_at + piece * PIECE, len);
++                    if behind {
++                        let lanes = Arc::clone(&lanes);
++                        // One that lies in two segments, as few do, is read by
++                        // who hands it in.
++                        if let [(ordinal, within, span)] = spans[..]
++                            && let Some(place) = places.get(&ordinal)
++                        {
++                            let into = asides().pop().unwrap_or_default();
++                            place.pool.read_behind_then(
++                                place.at + within,
++                                span as usize,
++                                into,
++                                turn.ahead,
++                                Box::new(move |read| {
++                                    let read = read.map(Data::Aside);
++                                    lanes.arrived(turn, read.map_err(EngineError::from));
++                                }),
++                            );
++                        } else {
++                            lanes.arrived(turn, Ok(Data::Unread));
++                        }
++                        issued += 1;
++                        continue;
++                    }
+                     if let [(ordinal, within, span)] = spans[..]
+                         && let Some(place) = places.get(&ordinal)
+                     {
+@@ -981,16 +1019,17 @@ impl Engine {
+                             break;
+                         };
+                         let (lanes, shared) = (Arc::clone(&lanes), Arc::clone(shared));
+-                        read(
+-                            place,
+-                            within,
++                        place.pool.read_into_then(
++                            place.at + within,
+                             into,
+-                            turn.ahead,
+                             Box::new(move |read| {
+                                 if read.is_err() {
+                                     shared.pieces.lost();
+                                 }
+-                                lanes.arrived(turn, read.map_err(EngineError::from));
++                                lanes.arrived(
++                                    turn,
++                                    read.map(Data::Pooled).map_err(EngineError::from),
++                                );
+                             }),
+                         );
+                         issued += 1;
+@@ -1033,11 +1072,9 @@ impl Engine {
+                             continue;
+                         };
+                         let shared = Arc::clone(shared);
+-                        read(
+-                            &place,
+-                            within,
++                        place.pool.read_into_then(
++                            place.at + within,
+                             into,
+-                            turn.ahead,
+                             Box::new(move |read| {
+                                 let mut held =
+                                     gathering.lock().unwrap_or_else(PoisonError::into_inner);
+@@ -1067,7 +1104,7 @@ impl Engine {
+                                     }
+                                 };
+                                 drop(held);
+-                                lanes.arrived(turn, outcome);
++                                lanes.arrived(turn, outcome.map(Data::Pooled));
+                             }),
+                         );
+                         offset += span as usize;
+diff --git a/worker/storage/src/engine/mod.rs b/worker/storage/src/engine/mod.rs
+index 97458feb81b960aad5b2e0f5205c66e476e5e998..9451ba640ad2832fb4dd591838dd2aa2714b3077 100644
+--- a/worker/storage/src/engine/mod.rs
++++ b/worker/storage/src/engine/mod.rs
+@@ -43,7 +43,7 @@ pub use layer::NewestCheckpoint;
+ pub use layer::Twice;
+ pub use layer::{KEPT_FOR_FOLLOWER_MOST, LOG_BOUND_PERCENT, LogStats};
+ pub use place::{Readability, readability};
+-pub use pool::{FilePool, LetGo, PoolFailure, PoolIo, ReadDone, WriteDone};
++pub use pool::{Aside, AsideDone, FilePool, LetGo, PoolFailure, PoolIo, ReadDone, WriteDone};
+ pub use room::RoomKept;
+ pub use virtax_host_module::Pages;
+ 
+diff --git a/worker/storage/src/engine/pool.rs b/worker/storage/src/engine/pool.rs
+index 6b62d0674a252baf86259a909055f9a8db5a9b00..ef95fb626360439ae3a9d57699238f0c5dfcc498 100644
+--- a/worker/storage/src/engine/pool.rs
++++ b/worker/storage/src/engine/pool.rs
+@@ -25,8 +25,38 @@ pub enum LetGo {
+ }
+ 
+ pub type ReadDone = Box<dyn FnOnce(Result<Vec<u8>, PoolFailure>) + Send>;
++pub type AsideDone = Box<dyn FnOnce(Result<Aside, PoolFailure>) + Send>;
+ pub type WriteDone = Box<dyn FnOnce(Result<(), PoolFailure>) + Send>;
+ 
++/// Memory to read a piece into, kept from one read to the next. It starts at a
++/// page, so that a disk can write to it without going through this host's
++/// cache.
++#[derive(Default)]
++pub struct Aside {
++    held: Vec<u8>,
++    from: usize,
++    len: usize,
++}
++
++impl Aside {
++    const PAGE: usize = 4096;
++
++    /// `len` bytes of it, to read into; what they hold is of no meaning.
++    pub fn room(&mut self, len: usize) -> &mut [u8] {
++        if self.held.len() < len + Self::PAGE {
++            self.held = vec![0; len + Self::PAGE];
++        }
++        self.from = self.held.as_ptr().align_offset(Self::PAGE);
++        self.len = len;
++        &mut self.held[self.from..][..len]
++    }
++
++    /// What was read into the room made last.
++    pub fn read(&self) -> &[u8] {
++        &self.held[self.from..][..self.len]
++    }
++}
++
+ pub trait PoolIo: Send + Sync {
+     fn size(&self) -> u64;
+     /// Asks the volume for its size again, as when it was made larger while in
+@@ -161,14 +191,19 @@ pub trait PoolIo: Send + Sync {
+         self.read_then(at, into.len(), done);
+     }
+ 
+-    /// As [`PoolIo::read_into_then`], for memory of machines that run while
++    /// As [`PoolIo::read_into_then`] of `len` bytes, for memory of machines that run while
+     /// it comes: `ahead` when one will need it soon, and
+     /// otherwise behind everything someone waits on. As with
+     /// [`PoolIo::read_wanted`], it need not be kept in this host's cache.
+-    fn read_behind_then(&self, at: u64, into: Vec<u8>, ahead: bool, done: ReadDone) {
++    fn read_behind_then(&self, at: u64, len: usize, into: Aside, ahead: bool, done: AsideDone) {
++        let mut held = into.held;
++        held.resize(len, 0);
++        let done: ReadDone = Box::new(move |read| {
++            done(read.map(|held| Aside { held, from: 0, len }));
++        });
+         match ahead {
+-            true => self.read_into_then(at, into, done),
+-            false => virtax_pool::in_background(|| self.read_into_then(at, into, done)),
++            true => self.read_into_then(at, held, done),
++            false => virtax_pool::in_background(|| self.read_into_then(at, held, done)),
+         }
+     }
+ 
+@@ -178,24 +213,6 @@ pub trait PoolIo: Send + Sync {
+     }
+ }
+ 
+-/// Where a thread reads past the host's cache: memory a disk can write to at
+-/// once, which starts at a page. It is kept from one read to the next.
+-#[derive(Default)]
+-pub(super) struct Aside(Vec<u8>);
+-
+-impl Aside {
+-    const PAGE: usize = 4096;
+-
+-    /// `len` bytes of it, which hold whatever was read last.
+-    pub(super) fn of(&mut self, len: usize) -> &mut [u8] {
+-        if self.0.len() < len + Self::PAGE {
+-            self.0 = vec![0; len + Self::PAGE];
+-        }
+-        let from = self.0.as_ptr().align_offset(Self::PAGE);
+-        &mut self.0[from..from + len]
+-    }
+-}
+-
+ /// `file` opened once more, to read past the host's cache.
+ fn past(file: &File) -> Option<File> {
+     OpenOptions::new()
+@@ -212,10 +229,15 @@ enum Command {
+     Read {
+         at: u64,
+         into: Vec<u8>,
+-        /// Whether past the host's cache, if it can be.
+-        past: bool,
+         done: ReadDone,
+     },
++    /// Past the host's cache, if it can be.
++    ReadPast {
++        at: u64,
++        len: usize,
++        into: Aside,
++        done: AsideDone,
++    },
+     Write {
+         at: u64,
+         data: Bytes,
+@@ -275,28 +297,20 @@ impl FileShared {
+             .map_err(|error| PoolFailure(error.to_string()))
+     }
+ 
+-    /// As [`FileShared::read`], past the host's cache, by way of `aside`
+-    /// unless `into` starts at a page: a read through the cache takes a page
+-    /// of memory for each page read, which costs the processors more than
+-    /// reading and copying do. What cannot be read so, or fails, is read as
+-    /// ever.
+-    fn read_past(&self, at: u64, into: &mut [u8], aside: &mut Aside) -> Result<(), PoolFailure> {
++    /// As [`FileShared::read`], past the host's cache if `into` starts at a
++    /// page: a read through the cache takes a page of memory for each page
++    /// read, which costs the processors more than reading and copying do.
++    /// What cannot be read so, or fails, is read as ever.
++    fn read_past(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+         self.check(at, into.len() as u64)?;
+         self.count()?;
+         self.read_bytes
+             .fetch_add(into.len() as u64, Ordering::Relaxed);
+-        if let Some(past) = &self.past {
+-            if into.as_ptr().addr().is_multiple_of(Aside::PAGE) {
+-                if past.read_exact_at(into, at).is_ok() {
+-                    return Ok(());
+-                }
+-            } else {
+-                let place = aside.of(into.len());
+-                if past.read_exact_at(place, at).is_ok() {
+-                    into.copy_from_slice(place);
+-                    return Ok(());
+-                }
+-            }
++        if let Some(past) = &self.past
++            && into.as_ptr().addr().is_multiple_of(Aside::PAGE)
++            && past.read_exact_at(into, at).is_ok()
++        {
++            return Ok(());
+         }
+         self.file
+             .read_exact_at(into, at)
+@@ -395,21 +409,20 @@ impl FilePool {
+             let queue = Arc::clone(&queue);
+             let weak = Arc::downgrade(&shared);
+             thread::spawn(move || {
+-                let mut aside = Aside::default();
+                 loop {
+                     let Some(command) = queue.take() else { return };
+                     let Some(shared) = weak.upgrade() else { return };
+                     match command {
+-                        Command::Read {
++                        Command::Read { at, mut into, done } => {
++                            done(shared.read(at, &mut into).map(|()| into))
++                        }
++                        Command::ReadPast {
+                             at,
++                            len,
+                             mut into,
+-                            past,
+                             done,
+                         } => {
+-                            let read = match past {
+-                                true => shared.read_past(at, &mut into, &mut aside),
+-                                false => shared.read(at, &mut into),
+-                            };
++                            let read = shared.read_past(at, into.room(len));
+                             done(read.map(|()| into));
+                         }
+                         Command::Write { at, data, done } => {
+@@ -453,6 +466,7 @@ impl FilePool {
+             let failure = PoolFailure("the file pool has stopped".to_owned());
+             match command {
+                 Command::Read { done, .. } => done(Err(failure)),
++                Command::ReadPast { done, .. } => done(Err(failure)),
+                 Command::Write { done, .. } => done(Err(failure)),
+             }
+         }
+@@ -491,7 +505,7 @@ impl PoolIo for FilePool {
+     }
+ 
+     fn read_wanted(&self, at: u64, into: &mut [u8]) -> Result<(), PoolFailure> {
+-        self.shared.read_past(at, into, &mut Aside::default())
++        self.shared.read_past(at, into)
+     }
+ 
+     fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+@@ -521,7 +535,6 @@ impl PoolIo for FilePool {
+         self.send(Command::Read {
+             at,
+             into: vec![0; len],
+-            past: false,
+             done,
+         });
+     }
+@@ -535,19 +548,14 @@ impl PoolIo for FilePool {
+     }
+ 
+     fn read_into_then(&self, at: u64, into: Vec<u8>, done: ReadDone) {
+-        self.send(Command::Read {
+-            at,
+-            into,
+-            past: false,
+-            done,
+-        });
++        self.send(Command::Read { at, into, done });
+     }
+ 
+-    fn read_behind_then(&self, at: u64, into: Vec<u8>, ahead: bool, done: ReadDone) {
+-        let command = Command::Read {
++    fn read_behind_then(&self, at: u64, len: usize, into: Aside, ahead: bool, done: AsideDone) {
++        let command = Command::ReadPast {
+             at,
++            len,
+             into,
+-            past: true,
+             done,
+         };
+         match ahead {
+@@ -778,7 +786,8 @@ mod tests {
+             let (done, came) = mpsc::channel();
+             pool.read_behind_then(
+                 at as u64,
+-                vec![7; len],
++                len,
++                Aside::default(),
+                 ahead,
+                 Box::new(move |read| done.send(read).expect("heard")),
+             );
+@@ -792,12 +801,12 @@ mod tests {
+         ] {
+             for ahead in [true, false] {
+                 let read = read(at, len, ahead).expect("read");
+-                assert!(read == bytes[at..at + len], "{len} bytes at {at}");
++                assert!(read.read() == &bytes[at..at + len], "{len} bytes at {at}");
+             }
+         }
+         let mut aside = Aside::default();
+         for from in [0, 16] {
+-            let into = &mut aside.of((1 << 20) + 16)[from..][..1 << 20];
++            let into = &mut aside.room((1 << 20) + 16)[from..][..1 << 20];
+             pool.read_wanted(512, into).expect("read");
+             assert!(into == &bytes[512..][..1 << 20], "into memory at {from}");
+         }
+@@ -808,12 +817,14 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn memory_read_aside_starts_at_a_page() {
++    fn memory_to_read_into_starts_at_a_page() {
+         let mut aside = Aside::default();
+         for len in [512, 1 << 20, 4096] {
+-            let place = aside.of(len);
+-            assert_eq!(place.len(), len);
+-            assert_eq!(place.as_ptr() as usize % Aside::PAGE, 0);
++            let room = aside.room(len);
++            assert_eq!(room.len(), len);
++            assert_eq!(room.as_ptr() as usize % Aside::PAGE, 0);
++            room.fill(len as u8 | 1);
++            assert_eq!(aside.read(), vec![len as u8 | 1; len]);
+         }
+     }
+ }
+diff --git a/worker/storage/src/engine/turns.rs b/worker/storage/src/engine/turns.rs
+index 86500e23f3ac18fe1647367f34cb6f36fedd897d..a379f4125fcbb79a6f32204cb372aeaadcb65050 100644
+--- a/worker/storage/src/engine/turns.rs
++++ b/worker/storage/src/engine/turns.rs
+@@ -11,6 +11,7 @@ use std::sync::{Condvar, Mutex, PoisonError};
+ 
+ use super::EngineError;
+ use super::format::PIECE;
++use super::pool::Aside;
+ 
+ /// The host module's stretch, by which it says what a machine used first.
+ pub(super) const STRETCH: u64 = virtax_host_module::STRETCH;
+@@ -216,7 +217,15 @@ impl Turns {
+ /// A piece as it was read, for a thread that hands it in.
+ pub(super) struct Read {
+     pub turn: Turn,
+-    pub data: Result<Vec<u8>, EngineError>,
++    pub data: Result<Data, EngineError>,
++}
++
++pub(super) enum Data {
++    /// In one of the engine's own buffers.
++    Pooled(Vec<u8>),
++    Aside(Aside),
++    /// Not read yet: whoever hands it in reads it first.
++    Unread,
+ }
+ 
+ #[derive(Default)]
+@@ -244,7 +253,7 @@ impl Lanes {
+         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+     }
+ 
+-    pub fn arrived(&self, turn: Turn, data: Result<Vec<u8>, EngineError>) {
++    pub fn arrived(&self, turn: Turn, data: Result<Data, EngineError>) {
+         let mut read = Read { turn, data };
+         let mut waiting = self.waiting();
+         let hurried = waiting
+@@ -532,17 +541,17 @@ mod tests {
+             ..Turn::default()
+         };
+         for piece in 0..3 {
+-            lanes.arrived(rest(piece), Ok(Vec::new()));
++            lanes.arrived(rest(piece), Ok(Data::Unread));
+         }
+-        lanes.arrived(soon(5, 0), Ok(Vec::new()));
+-        lanes.arrived(soon(6, 1), Ok(Vec::new()));
++        lanes.arrived(soon(5, 0), Ok(Data::Unread));
++        lanes.arrived(soon(6, 1), Ok(Data::Unread));
+         lanes.hurry(1, stretch(1, 7));
+         lanes.hurry(1, stretch(1, 8));
+         lanes.hurry(6, stretch(6, 1));
+         // Not read yet; what comes first of it is not what is waited for.
+         lanes.hurry(7, stretch(7, 2));
+-        lanes.arrived(soon(7, 0), Ok(Vec::new()));
+-        lanes.arrived(rest(7), Ok(Vec::new()));
++        lanes.arrived(soon(7, 0), Ok(Data::Unread));
++        lanes.arrived(rest(7), Ok(Data::Unread));
+         let mut taken = Vec::new();
+         lanes.close();
+         while let Some(read) = lanes.take(true) {
+diff --git a/worker/storage/tests/engine/through.rs b/worker/storage/tests/engine/through.rs
+index a4870e61ff36028e08dfb94d8a83389a208d3bdf..b14ccb712740e58f04f776241c3140cfb27dc086 100644
+--- a/worker/storage/tests/engine/through.rs
++++ b/worker/storage/tests/engine/through.rs
+@@ -10,7 +10,7 @@
+ //! one changes the other.
+ 
+ use super::*;
+-use virtax_storage::engine::LetGo;
++use virtax_storage::engine::{Aside, AsideDone, LetGo};
+ 
+ pub trait Through: Send + Sync {
+     /// The pool volume every call not overridden goes to.
+@@ -127,9 +127,16 @@ pub trait Through: Send + Sync {
+         Through::read_then(self, at, into.len(), done);
+     }
+ 
+-    /// As the pool's trait has it: by this wrapper's own `read_into_then`.
+-    fn read_behind_then(&self, at: u64, into: Vec<u8>, _ahead: bool, done: ReadDone) {
+-        Through::read_into_then(self, at, into, done);
++    /// By this wrapper's own `read_into_then`, as the pool's trait has it.
++    fn read_behind_then(&self, at: u64, len: usize, _: Aside, _ahead: bool, done: AsideDone) {
++        let copied = move |read: Result<Vec<u8>, PoolFailure>| {
++            done(read.map(|read| {
++                let mut into = Aside::default();
++                into.room(len).copy_from_slice(&read);
++                into
++            }));
++        };
++        Through::read_into_then(self, at, vec![0; len], Box::new(copied));
+     }
+ 
+     /// As the pool's trait has it: by this wrapper's own `write_then`.
+@@ -251,8 +258,8 @@ macro_rules! through {
+                 crate::through::Through::read_into_then(self, at, into, done);
+             }
+ 
+-            fn read_behind_then(&self, at: u64, into: Vec<u8>, ahead: bool, done: virtax_storage::engine::ReadDone) {
+-                crate::through::Through::read_behind_then(self, at, into, ahead, done);
++            fn read_behind_then(&self, at: u64, len: usize, into: virtax_storage::engine::Aside, ahead: bool, done: virtax_storage::engine::AsideDone) {
++                crate::through::Through::read_behind_then(self, at, len, into, ahead, done);
+             }
+ 
+             fn write_bytes_then(&self, at: u64, data: bytes::Bytes, done: virtax_storage::engine::WriteDone) {
