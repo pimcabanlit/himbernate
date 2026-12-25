@@ -84,6 +84,12 @@ class Node:
                 "\n".join(f"item {n}" for n in ns))
 
 
+def ticks():
+    """What the server's processors did since it started: how much was taken from it by its host, and all."""
+    said = [int(n) for n in open("/proc/stat").readline().split()[1:9]]
+    return said[7], sum(said)
+
+
 def measure(name, program):
     it = program.make()
     answers(it, *program.ask(1))
@@ -104,9 +110,12 @@ def measure(name, program):
         forget_files()
         command, right = program.ask(random.randrange(program.many))
         script, all_right = program.batch([random.randrange(program.many) for _ in range(100)])
+        stolen, all_ticks = ticks()
         woke = wake(it, command, right, then=(("sh", "-c", script), all_right))
+        stolen, all_ticks = ticks()[0] - stolen, ticks()[1] - all_ticks
         row = {"way": label, "program": name, "wake": at + 1, "sleep": slept, **{
-            key: woke[key] for key in ("running", "answered", "hundred", "whole", "MiB", "early")}}
+            key: woke[key] for key in ("running", "answered", "hundred", "whole", "MiB", "early")},
+               "stolen": f"{100 * stolen / all_ticks:.0f}%"}
         rows.append(row)
         print(json.dumps({key: rounded(value) for key, value in row.items()}), flush=True)
     remove(it)
