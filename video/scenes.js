@@ -64,7 +64,7 @@ scene(30, [
   [19, 'If it <b class="bad">touches a page that is not here</b>, the kernel module holds it there, and storage brings that page next.'],
   [25, 'The rest comes behind it, and steps aside when the machine wants a processor.'],
 ], (section) => {
-  section.innerHTML = `<h2>One wake, at half its speed <span class="soft" style="font-size:30px;font-weight:400;letter-spacing:0">Redis, storage at 200 MB a second. The times are measured, the squares are a sketch.</span></h2><div class="two" style="gap:60px">
+  section.innerHTML = `<h2>One wake, at half its speed <span class="soft" style="font-size:30px;font-weight:400;letter-spacing:0">Redis on a pool of 200 MB a second. Measured times, sketched squares.</span></h2><div class="two" style="gap:60px">
     ${['released', 'ours'].map((way) => `<div class="panel"><header><span class="${way === 'ours' ? 'ours' : 'theirs'}">${way === 'ours' ? 'Himbernate' : 'virtax 0.1.21'}</span>
     <span id="state-${way}"></span></header><canvas id="grid-${way}" width="800" height="560"></canvas>
     <p class="legend" style="margin-top:18px;font-size:26px;white-space:nowrap"><i style="background:#4d6fa3"></i>here${way === 'ours' ? ' <i style="background:#ffb454"></i>used first last time <i style="background:#f07178"></i>waited for' : ''}
