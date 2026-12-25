@@ -1,0 +1,19 @@
+#!/bin/bash
+# Real programs on virtax as released, on our build without learning, and on our build, taking turns, since the
+# server's own speed changes from hour to hour. Run on the server as root, with vx set up and no machine running:
+#
+#   test/wake/compare BUILD PROGRAM [rounds] [wakes]     a program of programs.py, a directory from scripts/pack
+#
+# The lines it prints are what test/wake/summary.py reads.
+set -euo pipefail
+build=${1:?which build?} program=${2:?which program?} rounds=${3:-2} wakes=${4:-6}
+cd "$(dirname "$0")/../.."
+ways=(released early learning)
+for ((round = 0; round < rounds; round++)); do
+    for turn in 0 1 2; do
+        way=${ways[(round + turn) % 3]}
+        server/way "$way" "$build"
+        python3 test/wake/programs.py "$way" "$wakes" "$program"
+        server/tidy
+    done
+done
