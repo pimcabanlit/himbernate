@@ -1,0 +1,655 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 15:30:54 +0000
+Subject: [PATCH] Step back for machines while the rest of their memory comes
+
+A priority counts only within a control group, and the storage server and
+the machines are in groups of their own: loading the rest took half of the
+host's processors from the machines it was for. The threads that hand it in
+now look at how long they stood in line for a processor, and stay away for a
+multiple of it. The memory is read past the host's cache, which cost more
+than the reading, and only the first 64 MiB of what a machine used last time
+is brought at its own expense.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ worker/storage/src/engine/memory.rs    |  41 +++++--
+ worker/storage/src/engine/mod.rs       |   1 +
+ worker/storage/src/engine/pace.rs      | 144 +++++++++++++++++++++++
+ worker/storage/src/engine/pool.rs      | 156 ++++++++++++++++++++++++-
+ worker/storage/src/engine/turns.rs     |  42 +++++--
+ worker/storage/tests/engine/through.rs |   9 ++
+ 6 files changed, 368 insertions(+), 25 deletions(-)
+ create mode 100644 worker/storage/src/engine/pace.rs
+
+diff --git a/worker/storage/src/engine/memory.rs b/worker/storage/src/engine/memory.rs
+index 5b964558a91fa6d4baf7f29915e9ad9e78b0c5b7..4fb26eb8c47488fa4fcab45e15a9555532d28e37 100644
+--- a/worker/storage/src/engine/memory.rs
++++ b/worker/storage/src/engine/memory.rs
+@@ -14,11 +14,12 @@ use super::format::{
+     BLOCK, BLOCK_U64, MemoryHeader, MemoryIndex, PIECE, Saving, SavingPlace, SegmentKind, data_crc,
+     tag,
+ };
++use super::pace::Pace;
+ use super::pin::Said;
+ use super::place::{PoolPlace, Stream, flush_all};
+ use super::pool::{FilePool, PoolIo};
+ use super::store::escaped;
+-use super::turns::{Lanes, Read, STRETCH, Turns, yield_to_machines};
++use super::turns::{Lanes, Read, STRETCH, Turns};
+ use super::{EngineError, PageSink, PageSource};
+ 
+ const IN_FLIGHT: usize = 16;
+@@ -41,7 +42,11 @@ struct Spent(AtomicU64);
+ 
+ impl Spent {
+     fn since(&self, at: Instant) {
+-        let nanos = u64::try_from(at.elapsed().as_nanos()).unwrap_or(u64::MAX);
++        self.add(at.elapsed());
++    }
++
++    fn add(&self, spent: Duration) {
++        let nanos = u64::try_from(spent.as_nanos()).unwrap_or(u64::MAX);
+         self.0.fetch_add(nanos, Ordering::Relaxed);
+     }
+ 
+@@ -792,6 +797,8 @@ impl Engine {
+         let (done, finished) = mpsc::channel::<Word>();
+         let (pool, module, buffers) = (Spent::default(), Spent::default(), Spent::default());
+         let (pool, module, buffers) = (&pool, &module, &buffers);
++        let yielded = Spent::default();
++        let yielded = &yielded;
+         // Set by the first write that fails: the other writers write
+         // nothing more, and the bring fails as soon as what was issued is in.
+         let given_up = std::sync::atomic::AtomicBool::new(false);
+@@ -825,9 +832,7 @@ impl Engine {
+                 let lanes = &lanes;
+                 scope.spawn(move || {
+                     let ahead = writer < ahead;
+-                    if behind && !ahead {
+-                        yield_to_machines();
+-                    }
++                    let mut pace = (behind && !ahead).then(Pace::of_this_thread);
+                     loop {
+                         let waited = Instant::now();
+                         let next = lanes.take(ahead);
+@@ -871,6 +876,13 @@ impl Engine {
+                         if done.send(Word::Landed(written)).is_err() {
+                             return;
+                         }
++                        if let Some(pace) = &mut pace {
++                            let away = pace.away();
++                            if !away.is_zero() && !given_up.load(Ordering::Acquire) {
++                                thread::sleep(away);
++                                yielded.add(away);
++                            }
++                        }
+                     }
+                 });
+             }
+@@ -903,6 +915,12 @@ impl Engine {
+             };
+             let learned = first.len();
+             let mut turns = Turns::new(runs.total, first);
++            let read = |place: &PoolPlace, within: u64, into, ahead, done| match behind {
++                true => place
++                    .pool
++                    .read_behind_then(place.at + within, into, ahead, done),
++                false => place.pool.read_into_then(place.at + within, into, done),
++            };
+             let mut issued = 0u64;
+             let mut landed = 0u64;
+             let mut failure = None;
+@@ -925,9 +943,11 @@ impl Engine {
+                             break;
+                         };
+                         let (lanes, shared) = (Arc::clone(&lanes), Arc::clone(shared));
+-                        place.pool.read_into_then(
+-                            place.at + within,
++                        read(
++                            place,
++                            within,
+                             into,
++                            turn.ahead,
+                             Box::new(move |read| {
+                                 if read.is_err() {
+                                     shared.pieces.lost();
+@@ -975,9 +995,11 @@ impl Engine {
+                             continue;
+                         };
+                         let shared = Arc::clone(shared);
+-                        place.pool.read_into_then(
+-                            place.at + within,
++                        read(
++                            &place,
++                            within,
+                             into,
++                            turn.ahead,
+                             Box::new(move |read| {
+                                 let mut held =
+                                     gathering.lock().unwrap_or_else(PoisonError::into_inner);
+@@ -1060,6 +1082,7 @@ impl Engine {
+             module_write_ms = module.ms(ahead + rest),
+             buffers_wait_ms = buffers.ms(1),
+             finish_ms = ms(finishing),
++            yielded_ms = yielded.ms(rest),
+             behind,
+             learned,
+             asked,
+diff --git a/worker/storage/src/engine/mod.rs b/worker/storage/src/engine/mod.rs
+index 0b7ebd8ce1b286e24e5e453084b694d9ebe2cefa..97458feb81b960aad5b2e0f5205c66e476e5e998 100644
+--- a/worker/storage/src/engine/mod.rs
++++ b/worker/storage/src/engine/mod.rs
+@@ -10,6 +10,7 @@ pub use format::{BLOCK, SegmentHeader, SegmentKind};
+ mod import;
+ mod layer;
+ mod memory;
++mod pace;
+ mod pieces;
+ mod pin;
+ mod place;
+diff --git a/worker/storage/src/engine/pace.rs b/worker/storage/src/engine/pace.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a837082107799a7688251ae06607af8a150a90a
+--- /dev/null
++++ b/worker/storage/src/engine/pace.rs
+@@ -0,0 +1,144 @@
++//! How the threads that bring the rest of a machine's memory leave the
++//! host's processors to machines that run already.
++//!
++//! A lower priority alone does not: the storage server and the machines are
++//! in control groups of their own, and a priority counts only within one. So
++//! each thread looks at how long it stood in line for a processor while it
++//! handed in a piece. If it did, someone else wanted that processor, and it
++//! stays away for a multiple of that time; where processors are free it never
++//! does.
++
++use std::fs::File;
++use std::os::unix::fs::FileExt;
++use std::time::Duration;
++
++/// How many times as long as it stood in line a thread stays away: it takes
++/// about a tenth of a processor others want all of.
++const AWAY: u32 = 8;
++/// The longest it stays away after one piece, so that the rest of the memory
++/// comes in bounded time on a host that is always busy.
++const LONGEST: Duration = Duration::from_millis(10);
++/// Less than this in line is no sign of anyone: a thread woken up is in line
++/// for a moment on a free processor too.
++const NOTHING: Duration = Duration::from_micros(100);
++
++pub(super) struct Pace {
++    /// The kernel's count of how long this thread ran, stood in line and how
++    /// often, in nanoseconds; none on a kernel that does not count.
++    counts: Option<File>,
++    before: Duration,
++}
++
++impl Pace {
++    /// Of the calling thread, which from now on gives way to others.
++    pub fn of_this_thread() -> Self {
++        give_way();
++        let counts = File::open("/proc/thread-self/schedstat")
++            .inspect_err(|error| {
++                tracing::debug!(%error, "how long this thread waits for a processor is not known");
++            })
++            .ok();
++        let mut pace = Self {
++            counts,
++            before: Duration::ZERO,
++        };
++        pace.before = pace.in_line().unwrap_or_default();
++        pace
++    }
++
++    fn in_line(&self) -> Option<Duration> {
++        let mut text = [0; 96];
++        let len = self.counts.as_ref()?.read_at(&mut text, 0).ok()?;
++        parsed(text.get(..len)?)
++    }
++
++    /// How long to stay away, after a piece.
++    pub fn away(&mut self) -> Duration {
++        let Some(now) = self.in_line() else {
++            return Duration::ZERO;
++        };
++        let stood = now.saturating_sub(self.before);
++        self.before = now;
++        away_for(stood)
++    }
++}
++
++fn parsed(counts: &[u8]) -> Option<Duration> {
++    let counts = std::str::from_utf8(counts).ok()?;
++    let nanos = counts.split_ascii_whitespace().nth(1)?.parse().ok()?;
++    Some(Duration::from_nanos(nanos))
++}
++
++fn away_for(stood: Duration) -> Duration {
++    match stood < NOTHING {
++        true => Duration::ZERO,
++        false => (stood * AWAY).min(LONGEST),
++    }
++}
++
++/// The calling thread goes after the storage server's other threads, and is
++/// taken off its processor soon after someone else wants it: it would
++/// otherwise keep it for the kernel's slice, over a millisecond, each time a
++/// machine's thread is woken by the page it waited for.
++fn give_way() {
++    const NICE: i32 = 10;
++    /// The least the kernel takes.
++    const SLICE: u64 = 100_000;
++    // SAFETY: plain numbers, all of which may be zero.
++    let mut attributes: libc::sched_attr = unsafe { std::mem::zeroed() };
++    attributes.size = size_of::<libc::sched_attr>() as u32;
++    attributes.sched_policy = libc::SCHED_OTHER as u32;
++    attributes.sched_nice = NICE;
++    attributes.sched_runtime = SLICE;
++    // SAFETY: the kernel reads as many bytes as `size` says, all of them
++    // `attributes`'s; 0 is the calling thread alone.
++    let set = unsafe {
++        libc::syscall(
++            libc::SYS_sched_setattr,
++            0,
++            std::ptr::from_ref(&attributes),
++            0,
++        )
++    };
++    if set != 0 {
++        tracing::debug!(error = %std::io::Error::last_os_error(), "memory is brought at the priority of others");
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_thread_stays_away_only_once_it_stood_in_line_and_never_for_long() {
++        assert_eq!(away_for(Duration::ZERO), Duration::ZERO);
++        assert_eq!(away_for(Duration::from_micros(99)), Duration::ZERO);
++        assert_eq!(
++            away_for(Duration::from_micros(500)),
++            Duration::from_millis(4)
++        );
++        assert_eq!(away_for(Duration::from_secs(9)), LONGEST);
++    }
++
++    #[test]
++    fn the_kernels_counts_are_read() {
++        assert_eq!(
++            parsed(b"5000 1234567 8\n"),
++            Some(Duration::from_nanos(1_234_567))
++        );
++        assert_eq!(parsed(b"0\n"), None);
++        assert_eq!(parsed(b""), None);
++        std::thread::spawn(|| {
++            let mut pace = Pace::of_this_thread();
++            // SAFETY: getpriority takes numbers; 0 is this thread.
++            let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
++            assert_eq!(nice, 10);
++            if pace.counts.is_some() {
++                assert!(pace.in_line().is_some(), "the counts are understood");
++            }
++            assert!(pace.away() <= LONGEST);
++        })
++        .join()
++        .expect("the thread");
++    }
++}
+diff --git a/worker/storage/src/engine/pool.rs b/worker/storage/src/engine/pool.rs
+index 4c430d0d6600e4d000ff7987db37eae4891d8ed2..b4f5ce436680495c559b15f9aa6ab75c45d09166 100644
+--- a/worker/storage/src/engine/pool.rs
++++ b/worker/storage/src/engine/pool.rs
+@@ -1,5 +1,6 @@
+ use std::fs::{File, OpenOptions};
+-use std::os::unix::fs::FileExt;
++use std::os::fd::AsRawFd;
++use std::os::unix::fs::{FileExt, OpenOptionsExt};
+ use std::path::Path;
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{Arc, Condvar, Mutex};
+@@ -154,16 +155,58 @@ pub trait PoolIo: Send + Sync {
+         self.read_then(at, into.len(), done);
+     }
+ 
++    /// As [`PoolIo::read_into_then`], for memory of machines that run while
++    /// it comes: `ahead` when one waits for it or will need it soon, and
++    /// otherwise behind everything someone waits on. A pool that would keep
++    /// what it reads in this host's cache need not: the machine has it then.
++    fn read_behind_then(&self, at: u64, into: Vec<u8>, ahead: bool, done: ReadDone) {
++        match ahead {
++            true => self.read_into_then(at, into, done),
++            false => virtax_pool::in_background(|| self.read_into_then(at, into, done)),
++        }
++    }
++
+     /// Writes `data` at `at`, holding a share of it only until the write is done.
+     fn write_bytes_then(&self, at: u64, data: Bytes, done: WriteDone) {
+         self.write_then(at, Arc::from(&data[..]), done);
+     }
+ }
+ 
++/// Where a thread reads past the host's cache: memory a disk can write to at
++/// once, which starts at a page. It is kept from one read to the next.
++#[derive(Default)]
++struct Aside(Vec<u8>);
++
++impl Aside {
++    const PAGE: usize = 4096;
++
++    fn of(&mut self, len: usize) -> &mut [u8] {
++        if self.0.len() < len + Self::PAGE {
++            self.0 = vec![0; len + Self::PAGE];
++        }
++        let from = self.0.as_ptr().align_offset(Self::PAGE);
++        &mut self.0[from..from + len]
++    }
++}
++
++/// `file` opened once more, to read past the host's cache.
++fn past(file: &File) -> Option<File> {
++    OpenOptions::new()
++        .read(true)
++        .custom_flags(libc::O_DIRECT)
++        .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
++        .inspect_err(
++            |error| tracing::debug!(%error, "the pool's file is read through this host's cache"),
++        )
++        .ok()
++}
++
+ enum Command {
+     Read {
+         at: u64,
+         into: Vec<u8>,
++        /// Whether past the host's cache, if it can be.
++        past: bool,
+         done: ReadDone,
+     },
+     Write {
+@@ -175,6 +218,8 @@ enum Command {
+ 
+ struct FileShared {
+     file: File,
++    /// The same file, read past the host's cache; none where it cannot be.
++    past: Option<File>,
+     size: AtomicU64,
+     block: u32,
+     delay: AtomicU64,
+@@ -223,6 +268,27 @@ impl FileShared {
+             .map_err(|error| PoolFailure(error.to_string()))
+     }
+ 
++    /// As [`FileShared::read`], past the host's cache by way of `aside`: a
++    /// read through it takes a page of memory for each page read, which costs
++    /// the processors more than reading and copying do. What cannot be read
++    /// so, or fails, is read as ever.
++    fn read_past(&self, at: u64, into: &mut [u8], aside: &mut Aside) -> Result<(), PoolFailure> {
++        self.check(at, into.len() as u64)?;
++        self.count()?;
++        self.read_bytes
++            .fetch_add(into.len() as u64, Ordering::Relaxed);
++        if let Some(past) = &self.past {
++            let place = aside.of(into.len());
++            if past.read_exact_at(place, at).is_ok() {
++                into.copy_from_slice(place);
++                return Ok(());
++            }
++        }
++        self.file
++            .read_exact_at(into, at)
++            .map_err(|error| PoolFailure(error.to_string()))
++    }
++
+     fn write(&self, at: u64, data: &[u8]) -> Result<(), PoolFailure> {
+         self.check(at, data.len() as u64)?;
+         self.count()?;
+@@ -300,6 +366,7 @@ impl FilePool {
+ 
+     fn with(file: File, size: u64, block: u32, threads: usize) -> Self {
+         let shared = Arc::new(FileShared {
++            past: past(&file),
+             file,
+             size: AtomicU64::new(size),
+             block,
+@@ -314,12 +381,22 @@ impl FilePool {
+             let queue = Arc::clone(&queue);
+             let weak = Arc::downgrade(&shared);
+             thread::spawn(move || {
++                let mut aside = Aside::default();
+                 loop {
+                     let Some(command) = queue.take() else { return };
+                     let Some(shared) = weak.upgrade() else { return };
+                     match command {
+-                        Command::Read { at, mut into, done } => {
+-                            done(shared.read(at, &mut into).map(|()| into))
++                        Command::Read {
++                            at,
++                            mut into,
++                            past,
++                            done,
++                        } => {
++                            let read = match past {
++                                true => shared.read_past(at, &mut into, &mut aside),
++                                false => shared.read(at, &mut into),
++                            };
++                            done(read.map(|()| into));
+                         }
+                         Command::Write { at, data, done } => {
+                             let written = shared.write(at, &data);
+@@ -426,6 +503,7 @@ impl PoolIo for FilePool {
+         self.send(Command::Read {
+             at,
+             into: vec![0; len],
++            past: false,
+             done,
+         });
+     }
+@@ -439,7 +517,25 @@ impl PoolIo for FilePool {
+     }
+ 
+     fn read_into_then(&self, at: u64, into: Vec<u8>, done: ReadDone) {
+-        self.send(Command::Read { at, into, done });
++        self.send(Command::Read {
++            at,
++            into,
++            past: false,
++            done,
++        });
++    }
++
++    fn read_behind_then(&self, at: u64, into: Vec<u8>, ahead: bool, done: ReadDone) {
++        let command = Command::Read {
++            at,
++            into,
++            past: true,
++            done,
++        };
++        match ahead {
++            true => self.send(command),
++            false => virtax_pool::in_background(|| self.send(command)),
++        }
+     }
+ 
+     fn write_bytes_then(&self, at: u64, data: Bytes, done: WriteDone) {
+@@ -645,3 +741,55 @@ impl PoolIo for virtax_bucket::BucketPool {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use std::sync::mpsc;
++
++    use super::*;
++
++    #[test]
++    fn memory_read_behind_machines_is_the_files_wherever_it_lies() {
++        const SIZE: usize = 3 << 20;
++        let dir = tempfile::tempdir().expect("a directory");
++        let pool = FilePool::create(&dir.path().join("pool"), SIZE as u64, 512).expect("a pool");
++        let bytes: Vec<u8> = (0..SIZE).map(|at| (at / 512 + at % 251) as u8).collect();
++        // Not synced: what only the host's cache has is read too.
++        pool.write(0, &bytes).expect("written");
++        let read = |at: usize, len: usize, ahead: bool| {
++            let (done, came) = mpsc::channel();
++            pool.read_behind_then(
++                at as u64,
++                vec![7; len],
++                ahead,
++                Box::new(move |read| done.send(read).expect("heard")),
++            );
++            came.recv().expect("an answer")
++        };
++        for (at, len) in [
++            (0, 1 << 20),
++            (512, 4096),
++            (SIZE - 512, 512),
++            (4096, 2 << 20),
++        ] {
++            for ahead in [true, false] {
++                let read = read(at, len, ahead).expect("read");
++                assert!(read == bytes[at..at + len], "{len} bytes at {at}");
++            }
++        }
++        assert!(read(100, 512, true).is_err(), "not whole blocks");
++        assert!(read(SIZE, 512, false).is_err(), "past the end");
++        pool.set_broken(true);
++        assert!(read(0, 512, true).is_err(), "a pool that fails");
++    }
++
++    #[test]
++    fn memory_read_aside_starts_at_a_page() {
++        let mut aside = Aside::default();
++        for len in [512, 1 << 20, 4096] {
++            let place = aside.of(len);
++            assert_eq!(place.len(), len);
++            assert_eq!(place.as_ptr() as usize % Aside::PAGE, 0);
++        }
++    }
++}
+diff --git a/worker/storage/src/engine/turns.rs b/worker/storage/src/engine/turns.rs
+index 0741ba74cbeaba84f7dbd9bf51cd2bf07b7246c5..343ea61912a37b1e997dcbe15b32a6fd7842c0ce 100644
+--- a/worker/storage/src/engine/turns.rs
++++ b/worker/storage/src/engine/turns.rs
+@@ -15,6 +15,12 @@ use super::format::PIECE;
+ /// The host module's stretch, by which it says what a machine used first.
+ pub(super) const STRETCH: u64 = virtax_host_module::STRETCH;
+ 
++/// How many stretches of what machines used first when they last woke, 64
++/// MiB, they will need soon. What they used later still comes before the rest,
++/// as politely as the rest: a machine that uses all of its memory would
++/// otherwise have all of it brought at its own expense.
++const SOON: usize = 1024;
++
+ /// What is read of a layer next, and what is handed in of it once it is.
+ #[derive(Debug, Clone, Default, PartialEq, Eq)]
+ pub(super) struct Turn {
+@@ -91,6 +97,8 @@ pub(super) struct Turns {
+     order: VecDeque<u64>,
+     learned: BTreeMap<u64, Learned>,
+     next: u64,
++    /// How many learned stretches were taken.
++    taken: usize,
+     /// How many were read because a machine waited for them.
+     pub asked_for: u64,
+ }
+@@ -112,6 +120,7 @@ impl Turns {
+                 })
+                 .collect(),
+             next: 0,
++            taken: 0,
+             asked_for: 0,
+         }
+     }
+@@ -168,8 +177,10 @@ impl Turns {
+             // Little of it was used: that little is handed in now, and the
+             // piece read once more in its turn, which costs the pool less
+             // than laying the rest of it here costs the machine.
++            let soon = self.taken < SOON;
++            self.taken += learned.stretches.len();
+             let used = learned.stretches.len() as u64 * STRETCH;
+-            let only = used * 2 < PIECE.min(self.total - piece * PIECE);
++            let only = soon && used * 2 < PIECE.min(self.total - piece * PIECE);
+             let first = learned.stretches.clone();
+             learned.issued = only;
+             self.issued[piece as usize] = !only;
+@@ -178,7 +189,7 @@ impl Turns {
+                 first,
+                 done: Vec::new(),
+                 only,
+-                ahead: true,
++                ahead: soon,
+             });
+         }
+         while self.next < self.issued.len() as u64 {
+@@ -339,16 +350,6 @@ fn hurry(turn: &mut Turn, stretch: u32) -> bool {
+     true
+ }
+ 
+-/// Lets the machines on this host go before the thread that asks.
+-pub(super) fn yield_to_machines() {
+-    /// A tenth of a machine's share of a processor both want.
+-    const NICE: libc::c_int = 10;
+-    // SAFETY: setpriority takes numbers; 0 is the calling thread alone.
+-    if unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, NICE) } != 0 {
+-        tracing::debug!(error = %std::io::Error::last_os_error(), "memory is brought at the priority of machines");
+-    }
+-}
+-
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -404,6 +405,23 @@ mod tests {
+         assert_eq!(rest, [0, 1, 2, 4], "each piece once more at most");
+     }
+ 
++    #[test]
++    fn what_was_used_later_comes_before_the_rest_but_not_ahead_of_machines() {
++        let pieces = SOON as u64 + 2;
++        let learned = (1..pieces).map(|piece| (piece, vec![stretch(piece, 0)]));
++        let mut turns = Turns::new(pieces * PIECE, learned.collect());
++        for piece in 1..=SOON as u64 {
++            let turn = turns.take(true).expect("some was learned");
++            assert_eq!((turn.piece, turn.only, turn.ahead), (piece, true, true));
++        }
++        let later = turns.take(true).expect("more was learned");
++        assert_eq!(later.piece, pieces - 1);
++        assert_eq!((later.only, later.ahead), (false, false), "all of it");
++        assert_eq!(later.first, [stretch(pieces - 1, 0)]);
++        let rest = turns.take(true).expect("the rest");
++        assert_eq!((rest.piece, rest.ahead), (0, false));
++    }
++
+     #[test]
+     fn a_piece_is_handed_in_from_what_is_waited_for_on_and_each_byte_once() {
+         let turn = Turn {
+diff --git a/worker/storage/tests/engine/through.rs b/worker/storage/tests/engine/through.rs
+index 3f523c3f276db13f1ef702acc54b067f97f18912..d1319057755f7352cfcfb3493a535ca6aa0c7ba6 100644
+--- a/worker/storage/tests/engine/through.rs
++++ b/worker/storage/tests/engine/through.rs
+@@ -122,6 +122,11 @@ pub trait Through: Send + Sync {
+         Through::read_then(self, at, into.len(), done);
+     }
+ 
++    /// As the pool's trait has it: by this wrapper's own `read_into_then`.
++    fn read_behind_then(&self, at: u64, into: Vec<u8>, _ahead: bool, done: ReadDone) {
++        Through::read_into_then(self, at, into, done);
++    }
++
+     /// As the pool's trait has it: by this wrapper's own `write_then`.
+     fn write_bytes_then(&self, at: u64, data: bytes::Bytes, done: WriteDone) {
+         Through::write_then(self, at, Arc::from(&data[..]), done);
+@@ -237,6 +242,10 @@ macro_rules! through {
+                 crate::through::Through::read_into_then(self, at, into, done);
+             }
+ 
++            fn read_behind_then(&self, at: u64, into: Vec<u8>, ahead: bool, done: virtax_storage::engine::ReadDone) {
++                crate::through::Through::read_behind_then(self, at, into, ahead, done);
++            }
++
+             fn write_bytes_then(&self, at: u64, data: bytes::Bytes, done: virtax_storage::engine::WriteDone) {
+                 crate::through::Through::write_bytes_then(self, at, data, done);
+             }
