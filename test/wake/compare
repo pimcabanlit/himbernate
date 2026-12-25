@@ -4,11 +4,20 @@
 #
 #   test/wake/compare BUILD PROGRAM [rounds] [wakes]     a program of programs.py, a directory from scripts/pack
 #
+# With POOL_SPEED=200M the storage server may read no more than that in a second from its disk, as from a network volume.
+#
 # The lines it prints are what test/wake/summary.py reads.
 set -euo pipefail
 build=${1:?which build?} program=${2:?which program?} rounds=${3:-2} wakes=${4:-6}
 cd "$(dirname "$0")/../.."
 ways=(released early learning)
+if [ -n "${POOL_SPEED:-}" ]; then
+    # Of the whole disk: the kernel limits no partition by itself.
+    disk=/dev/$(lsblk -ndo pkname "$(findmnt -nT /var/lib/virtax -o SOURCE)")
+    systemctl set-property --runtime virtax-storage.service "IOReadBandwidthMax=$disk $POOL_SPEED"
+    trap 'systemctl set-property --runtime virtax-storage.service "IOReadBandwidthMax="' EXIT
+    echo "== the pool gives $POOL_SPEED a second at most"
+fi
 for ((round = 0; round < rounds; round++)); do
     for turn in 0 1 2; do
         way=${ways[(round + turn) % 3]}
