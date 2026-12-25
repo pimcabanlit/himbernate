@@ -35,6 +35,15 @@ def machine(image, *command, memory="4G", env=(), net=None):
     return it
 
 
+def caller(net, name):
+    """A small machine with curl, to which `name` is this server's own address."""
+    address = subprocess.run("ip -4 route get 1.1.1.1 | sed -n 's/.* src \\([^ ]*\\).*/\\1/p'", shell=True, text=True,
+                             capture_output=True, check=True).stdout.strip()
+    it = machine("docker.io/library/buildpack-deps:stable-curl", "sleep", "infinity", memory="512M", net=net)
+    vx("machine", "exec", it, "--", "sh", "-c", f"echo '{address} {name}' >>/etc/hosts")
+    return it
+
+
 def remove(it):
     vx("machine", "stop", it, "--force", check=False)
     vx("machine", "wait", it, "stopped", check=False)

@@ -6,11 +6,11 @@
 It prints the recording as one line of base64 between two marks, for video/render to play at the speed it had. Nothing
 in it is acted: the commands run, and their output is what they said. Only the typing is.
 """
-import base64, json, os, pty, random, select, subprocess, sys, time, zlib
+import base64, json, os, pty, random, select, sys, time, zlib
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../test/wake"))
 from kinds import Node
-from virtax import answers, done, forget_files, journal, machine, sh, sleep, tag, vx
+from virtax import answers, caller, done, forget_files, journal, sleep, tag, vx
 
 scene, way = sys.argv[1], sys.argv[2]
 COLUMNS, ROWS = 78, 22
@@ -31,8 +31,9 @@ def say(text):
     time.sleep(0.4)
 
 
-def run(command, env=()):
-    """Types `command` and runs it in a terminal of its own; answers what it wrote."""
+def run(command, env=(), within=None):
+    """Types `command` and runs it in a terminal of its own, on the server or `within` a machine; answers what it
+    wrote."""
     show("\x1b[1;32m$\x1b[0m ")
     for letter in command:
         show(letter)
@@ -43,6 +44,8 @@ def run(command, env=()):
     child, terminal = pty.fork()
     if child == 0:
         os.environ.update({"COLUMNS": str(COLUMNS), "LINES": str(ROWS), "TERM": "xterm-256color", **dict(env)})
+        if within:
+            os.execvp("vx", ["vx", "machine", "exec", within, "--", "sh", "-c", command])
         os.execvp("bash", ["bash", "-c", f"stty cols {COLUMNS} rows {ROWS}; {command}"])
     wrote = b""
     while True:
@@ -62,20 +65,16 @@ def run(command, env=()):
 
 
 def request():
-    """A web request to a machine that sleeps."""
-    node = Node()
-    net = json.loads(vx("network", "create", "--name", tag, "--json").stdout)["id"]
-    name, host = "shop.example.com", None
-    hosts = open("/etc/hosts").read()
+    """A web request to a machine that sleeps, from a small machine elsewhere."""
+    node, name, nets, host = Node(), "shop.example.com", [], None
+    ask = "curl -sk https://shop.example.com/%d -w '\\n%%{http_code} after %%{time_total} s\\n'"
     try:
-        it = node.make(net)
+        nets += [json.loads(vx("network", "create", "--name", f"{tag}-{end}", "--json").stdout)["id"] for end in "ab"]
+        client = caller(nets[1], name)
+        it = node.make(nets[0])
         host = json.loads(vx("host", "create", name, "--to", f"{it}:8080", "--wakes", "--json").stdout)["id"]
-        address = subprocess.run("ip -4 route get 1.1.1.1 | sed -n 's/.* src \\([^ ]*\\).*/\\1/p'", shell=True, text=True,
-                                 capture_output=True).stdout.strip()
-        open("/etc/hosts", "w").write(hosts + f"\n{address} {name}\n")
-        ask = "curl -sk https://shop.example.com/%d -w '\\n%%{http_code} after %%{time_total} s\\n'"
         until = time.monotonic() + 120
-        while subprocess.run(ask % 1, shell=True, text=True, capture_output=True).stdout.split("\n")[0] != "item 1":
+        while not vx("machine", "exec", client, "--", "sh", "-c", ask % 1, check=False).stdout.startswith("item 1\n"):
             if time.monotonic() > until:
                 raise RuntimeError("the machine's own web server is not reached")
             time.sleep(1)
@@ -92,20 +91,21 @@ def request():
         forget_files()
         events.clear()
         globals()["began"] = time.monotonic()
-        run("vx machine get $M | head -20", {"M": it})
+        since = time.time()
+        run("vx machine get $M | head -8", {"M": it})
         time.sleep(1)
         mark("asked")
-        run(ask % 1234567)
+        run(ask % 1234567, within=client)
         time.sleep(2)
-        log = [line for line in journal(time.time() - 60) if "was brought" in line or "on memory still" in line]
-        print("\n".join(log), flush=True)
+        mark("end")
+        print("\n".join(line for line in journal(since) if "was brought" in line or "on memory still" in line), flush=True)
         time.sleep(15)
     finally:
-        open("/etc/hosts", "w").write(hosts)
         if host:
             vx("host", "remove", host, check=False)
         done()
-        vx("network", "remove", net, check=False)
+        for net in nets:
+            vx("network", "remove", net, check=False)
 
 
 try:

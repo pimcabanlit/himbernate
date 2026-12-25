@@ -6,12 +6,13 @@
 A machine runs a web server whose 2.5 million objects are all in memory, behind a virtax host made with --wakes: a
 request that comes while the machine sleeps wakes it, and virtax holds the request for up to 10 seconds. Each time the
 machine is put to sleep, the host's file cache is dropped, and one request asks for an object picked at random. It says
-what came back and after how long, as curl saw it. Everything is removed at the end.
+what came back and after how long, as curl saw it. curl runs in a small machine on a network of its own, since the
+server can't reach its own hosts and such a machine does as a caller from outside does. Everything is removed at the end.
 """
-import json, random, statistics, subprocess, sys, time
+import json, random, statistics, sys, time
 
 from kinds import Node
-from virtax import answers, done, forget_files, remove, sleep, tag, vx
+from virtax import answers, caller, done, forget_files, sleep, tag, vx
 
 label = sys.argv[1]
 times = int(sys.argv[2]) if len(sys.argv) > 2 else 6
@@ -21,22 +22,21 @@ name = f"{tag}.example.com"
 
 def request(n):
     """The status, the milliseconds, and whether the answer is the right one."""
-    got = subprocess.run(["curl", "-sk", "--max-time", "60", "--connect-to", f"{name}:443:{address}:443", "-w",
-                          "\n%{http_code} %{time_total}", f"https://{name}/{n}"], text=True, capture_output=True)
+    got = vx("machine", "exec", client, "--", "curl", "-sk", "--max-time", "60", "-w", "\n%{http_code} %{time_total}",
+             f"https://{name}/{n}", check=False)
     body, _, said = got.stdout.rpartition("\n")
     status, took = said.split()
     return int(status), float(took) * 1000, body == f"item {n}"
 
 
 print("test:", tag, label, flush=True)
-node, net, host = Node(), None, None
+node, nets, host = Node(), [], None
 rows = []
 try:
-    net = json.loads(vx("network", "create", "--name", tag, "--json").stdout)["id"]
-    it = node.make(net)
+    nets += [json.loads(vx("network", "create", "--name", f"{tag}-{end}", "--json").stdout)["id"] for end in "ab"]
+    client = caller(nets[1], name)
+    it = node.make(nets[0])
     host = json.loads(vx("host", "create", name, "--to", f"{it}:8080", "--wakes", "--json").stdout)["id"]
-    address = subprocess.run("ip -4 route get 1.1.1.1 | sed -n 's/.* src \\([^ ]*\\).*/\\1/p'", shell=True, text=True,
-                             capture_output=True).stdout.strip()
     until = time.monotonic() + 120
     while not (last := request(1))[2]:
         if time.monotonic() > until:
@@ -59,7 +59,7 @@ finally:
     if host:
         vx("host", "remove", host, check=False)
     done()
-    if net:
+    for net in nets:
         vx("network", "remove", net, check=False)
 later = [row for row in rows if row["request"] > 1]
 if later:
