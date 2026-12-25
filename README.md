@@ -1,19 +1,100 @@
 # Himbernate
 
-*Himbing* (Tagalog for deep sleep) + *hibernate*.
+**Big virtax machines that sleep when idle and answer within a second or so of being asked, not after all their memory is loaded.**
 
-Team demidemi's entry for the [virtax holiday hackathon](https://virtax.dev/hackathon/), 21 December 2026 to 2 January 2027.
+*Himbing* (Tagalog for deep sleep) + *hibernate*. Team demidemi's entry for the [virtax holiday hackathon](https://virtax.dev/hackathon/), 21 December 2026 to 2 January 2027.
+
+| First right answer after a wake | virtax 0.1.21 | Himbernate | |
+|---|---:|---:|---:|
+| Redis, 2 million keys | 3,982 ms | **705 ms** | 5.6 times as soon |
+| PostgreSQL, 10 million rows | 5,605 ms | **1,379 ms** | 4.1 times |
+| Node, 2.5 million objects | 2,172 ms | **614 ms** | 3.5 times |
+
+Medians of 10 to 14 wakes, with 2.3 to 3.1 GiB in use, on a server with 2 CPUs and a local disk. [How this was measured, and what is not better](docs/results.md).
 
 ## What it does
 
-Himbernate lets big virtax machines sleep when they are idle and wake almost at once. Today a waking machine waits until all the memory it had is loaded again. With Himbernate it runs as soon as the memory it needs first is there, and the rest arrives behind it.
+A virtax machine that sleeps (hibernates) frees its server. But when it wakes, it waits until every page it had in memory is read back, though a Redis with 2.2 GiB of data touches about 4 MiB of it to answer one question.
 
-This is being built. [How it works](docs/design.md), [what we measured](docs/results.md) and [the plan](docs/build-plan.md).
+Himbernate changes virtax itself, so that:
+
+1. **The machine runs at once.** virtax's kernel module knows which pages are still to come. When the machine touches one, it waits for that page alone, and storage fetches it before anything else.
+2. **It learns.** The module notes what a machine touches first after a wake. That is kept with the sleeping machine, and the next wake loads it first. A copy of the machine starts with what its parent learned.
+3. **It stays out of the way.** The rest of the memory loads behind the running machine, and steps back whenever the machine wants a processor.
+4. **It never hands over a wrong byte.** Each piece's checksum is checked before the machine can see it. Kill the storage server or the worker halfway, put the machine back to sleep halfway, or copy it halfway: it goes on, with the right memory. If a page can never come, the machine fails loudly, and its sleeping copy stays as it was.
+
+```mermaid
+sequenceDiagram
+    participant W as Worker
+    participant K as Kernel module
+    participant S as Storage
+    participant M as Machine
+    W->>S: bring the memory, first what it used last time
+    S->>K: these pages will come (the list, not the pages)
+    W->>M: run
+    S->>K: pages, in the background
+    M->>K: touches a page that is not here
+    K->>S: this one, now
+    S->>K: the page, its checksum checked
+    K->>M: goes on
+    S->>K: the rest, stepping back when the machine wants a processor
+```
+
+[docs/design.md](docs/design.md) explains each part, what can go wrong, and what we do about it.
+
+## How it is built
+
+Six patches on virtax v0.1.21, in [`patches/`](patches/): about 5,700 lines, a third of them tests.
+
+| Patch | Where in virtax |
+|---|---|
+| [1. Let regions run on a layer that is still arriving](patches/0001-Let-regions-run-on-a-layer-that-is-still-arriving.patch) | Kernel module (Zig and C) |
+| [2. Bring the memory machines wait for first](patches/0002-Bring-the-memory-machines-wait-for-first.patch) | Storage engine (Rust) |
+| [3. Start a machine while its memory is still on its way](patches/0003-Start-a-machine-while-its-memory-is-still-on-its-way.patch) | Worker |
+| [4. Bring first what a machine used first when it last woke](patches/0004-Bring-first-what-a-machine-used-first-when-it-last-w.patch) | All three |
+| [5. Keep memory that does not come from harming its machine or others](patches/0005-Keep-memory-that-does-not-come-from-harming-its-mach.patch) | All three |
+| [6. Bring what a machine waits for at once, and leave it the processors](patches/0006-Bring-what-a-machine-waits-for-at-once-and-leave-it-.patch) | Module and storage engine |
+
+What we did to break it, on a real server: 120 sleeps and wakes in a row, a program writing all the while; 6 copies made halfway; the storage server and the worker killed halfway, 8 times each. No byte was wrong. virtax's own tests for its module, storage and worker pass too. [All of it](docs/results.md).
 
 ## How to run it
 
-You need a server that can run [virtax](https://docs.virtax.dev/). [`server/setup.sh`](server/setup.sh) installs virtax 0.1.21 on a fresh Ubuntu 26.04 server and tests it with one small machine. We ran it on a Vultr VX1 server (2 CPUs, 8 GB of memory, 120 GB disk) as its Cloud-Init User Data. More in [docs/setup.md](docs/setup.md).
+You need a server with `/dev/kvm`, Ubuntu 26.04 and nothing on it you care about. Ours is a Vultr VX1 with 2 CPUs, 8 GB of memory and a 120 GB disk.
 
-## What is new
+```sh
+# 1. virtax 0.1.21, tested with one small machine. As root.
+git clone https://github.com/pimcabanlit/himbernate && cd himbernate
+bash server/setup.sh
+. /root/.virtax-env
 
-Everything in this repo was made during the hackathon. Our changes to virtax are the files in [`patches/`](patches/), on top of its release v0.1.21; the rest of virtax is by [its team](https://github.com/boxd-sh/virtax), under its own licences. Starting a machine before its memory has arrived is not our idea: Firecracker, QEMU and Cloud Hypervisor do it. Doing it inside virtax is what is new.
+# 2. Build virtax with our patches: 20 minutes with 4 CPUs, on this server or on another Ubuntu computer.
+scripts/cloud-setup
+scripts/upstream fetch
+scripts/pack /root/himbernate-build
+
+# 3. Put it on the server, while no machine runs. If it does not come up, virtax's own release is put back.
+server/swap ours /root/himbernate-build
+
+# 4. See it: Redis with 2 million keys, put to sleep and woken 5 times.
+python3 test/wake/programs.py himbernate 5 redis
+```
+
+`server/swap release` puts virtax's own release back, and the same `programs.py` measures that. `[own] start_early = false` in `/etc/virtax/worker.toml` turns Himbernate off, `[own] learn = false` only the learning.
+
+| To | Run |
+|---|---|
+| compare virtax as released, early start alone, and with learning, in turns | `test/wake/compare /root/himbernate-build redis` |
+| try to break it: many wakes, copies, killed servers | `python3 test/wake/hard.py many 100` (or `copy`, `storage`, `worker`) |
+
+## What is new, and what is not ours
+
+Everything in this repo was made during the hackathon, by Pim and Claude.
+
+- **virtax** is by [its team at boxd](https://github.com/boxd-sh/virtax). Our changes are the files in `patches/`, and nothing else in the result is ours.
+- **Running a machine before its memory has arrived** is not our idea: Firecracker, QEMU and Cloud Hypervisor do it, with Linux's `userfaultfd`.
+- **Recording what a woken machine touches, and loading that first,** is known from research on Firecracker: [REAP](https://arxiv.org/abs/2101.09355) (2021) and [FaaSnap](https://www.sysnet.ucsd.edu/~voelker/pubs/faasnap-eurosys22.pdf) (2022). We used the ideas, not their code.
+- **New is having both inside virtax,** where machines share layers of memory with their copies: the waiting is in virtax's kernel module instead of `userfaultfd`, what was learned goes with the sleeping machine and to its copies, and loading gives way to the machine it is for.
+
+## Licence
+
+Each patch keeps the licence of the code it changes: GPL-2.0-only for the kernel module, PolyForm Noncommercial 1.0.0 with virtax's Small Company Exception for its core, and Apache-2.0 for its SDKs, CLI and APIs. More in [`patches/README.md`](patches/README.md).
