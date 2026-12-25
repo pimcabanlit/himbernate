@@ -5,6 +5,7 @@
     hard.py copy            a machine captured and copied before its memory is whole
     hard.py storage         the storage server killed before a machine's memory is whole
     hard.py worker          the worker killed before a machine's memory is whole
+    hard.py full [wakes]    wakes while the server's memory is nearly full
 
 Every byte the machine holds is compared with its checksum afterwards. A wrong one ends the test at once.
 """
@@ -142,12 +143,51 @@ def killed(unit):
         time.sleep(5)
 
 
+def available():
+    said = open("/proc/meminfo").read()
+    return int(said.split("MemAvailable:")[1].split()[0]) // 1024
+
+
+def full(wakes):
+    """A program holds what the machine leaves of the server's memory but for a few hundred MiB."""
+    it = filled()
+    turns = check(it, "before")
+    left = []
+    for at in range(1, wakes + 1):
+        sleep(it)
+        forget_files()
+        time.sleep(3)
+        # The machine needs about 1100 MiB: its files, its program, its kernel.
+        size = available() - 1100 - 350
+        holds = subprocess.Popen(
+            [sys.executable, "-c", "import sys, time; held = b'x' * (int(sys.argv[1]) << 20); print('holds', flush=True); time.sleep(600)",
+             str(size)], stdout=subprocess.PIPE, text=True,
+            # Should there be too little, the kernel ends this and nothing of virtax's.
+            preexec_fn=lambda: open("/proc/self/oom_score_adj", "w").write("1000"))
+        holds.stdout.readline()
+        before = available()
+        woke = wake(it)
+        now = check(it, f"wake {at}")
+        left.append(available())
+        ended = holds.poll()
+        holds.kill()
+        holds.wait()
+        if now < turns:
+            raise SystemExit(f"  wake {at}: WRONG: the count went back from {turns} to {now}")
+        turns = now
+        change(it, at)
+        print(f"  wake {at}: {size} MiB held, {before} MiB left before the wake and {left[-1]} after; every byte is right, "
+              f"first answer {woke['answered']:.0f} ms{'' if ended is None else '; THE HOLDER WAS ENDED, out of memory'}", flush=True)
+
+
 print("test:", tag, " ".join(sys.argv[1:]), flush=True)
 random.seed(5)
 try:
     what = sys.argv[1]
     if what == "many":
         many(int(sys.argv[2]) if len(sys.argv) > 2 else 100)
+    elif what == "full":
+        full(int(sys.argv[2]) if len(sys.argv) > 2 else 10)
     elif what == "copy":
         copy()
     else:
