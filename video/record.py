@@ -67,7 +67,7 @@ def run(command, env=(), within=None):
 def request():
     """A web request to a machine that sleeps, from a small machine elsewhere."""
     node, name, nets, host = Node(), "shop.example.com", [], None
-    ask = "curl -sk https://shop.example.com/%d -w '%%{http_code}, %%{time_total} s\\n'"
+    ask = "curl -sk https://shop.example.com/%d -w '\\n%%{http_code}, %%{time_total} s\\n'"
     try:
         nets += [json.loads(vx("network", "create", "--name", f"{tag}-{end}", "--json").stdout)["id"] for end in "ab"]
         client = caller(nets[1], name)
