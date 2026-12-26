@@ -23,7 +23,7 @@ Himbernate changes virtax itself, so that:
 
 1. **The machine runs at once.** virtax's kernel module knows which pages are still to come. When the machine touches one, it waits for that page alone, and storage fetches it before anything else.
 2. **It learns.** The module notes what a machine touches first after a wake. That is kept with the sleeping machine, and the next wake loads it first. A copy of the machine starts with what its parent learned.
-3. **It reads only what is needed.** Each 16 KiB of a sleeping machine's memory has a checksum of its own, so a page the machine waits for no longer costs reading the whole 1 MiB around it. What we save is laid out so that virtax as released can still read it, and we read what it saved.
+3. **It reads only what is needed.** Each 16 KiB of a sleeping machine's memory has a checksum of its own, so a page the machine waits for no longer costs reading the whole 1 MiB around it. virtax as released can still read what we save, and we read what it saved: a machine that slept on one woke on the other, six times, with every byte right.
 4. **It stays out of the way.** The rest of the memory loads behind the running machine, and steps back whenever the machine wants a processor.
 5. **It never hands over a wrong byte.** Each checksum is checked before the machine can see it. Kill the storage server or the worker halfway, put the machine back to sleep halfway, or copy it halfway: it goes on, with the right memory. If a page can never come, the machine fails loudly, and its sleeping copy stays as it was.
 

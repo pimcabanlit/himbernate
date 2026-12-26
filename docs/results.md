@@ -128,6 +128,10 @@ After a kill the files were read and right 23 to 29 s later. Most of that is not
 
 With the server nearly full it works too: machines holding 4.0 to 4.7 GiB of random files, on this server of 8 GB, with about 1.5 GiB free before each wake and mostly 250 to 590 MiB after it. 10 wakes, every byte right, the first answer after 664 to 1,487 ms (`hard.py full 10`, `run/full-1`, worker `a60bc77b9b00`).
 
+### Back to virtax as released, and forth
+
+A machine of 1.5 GiB went to sleep on our build and woke on virtax as released, went to sleep there and woke on ours, three times round (`hard.py swap`, `run/swap-1`, worker `5501a4f366b7`). Every byte was right each time. Its first answer took 3.4 to 4.4 s on virtax as released and 0.7 to 1.3 s on ours.
+
 ### virtax's own soak
 
 virtax tests sleeping and waking with a program of its own, `worker/try/hibernation-soak`: it takes machines on a random walk through sleeps, wakes, pauses, stops, starts, points and copies started from them, each of them full of numbered pages, and after every step that leaves a machine running it compares every one of those pages, its counter, its disk and its clock. We ran it unchanged from v0.1.21 (`test/soak 25`, `run/soak-1`), on our build with all eight patches, worker `5501a4f366b7`, with three machines and the storage server held to 200 MB/s, so that more steps meet memory still on its way.
