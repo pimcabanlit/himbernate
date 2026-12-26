@@ -6,7 +6,8 @@ const facts = {
   needs: { answer: '4 MiB', all: '2.2 GiB', share: 4.2 / 2168 },
   // docs/results.md, "A web request that wakes a machine": the slow ones, of all, and how long they took, on
   // our build as it is (with learning) and on virtax as released.
-  slow: { ours: [7, 45, '5 to 16 s'], released: [1, 56, '19 s'] },
+  // after about 20 idle seconds; and how many were asked after 75 (run/idle-1), of which none was slow.
+  slow: { ours: [7, 45, '5 to 16 s'], released: [1, 56, '19 s'], idle: [20, 75], rested: 30 },
   // docs/results.md, "Safety", "Back to virtax as released, and forth", and "virtax's own soak".
   tried: [
     [140, 'sleeps and wakes. Every fifth time, back to sleep within 0.4 s'],

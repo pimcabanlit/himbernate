@@ -87,7 +87,7 @@ virtax keeps sleeping memory in a pool, which on a bigger cluster is often reach
 
 ### A web request that wakes a machine, 26 December 2026
 
-virtax can wake a machine when a request comes for it, and holds that request for up to 10 seconds. Here the Node machine of the tables above (2.5 million objects, 1.0 to 1.2 GiB in use) sleeps behind such a host, with the pool at 200 MB/s, and a small machine on another network asks for one object over HTTPS. The time curl gives, all of the day's requests together but the first of each machine, before which nothing is learned: `test/wake/request.py` in `run/request-1` and `run/request-2`, a copy of it that also logs what Node does (`run/why-1`), and the video's recordings (`run/film-2`, `run/film-3`). Worker `5501a4f366b7` as ours.
+virtax can wake a machine when a request comes for it, and holds that request for up to 10 seconds. Here the Node machine of the tables above (2.5 million objects, 1.0 to 1.2 GiB in use) sleeps behind such a host, with the pool at 200 MB/s, and a small machine on another network asks for one object over HTTPS. The time curl gives, all of the day's requests together but the first of each machine, before which nothing is learned, and but those of the next table, whose machines were idle for longer: `test/wake/request.py` in `run/request-1` and `run/request-2`, a copy of it that also logs what Node does (`run/why-1`), and the video's recordings (`run/film-2`, `run/film-3`). Worker `5501a4f366b7` as ours.
 
 | Way | Requests | Median (least to most) | Mean | Slow ones |
 |---|---:|---:|---:|---|
@@ -95,7 +95,16 @@ virtax can wake a machine when a request comes for it, and holds that request fo
 | early | 4 | 1,358 (908 to 16,195) | | one, 16.2 s |
 | learning | 45 | 1,079 (767 to 16,340) | 2,620 | seven: 4.6, 6.3, 8.7, 10.0, 13.0, 16.2 and 16.3 s |
 
-Every answer was right.
+Every answer was right. Between one answer and the next sleep these machines were idle for 14 to 25 seconds, mostly 20.
+
+**Left idle for longer, none was slow.** The same test with 75 idle seconds before each sleep (`run/idle-1`, `test/wake/request.py LABEL 31 75`, the same builds, every answer right):
+
+| Way | Requests | Median (least to most) | Slow ones |
+|---|---:|---:|---|
+| released | 30 | 6,328 (5,741 to 7,291) | none |
+| learning | 30 | 898 (734 to 2,541) | none |
+
+If idling made no difference, none in 30 after 7 in 45 would come up about once in 44 times, so it is likely, not certain, that it helps. It fits the cause below.
 
 **Why some take so long.** In the run that logged it, all three slow ones were Node's garbage collector, which looks through all of the machine's memory and answers nobody meanwhile. The two of 16 s seem to have begun just before the machine was put to sleep, so that it woke in the middle of one: they took 0.4 and 2.4 s longer than the machine had been awake. Awake, a collection takes this machine 1.5 to 1.9 s; just after a wake it takes far longer, on virtax as released too, for each page touched first costs about 50 µs on this server (see below). Asked to collect right after a wake, three times each (`run/gc-1`), until the answer after it:
 
@@ -104,7 +113,7 @@ Every answer was right.
 | 200 MB/s | 19,295 (17,289 to 20,532) | 15,525 (15,368 to 15,993) |
 | as fast as the disk is | 15,553 (13,660 to 15,676) | 14,418 (14,051 to 15,060) |
 
-So when it happens, the answer comes no later than on virtax as released. But **it happened more often with ours**, 7 of 45 times with learning against 1 of 56 (and 1 of 4 without learning), which is more than chance explains well. We don't know why. One guess: Node collects some seconds after it was busy, and our machines are put to sleep at another point of that, since they wake sooner. Another: a small collection, which nobody notices when all memory is here, waits for memory when it is not (the one of 4.6 s was such a one). A machine that sleeps because it was idle for minutes should meet it less often; that is not measured.
+So when it happens, the answer comes no later than on virtax as released. But **it happened more often with ours**, 7 of 45 times with learning against 1 of 56 (and 1 of 4 without learning), which is more than chance explains well. We don't know why. One guess: Node collects some seconds after it was busy, and our machines are put to sleep at another point of that, since they wake sooner. Another: a small collection, which nobody notices when all memory is here, waits for memory when it is not (the one of 4.6 s was such a one). A machine that sleeps because it was idle for a while meets it less often, as the 75 seconds show; we did not measure other lengths, nor programs that collect on a clock.
 
 ### What a first touch costs on this server
 

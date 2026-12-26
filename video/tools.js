@@ -35,8 +35,9 @@ function write(words, x, y, size, { font = 'Sans', bold = false, color = 'text',
   }
   return wide;
 }
-/** `words` in at most two lines of about the same length, or in one if they fit in `most`. */
+/** `words` in at most two lines of about the same length, or in one if they fit in `most`; or as they are broken. */
 function lines(words, size, most, options) {
+  if (words.includes('\n')) return words.split('\n');
   if (write(words, 0, 0, size, { ...options, only: true }) <= most) return [words];
   const all = words.split(' ');
   let best = null;

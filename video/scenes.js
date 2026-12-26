@@ -151,9 +151,9 @@ function requestCues() {
   cue(SENT, 'request'); cue(SENT + curl.learning, 'answer'); cue(SENT + curl.released, 'late');
   say('request', 0.4, 5, 'A web server with 2.5 million items in memory sleeps, on both.');
   say('request', 5, 7.5, 'Somebody asks for one item.');
-  say('request', 7.5, 12.7, 'Same server, same kind of machine. Each is the middle one of 7 wakes.');
+  say('request', 7.5, 11.5, 'Same server. Each is the middle one of 7 wakes.');
   const { slow } = facts;
-  say('request', 12.7, 19.7, `Not always: <ours>${slow.ours[0]} of ${slow.ours[1]}</ours> took ${slow.ours[2]} on ours, <theirs>${slow.released[0]} of ${slow.released[1]}</theirs> took ${slow.released[2]} on virtax.`);
+  say('request', 11.5, 19.7, `After about ${slow.idle[0]} idle seconds, <ours>${slow.ours[0]} of ${slow.ours[1]}</ours> took ${slow.ours[2]} (virtax: ${slow.released[0]} of ${slow.released[1]}).\nAfter ${slow.idle[1]}, <good>none of ${slow.rested}</good> did.`);
 }
 function request(t) {
   const alpha = during(t, AT.request + 0.35, AT.kill + 0.05);
