@@ -70,7 +70,7 @@ FASTEST = 1.12
 def ready():
     """What each process of the pool needs: the model, the voice, and what turns words into sounds."""
     global voice, session, tokenizer
-    voice = np.fromfile(f"{model}/voices/{sys.argv[4] if len(sys.argv) > 4 else 'bm_george'}.bin", np.float32).reshape(-1, 256)
+    voice = np.fromfile(f"{model}/voices/{sys.argv[4] if len(sys.argv) > 4 else 'am_fenrir'}.bin", np.float32).reshape(-1, 256)
     own = onnxruntime.SessionOptions()
     own.intra_op_num_threads = 1
     session, tokenizer = onnxruntime.InferenceSession(f"{model}/model.onnx", own), Tokenizer()
