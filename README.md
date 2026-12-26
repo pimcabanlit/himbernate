@@ -93,6 +93,7 @@ python3 test/wake/programs.py himbernate 5 redis
 | try to break it: many wakes, copies, killed servers | `python3 test/wake/hard.py many 100` (or `copy`, `storage`, `worker`, `full`) |
 | go back to virtax as released and forth again, with a sleeping machine | `python3 test/wake/hard.py swap /root/himbernate-build` |
 | virtax's own random walk of sleeps, wakes, points and stops, every page checked | `test/soak 20` |
+| see a wake without a server: our server's terminal, recorded | `asciinema play video/recordings/request-learning.cast` (and `request-released`, `killed-learning`) |
 
 ### Not solved
 

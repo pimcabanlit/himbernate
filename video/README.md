@@ -5,7 +5,8 @@ Drawn from code and from recordings of our server. Nobody else's music, pictures
 | File | What it does |
 |---|---|
 | `record.py` | Records a terminal on the server: what it showed, and when |
-| `keep` | Puts the recordings from a job's log in `recordings/all.js` |
+| `keep` | Puts the recordings from a job's log in `recordings/all.js`, and each in a `.cast` file of its own |
+| `recordings/*.cast` | The recordings as they are, unedited: `asciinema play video/recordings/request-learning.cast` |
 | `facts.js` | Every number shown, with its place in `docs/results.md` |
 | `tools.js`, `scenes.js`, `page.html` | Draw the picture of any second. Open `page.html#play` to see it run, without sound |
 | `render` | Makes the mp4: 1920x1080, 60 pictures a second, BT.709 |
@@ -21,4 +22,4 @@ python3 sound.py cues.json himbernate.wav voice.wav # beside the mp4, so that re
 ./render himbernate.mp4
 ```
 
-What is real and what is drawn: the terminals show what ours said, at the speed it had unless the picture says otherwise. The squares are a sketch of a machine's memory, moved by measured times. In the scene of the kill the recording does not say when storage was back, so there the squares have no clock.
+What is real and what is drawn: a window that says **REAL RECORDING FROM OUR SERVER** shows every letter our server's terminal showed, in its colours, at the speed it had unless the window says otherwise. The commands ran there; only the typing of them is scripted. The window's frame is ours. The squares are a sketch of a machine's memory, moved by measured times. In the scene of the kill the recording does not say when storage was back, so there the squares have no clock.

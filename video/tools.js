@@ -117,6 +117,15 @@ class Squares {
 
 // A recorded terminal. xterm reads what the terminal said, as a real one would; its letters are then drawn from there.
 const TERMINAL = { 2: COLOR.good, 10: COLOR.good, 4: '#6f9bea', 245: COLOR.soft };
+/** The window a recording is shown in, black as a terminal is, which says that it is one and how fast it plays. */
+function recorder(x, y, w, h, speed, t, alpha) {
+  panel(x, y, w, h, alpha, '#0a0a0a', '#8a94a6');
+  draw.save(); draw.beginPath(); draw.roundRect(x, y, w, h, 18); draw.clip();
+  set('#2b3240', alpha); draw.fillRect(x, y, w, 56); draw.restore();
+  set(COLOR.bad, alpha * (0.6 + 0.4 * Math.cos(t * Math.PI))); draw.beginPath(); draw.arc(x + 32, y + 28, 11, 0, 7); draw.fill();
+  write('REAL RECORDING FROM OUR SERVER', x + 56, y + 38, 28, { bold: true, alpha });
+  write(speed, x + w - 24, y + 38, 28, { align: 'right', alpha });
+}
 class Recorded {
   static async read(recording) {
     const it = new Recorded(), term = new Terminal({ cols: recording.columns, rows: recording.rows, scrollback: 0, allowProposedApi: true });
@@ -149,7 +158,8 @@ class Recorded {
       for (const { column, color, bold, said } of runs) {
         draw.font = `${bold ? '700 ' : ''}${size}px Mono`;
         set(color, alpha * light(row, words));
-        draw.fillText(said, x + column * size * 0.6, y + row * tall);
+        // One at a time, as a terminal does: the font would join letters such as -- and ://.
+        [...said].forEach((letter, nth) => { if (letter !== ' ') draw.fillText(letter, x + (column + nth) * size * 0.6, y + row * tall); });
       }
     });
   }

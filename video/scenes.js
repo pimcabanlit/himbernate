@@ -144,12 +144,12 @@ function replay(t) {
 // 6. A web request, as recorded. --------------------------------------------------------------------------------------
 let SENT = AT.request + 5.2;
 const curl = {};
-ours.go(AT.request, grid(1090, 108, 3.2), 0.9, 0.2).paint(AT.request, (nth, t) => (t < SENT + (curl.learning || 9) ? [...CELL.asleep, breath(nth, t)] : [...CELL.good, 1]), 0.6);
-theirs.go(AT.request - 0.02, grid(760, MIDDLE, 25), 0.01, 0).go(AT.request, grid(140, 108, 3.2), 0.9, 0.2).paint(AT.request, (nth, t) => (t < SENT + (curl.released || 9) ? [...CELL.asleep, breath(nth, t)] : [...CELL.good, 1]), 0.6);
+ours.go(AT.request, grid(1050, 136, 2.9), 0.9, 0.2).paint(AT.request, (nth, t) => (t < SENT + (curl.learning || 9) ? [...CELL.asleep, breath(nth, t)] : [...CELL.good, 1]), 0.6);
+theirs.go(AT.request - 0.02, grid(760, MIDDLE, 25), 0.01, 0).go(AT.request, grid(105, 136, 2.9), 0.9, 0.2).paint(AT.request, (nth, t) => (t < SENT + (curl.released || 9) ? [...CELL.asleep, breath(nth, t)] : [...CELL.good, 1]), 0.6);
 function requestCues() {
   for (const way of ['released', 'learning']) curl[way] = Number(recordings[`request-${way}`].events.map(([, what]) => what).join('').match(/200, ([\d.]+) s/)[1]);
   cue(SENT, 'request'); cue(SENT + curl.learning, 'answer'); cue(SENT + curl.released, 'late');
-  say('request', 0.4, 5, 'A web server with 2.5 million items in memory sleeps, on both.');
+  say('request', 0.1, 5, '<good>Real recordings</good> from our server: a web server with 2.5 million items sleeps.');
   say('request', 5, 7.5, 'Somebody asks for one item.');
   say('request', 7.5, 11.5, 'Same server. Each is the middle one of 7 wakes.');
   const { slow } = facts;
@@ -157,18 +157,16 @@ function requestCues() {
 }
 function request(t) {
   const alpha = during(t, AT.request + 0.35, AT.kill + 0.05);
-  for (const [way, x, label] of [['released', 60, '<theirs>virtax 0.1.21</theirs>'], ['learning', 1010, '<ours>Himbernate</ours>']]) {
+  for (const [way, x, label] of [['released', 30, '<theirs>virtax 0.1.21</theirs>'], ['learning', 975, '<ours>Himbernate</ours>']]) {
     const it = tape[`request-${way}`], sent = it.marks('ran').at(-1), time = t - SENT, took = curl[way], done = time >= took;
-    write(label, x + 170, 100, 46, { bold: true, alpha });
-    write(done ? '<good>answered</good>' : time > 0 ? 'asked' : 'asleep', x + 170, 146, 32, { color: 'soft', alpha });
-    const jump = done ? 1 + 0.16 * (1 - out((time - took) / 0.6)) : 1;
-    write(`${clamp(time, 0, took).toFixed(2)} s`, x, 330, 176 * jump, { font: 'Mono', bold: true, color: done ? 'good' : 'text', alpha });
-    const asked = ease((time + 2.2) / 0.5);
-    it.draw(sent + time, x, 400, 27.5, 39, alpha, (row, words) => (row === 0 ? mix(0.6, 0.25, asked) : row <= 8 ? (words.includes('Phase') ? mix(1, 0.35, asked) : mix(0.45, 0.22, asked)) : 1));
+    write(label, x + 150, 128, 42, { bold: true, alpha });
+    write(done ? '<good>answered</good>' : time > 0 ? 'asked' : 'asleep', x + 150, 174, 32, { color: 'soft', alpha });
+    const jump = done ? 1 + 0.06 * (1 - out((time - took) / 0.6)) : 1;
+    write(`${clamp(time, 0, took).toFixed(2)} s`, x + 911, 178, 122 * jump, { font: 'Mono', bold: true, align: 'right', color: done ? 'good' : 'text', alpha });
+    recorder(x, 222, 915, 606, 'real speed', t, alpha);
+    it.draw(sent + time, x + 20, 318, 27, 40, alpha);
   }
-  set(COLOR.line, alpha); draw.fillRect(975, 60, 2, 850);
-  write('storage at 200 MB a second', 1880, 84, 28, { align: 'right', color: 'soft', alpha });
-  write('real recordings, real speed', 1880, 122, 28, { align: 'right', color: 'soft', alpha });
+  write('Storage at 200 MB a second. Only the typing is scripted: the rest is what our server printed, when it did.', 960, 876, 28, { align: 'center', color: 'soft', alpha });
 }
 
 // 7. The storage server is killed. The terminal is recorded; the squares are a sketch. --------------------------------
@@ -200,10 +198,8 @@ function kill(t) {
   draw.beginPath(); draw.moveTo(290, 346); draw.lineTo(290, 498); draw.stroke(); draw.setLineDash([]);
   if (!dead && t > PLAY + 1.85 && t < OKS[3]) for (let nth = 0; nth < 4; nth++) { const at = (t * 1.3 + nth / 4) % 1; set(COLOR.ours, alpha * Math.sin(at * Math.PI)); draw.fillRect(280, 346 + at * 140, 20, 20); }
   if (dead) { const cross = ease((t - KILL) / 0.2) * 26; draw.strokeStyle = COLOR.bad; draw.lineWidth = 9; draw.globalAlpha = alpha; draw.beginPath(); draw.moveTo(290 - cross, 422 - cross); draw.lineTo(290 + cross, 422 + cross); draw.moveTo(290 + cross, 422 - cross); draw.lineTo(290 - cross, 422 + cross); draw.stroke(); }
-  panel(600, 60, 1260, 520, alpha);
-  it.draw(takes(t), 632, 122, 29.5, 48, alpha);
-  const fast = t > WAITS && t < OKS[3] ? `${FASTER} times faster than it was` : t >= OKS[3] ? '' : 'real speed';
-  write(`real recording${fast ? `, ${fast}` : ''}`, 1830, 552, 28, { align: 'right', color: t > WAITS && t < OKS[3] ? 'ours' : 'soft', alpha });
+  recorder(600, 60, 1260, 520, t > WAITS && t < OKS[3] ? `<ours>${FASTER} times faster than it was</ours>` : t >= OKS[3] ? '' : 'real speed', t, alpha);
+  it.draw(takes(t), 630, 164, 29.5, 48, alpha);
   OKS.forEach((time, nth) => {
     const x = 600 + nth * 320, good = ease((t - time) / 0.3), y = 620;
     panel(x, y, 300, 170, alpha, `rgb(${CELL.empty.map((part, key) => mix(part, [34, 74, 48][key], good) | 0)})`, good > 0.5 ? COLOR.good : COLOR.line);
@@ -211,7 +207,7 @@ function kill(t) {
     write(good > 0 ? '<good>right</good>' : t > WAITS ? 'reading' : '192 MiB', x + 150, y + 124, 46, { align: 'center', color: 'soft', alpha: alpha * (good > 0 ? 1 : 0.45) });
     pulse(x + 150, y + 85, 300, 170, (t - time) / 0.7, COLOR.good);
   });
-  write('The squares are a sketch: the recording holds only what the terminal said.', 600, 850, 28, { color: 'soft', alpha });
+  write('The terminal is real. The squares are a sketch of what happens meanwhile.', 600, 850, 28, { color: 'soft', alpha });
 }
 
 // 8. What else we did to it: as many squares as times. ----------------------------------------------------------------
