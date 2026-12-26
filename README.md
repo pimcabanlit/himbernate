@@ -11,6 +11,7 @@
 | Node, 2.5 million objects | 2,172 ms | **614 ms** | 3.5 times |
 | **On a slower disk,** 200 MB a second: Redis | 12,934 ms | **742 ms** | 17 times |
 | PostgreSQL | 17,453 ms | **2,484 ms** | 7 times |
+| A web request that wakes a Node machine, also at 200 MB a second | 5,952 ms | **1,327 ms** | 4.5 times |
 
 Medians of 4 to 14 wakes, with 2.3 to 3.1 GiB in use (Node 1.0 to 1.1), on a server with 2 CPUs. [How this was measured, and what is not better](docs/results.md).
 
@@ -92,6 +93,8 @@ python3 test/wake/programs.py himbernate 5 redis
 | try to break it: many wakes, copies, killed servers | `python3 test/wake/hard.py many 100` (or `copy`, `storage`, `worker`, `full`) |
 | go back to virtax as released and forth again, with a sleeping machine | `python3 test/wake/hard.py swap /root/himbernate-build` |
 | virtax's own random walk of sleeps, wakes, points and stops, every page checked | `test/soak 20` |
+
+Not solved: a program that wants all of its memory at once. When Node's garbage collector runs just as its machine wakes (3 of 34 times), the answer takes 5 to 16 seconds; on virtax as released that is no better.
 
 Not tried: moving a machine to another server while its memory is still arriving (we have one server; a move waits for all of it first), a pool in a bucket, and virtax's `put_away`, which is off unless set. virtax [fixed a bug in that](https://github.com/boxd-sh/virtax/commit/9830280d5c436207023d5d884723897212602b8f) after v0.1.21, which this build does not have.
 

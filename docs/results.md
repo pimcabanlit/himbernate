@@ -54,7 +54,7 @@ What it says:
 - The first answer comes 5.6 (Redis), 4.1 (PostgreSQL) and 3.5 times (Node) as soon as on virtax as released, and the hundred and first 1.8, 2.5 and 1.8 times.
 - All of the memory is here about as soon as before: 6% sooner for PostgreSQL, 10% later for Node and 16% later for Redis.
 - **Learning adds little here**, with a disk in the same server: the first answers of PostgreSQL and Node come 11% and 15% sooner with it. Redis, asked for a random key each time, gets nothing from it: 4% later, as what is loaded first competes with the start. *See the slower disk below*, where it adds more.
-- One of Node's wakes with learning took 4.8 s for its hundred answers. We don't know why; virtax's own took up to 3.2 s.
+- One of Node's wakes with learning took 4.8 s for its hundred answers. Most likely Node's garbage collector: see the web requests below. virtax's own took up to 3.2 s.
 - Putting a machine to sleep takes 0.4 to 0.6 s, 0.04 to 0.12 s of it more than on virtax as released.
 
 ### On a slower disk, 26 December 2026
@@ -74,6 +74,27 @@ virtax keeps sleeping memory in a pool, which on a bigger cluster is often reach
 - All of the memory is here as soon as before: within 2% either way.
 - Learning helps more here than on the fast disk: 23% on the first answer of Redis, and 10 to 11% on the hundred and first of both. The first answer of PostgreSQL gets nothing from it.
 - Reading a piece of memory in parts (patch 8) is most of what is new since `run/slow-2`, the same test on the sixth build (`a60bc77b9b00`): there the first answer took 1,127 ms for Redis and 3,357 for PostgreSQL, and the hundred and first 5,000 and 6,219, all with learning. Patch 7 is between the two builds as well, and we did not measure it alone.
+
+### A web request that wakes a machine, 26 December 2026
+
+virtax can wake a machine when a request comes for it, and holds that request for up to 10 seconds. Here the Node machine of the tables above (2.5 million objects, 1.0 to 1.2 GiB in use) sleeps behind such a host, with the pool at 200 MB/s, and a small machine on another network asks for one object over HTTPS. `test/wake/compare BUILD request 1 5` in `run/request-1`, worker `5501a4f366b7` as ours; the time curl gives, medians of the last 4 of 5 requests, and the least and most.
+
+| Way | Until the answer |
+|---|---:|
+| released | 5,952 (5,788 to 8,181) |
+| early | 1,358 (908 to 16,195) |
+| learning | 1,327 (767 to 8,730) |
+
+All 15 answers were right. In a longer run of our build alone (`run/why-1`), 31 of 34 requests were answered after 0.8 to 1.7 s, half of them within 1.0 s, and three after 4.6, 16.2 and 16.3 s.
+
+**Why a few take so long.** It is Node's garbage collector: it sometimes looks through all of the machine's memory just as it wakes, and answers nobody meanwhile. Awake, that takes this machine 1.5 to 1.9 s; just after a wake it takes far longer, on virtax as released too, for each page touched first costs about 50 µs on this server (see below). Asked to collect right after a wake, three times each (`run/gc-1`), until the answer after it:
+
+| Pool | released | learning |
+|---|---:|---:|
+| 200 MB/s | 19,295 (17,289 to 20,532) | 15,525 (15,368 to 15,993) |
+| as fast as the disk is | 15,553 (13,660 to 15,676) | 14,418 (14,051 to 15,060) |
+
+So we don't make it worse, and don't solve it either: a program that wants all of its memory at once gets little from an early start.
 
 ### What a first touch costs on this server
 
