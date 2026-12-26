@@ -191,6 +191,8 @@ def effects():
             t = seconds(long)
             put(track, np.sin(2 * np.pi * np.cumsum(180 + 240 * t / 1.3) / RATE) * np.sin(np.pi * t / long) ** 0.5, time, 0.05, -0.2)
             put(track, bell(scale[cue["nth"] + 2], 1.4, 0.18), time + 0.12, 0.12, 0.3)
+        elif kind == "off":
+            for nth, name in enumerate(("A4", "D4")): put(track, bell(note(name), 1.4, 0.2, 0.5), time + nth * 0.09, 0.13)
         elif kind == "step":
             put(track, bell(note("A4"), 1.2, 0.15), time, 0.13)
     return wide(track, 0.19, 0.25, 3)

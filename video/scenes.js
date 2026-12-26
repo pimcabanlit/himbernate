@@ -1,6 +1,6 @@
 // The video, drawn from the second it is at: seek(t) draws the picture, and render asks for each. The numbers are in
 // facts.js; the terminals show recordings (record.py). `cues` tells sound.py what happens when.
-const LONG = { asleep: 7, name: 7.4, need: 6.4, race: 16.4, replay: 16, request: 19.6, kill: 17, tried: 20.5, answers: 15.5, built: 25.5, credits: 10, end: 6.5 };
+const LONG = { asleep: 8.3, name: 7.4, need: 6.4, race: 16.4, replay: 16, request: 19.6, kill: 18, tried: 20.5, answers: 15.5, built: 25.5, credits: 10, end: 6.5 };
 const AT = {};
 let filmLength = 0;
 for (const [name, long] of Object.entries(LONG)) { AT[name] = filmLength; filmLength = Math.round((filmLength + long) * 100) / 100; }
@@ -19,10 +19,10 @@ const ASKED = 2.4, FIRST = AT.asleep + 3.2;
 ours.go(0, grid(960, 455, 25)).paint(0, (nth, t) => [...CELL.asleep, breath(nth, t) * clamp(t / 0.8)]);
 theirs.go(0, grid(960, 455, 25)).paint(0, plain(CELL.empty, 0));
 ours.paint(FIRST, (nth, t) => (nth < (t - FIRST) * 62 ? [...CELL.theirs, 1] : [...CELL.asleep, breath(nth, t)]), 0.01);
-say('asleep', 0.2, 2.45, 'A big machine sleeps.');
-say('asleep', 2.45, 4.7, 'Somebody asks it something.');
+say('asleep', 0.1, 2.35, 'A big machine sleeps.');
+say('asleep', 2.35, 4.6, 'Somebody asks it something.');
 cue(AT.asleep + ASKED, 'request'); cue(FIRST, 'wait');
-say('asleep', 4.7, 8.4, 'All of its memory has to come back first.');
+say('asleep', 4.6, 8.3, 'All of its memory has to come back first.');
 function asleep(t) {
   const at = t - AT.asleep, come = clamp((at - ASKED) / 0.8);
   if (come > 0 && come < 1) {
@@ -31,7 +31,7 @@ function asleep(t) {
     set(COLOR.text, 1); draw.beginPath(); draw.arc(x, 455, 13, 0, 7); draw.fill();
   }
   ring(460, 455, (at - ASKED - 0.8) / 0.9, COLOR.text, 220);
-  if (t >= FIRST) write(`${(t - FIRST).toFixed(1)} s`, 1500, 480, 92, { font: 'Mono', bold: true, alpha: during(t, FIRST, AT.name + 0.3, 0.3) });
+  if (t >= FIRST) write(`${(t - FIRST).toFixed(1)} s`, 1500, 480, 92, { font: 'Mono', bold: true, alpha: during(t, FIRST, AT.name, 0.3) });
 }
 
 // 2. The name, made of the same squares. ------------------------------------------------------------------------------
@@ -58,7 +58,7 @@ ours.go(AT.name, nameAt(330, 13.6), 0.9, 0.5).paint(AT.name, named, 0.7, 0.3);
 cue(AT.name + 0.8, 'name');
 function name(t) {
   const at = t - AT.name, alpha = during(at, 1, LONG.name - 0.2);
-  write('<soft>himbing</soft>, Tagalog for deep sleep, and hibernate', 960, 520, 40, { align: 'center', alpha: alpha * 0.95 });
+  write('<ours>himbing</ours>, Tagalog for deep sleep, and hibernate', 960, 520, 40, { align: 'center', color: 'soft', alpha });
   write('Big virtax machines that sleep when idle,', 960, 690, 54, { align: 'center', bold: true, alpha: during(at, 1.3, LONG.name) });
   write('and can answer about a second after being asked.', 960, 764, 54, { align: 'center', bold: true, alpha: during(at, 1.4, LONG.name) });
   write('Team demidemi, virtax holiday hackathon 2026', 960, 985, 34, { align: 'center', color: 'soft', alpha: during(at, 2.1, LONG.name - 0.2) });
@@ -110,7 +110,9 @@ function race(t) {
   clock(1020, 140, '<ours>Himbernate</ours>', time, RACE.ours.answer, alpha);
   legend(100, 782, [[CELL.theirs, 'here'], [CELL.empty, 'still to come']], alpha);
   legend(1020, 782, [[CELL.learned, 'came first'], [CELL.ours, 'here'], [CELL.empty, 'still to come']], alpha);
+  draw.save(); draw.setTransform(1, 0, 0, 1, 0, 0);
   write(`Redis, 2 million keys, storage at 200 MB a second. The middle of ${RACE.wakes} wakes each. Real speed. Measured times, sketched squares.`, 960, 846, 29, { align: 'center', color: 'soft', alpha });
+  draw.restore();
   pulse(RIGHT, MIDDLE, 800, 560, (t - WON) / 0.9, COLOR.good); glow(RIGHT, MIDDLE, 700, COLOR.good, 0.35 * during(t, WON, WON + 0.9, 0.3));
   pulse(LEFT, MIDDLE, 800, 560, (t - LOST) / 0.9, COLOR.theirs);
 }
@@ -128,9 +130,9 @@ say('replay', 6.7, 11.3, 'If it <bad>touches a missing page</bad>, it waits for 
 say('replay', 11.3, 16.3, 'The rest comes behind, and steps aside when the machine wants a processor.');
 function replay(t) {
   const alpha = during(t, AT.replay + 0.6, AT.request + 0.05), time = slowly(t);
-  write(`${Math.min(time, 1.29).toFixed(2)} s`, 1340, 250, 116, { font: 'Mono', bold: true, alpha, color: time >= RACE.ours.answer ? 'good' : 'text' });
+  write(`${Math.min(time, RACE.ours.answer).toFixed(2)} s`, 1340, 250, 116, { font: 'Mono', bold: true, alpha, color: time >= RACE.ours.answer ? 'good' : 'text' });
   write(`${SLOWER} times slower than it was`, 1340, 310, 32, { color: 'soft', alpha });
-  const steps = [[RACE.ours.runs, 'The machine runs', 'text'], [0.52, 'It touches a missing page', 'bad'], [RACE.ours.answer, 'It answers', 'good']];
+  const steps = [[RACE.ours.runs, 'The machine runs', 'text'], [0.52, 'It touches a missing page', time < 0.63 ? 'bad' : 'text'], [RACE.ours.answer, 'It answers', 'good']];
   steps.forEach(([when, said, color], nth) => write(said, 1340, 420 + nth * 66, 40, { bold: true, color, alpha: alpha * ease((time - when) * SLOWER / 0.4) }));
   legend(260, 850, [[CELL.learned, 'came first'], [CELL.waited, 'waited for'], [CELL.ours, 'here'], [CELL.empty, 'still to come']], alpha);
   write('Sketched squares', 1340, 780, 28, { color: 'soft', alpha });
@@ -170,17 +172,17 @@ function request(t) {
 }
 
 // 7. The storage server is killed. The terminal is recorded; the squares are a sketch. --------------------------------
-const PLAY = AT.kill + 1.5, FASTER = 2;
+const PLAY = AT.kill + 3.4, FASTER = 2;
 let KILL = 0, WAITS = 0, BACK = 0, OKS = [];
 const takes = (t) => (t < WAITS ? t - PLAY : WAITS - PLAY + (t - WAITS) * FASTER);
 function killCues() {
   const it = tape['killed-learning'], asked = it.marks('ran').at(-1), when = (time) => (time <= asked ? PLAY + time : PLAY + asked + (time - asked) / FASTER);
-  WAITS = PLAY + asked; KILL = when(it.said('is running') + 0.03); OKS = [1, 2, 3, 4].map((nth) => when(it.said(`file-${nth}: OK`))); BACK = WAITS + 0.7;
+  WAITS = PLAY + asked; KILL = when(it.said('is running') + 0.03); OKS = [1, 2, 3, 4].map((nth) => when(it.said(`file-${nth}: OK`))); BACK = WAITS + 0.6;
   cue(KILL, 'kill'); cue(BACK, 'back'); OKS.forEach((time, nth) => cue(time, 'ok', { nth }));
-  say('kill', 0.3, 4.3, 'Now we <bad>kill the storage server</bad>, just after a wake.');
-  say('kill', 4.3, 8.3, 'The machine waits for what it does not have yet.');
-  say('kill', 8.3, 12, 'Storage comes back, and goes on where it was.');
-  say('kill', 12, 17.1, 'Every page is checked before the machine sees it. <good>No byte is wrong.</good>');
+  say('kill', 0.2, 5.7, 'Now we <bad>kill the storage server</bad>, with most of the memory still on its way.');
+  say('kill', 5.7, 8.8, 'The machine waits for what it lacks.');
+  say('kill', 8.8, 12.6, 'Storage comes back, and goes on where it was.');
+  say('kill', 12.6, 18.1, 'Every page is checked before the machine sees it. <good>No byte is wrong.</good>');
   const got = (t) => (t < KILL ? 0.05 * clamp((t - PLAY - 1.9) / 0.15) : t < BACK ? 0.05 : Math.min(1, 0.05 + (t - BACK) / (OKS[3] - BACK - 0.6)));
   ours.go(AT.kill, grid(290, 668, 11.5), 0.9, 0.2).paint(AT.kill, (nth, t) => (nth < got(t) * ALL ? [...CELL.ours, 1] : learned.has(nth) && t > PLAY + 1.85 ? [...CELL.learned, 1] : [...CELL.empty, 1]), 0.6);
   const pool = grid(290, 232, 7.5);
@@ -189,7 +191,7 @@ function killCues() {
   theirs.go(BACK, pool, 0.6, 0.2).paint(BACK, plain(CELL.theirs), 0.5);
 }
 function kill(t) {
-  const alpha = during(t, AT.kill + 0.3, AT.tried + 0.05), dead = t >= KILL && t < BACK, it = tape['killed-learning'];
+  const alpha = during(t, AT.kill, AT.tried + 0.05), dead = t >= KILL && t < BACK, it = tape['killed-learning'];
   write(dead ? '<bad>storage server, killed</bad>' : 'storage server', 290, 104, 34, { align: 'center', bold: true, alpha });
   write('memory of the machine', 290, 880, 34, { align: 'center', bold: true, alpha });
   // What storage sends, on its way.
@@ -215,7 +217,7 @@ function kill(t) {
 const EACH = 2.95, tryAt = (nth) => AT.tried + 0.5 + nth * EACH, GATHER = tryAt(5), SHAPES = [[20, 38], [6, 104], [3, 176], [3, 200], [16, 48]];
 const spot = (kind, nth) => {
   const [across, pitch] = SHAPES[kind], many = facts.tried[kind][0], down = Math.ceil(many / across);
-  return { x: 1420 + (nth % across - (across - 1) / 2) * pitch, y: 430 + (Math.floor(nth / across) - (down - 1) / 2) * pitch, w: pitch * 0.8, h: pitch * 0.8 };
+  return { x: 1420 + (nth % across - (across - 1) / 2) * pitch, y: 474 + (Math.floor(nth / across) - (down - 1) / 2) * pitch, w: pitch * 0.8, h: pitch * 0.8 };
 };
 const whose = [];
 facts.tried.forEach(([many], kind) => { for (let nth = 0; nth < many; nth++) whose.push([kind, nth]); });
@@ -231,18 +233,18 @@ ours.paint(AT.tried, (nth, t) => {
   if (kind === 0 && own % 5 === 4 && at > turn + 0.12 && at < turn + 0.32) color = CELL.empty;
   if (kind === 1 && at > turn && at < turn + 0.45) color = CELL.waited;
   if (kind === 3 && at > turn && at < turn + 0.4) color = own % 2 ? CELL.learned : CELL.theirs;
-  if (kind === 4 && at > turn && at < turn + 0.3) color = walked.has(own) ? CELL.learned : CELL.theirs;
+  if (kind === 4 && at > turn && (at < turn + 0.3 || walked.has(own))) color = walked.has(own) ? CELL.learned : CELL.theirs;
   return [...color, seen];
 }, 0.75);
 // The copies step out of their machines.
 theirs.go(AT.tried, (nth, t) => (nth < 9 ? { ...spot(2, nth), x: spot(2, nth).x + 42 * ease((t - tryAt(2) - 0.4 - nth * 0.15) / 0.4), y: spot(2, nth).y + 22 * ease((t - tryAt(2) - 0.4 - nth * 0.15) / 0.4) } : nowhere(nth)), 0.5, 0)
   .paint(AT.tried, (nth, t) => (nth < 9 ? [...(t > tryAt(2) + 0.8 + nth * 0.15 ? hex('#4d9a5b') : CELL.ours), during(t, tryAt(2) + 0.3, tryAt(3) - 0.15, 0.2)] : [...CELL.empty, 0]), 0.3);
-const row = (kind) => 130 + kind * 152;
+const row = (kind) => 146 + kind * 164;
 ours.go(GATHER, (nth) => { if (!whose[nth]) return nowhere(nth); const [kind, own] = whose[nth]; return { x: 1090 + (own % 32) * 22, y: row(kind) - 46 + Math.floor(own / 32) * 22, w: 17, h: 17 }; }, 0.8, 0.5)
   .paint(GATHER + 0.35, (nth) => (whose[nth] ? [...CELL.good, 1] : [...CELL.empty, 0]), 0.4);
 facts.tried.forEach((_, nth) => cue(tryAt(nth), 'try', { nth })); cue(GATHER + 0.7, 'resolve');
 say('tried', 0.4, 4.8, 'We did our best to make it hand over wrong memory.');
-say('tried', GATHER - AT.tried + 0.2, 20.6, 'Every byte was compared, every time. <good>None was wrong.</good>');
+say('tried', GATHER - AT.tried + 0.2, 20.6, 'Every byte we wrote was compared, every time. <good>None was wrong.</good>');
 function tried(t) {
   const gone = during(t, AT.tried, AT.answers + 0.05);
   facts.tried.forEach(([many, what], kind) => {
@@ -262,8 +264,8 @@ for (const [squares, strokes, color] of [[theirs, bar('slow', 0), CELL.theirs], 
 }
 ROWS.forEach((one, nth) => cue(rowAt(nth), 'bar', { nth, long: one.slow }));
 say('answers', 0.3, 4.9, 'Seconds from waking the machine to its first right answer.');
-say('answers', 5.6, 9.6, 'With a fast disk there is less to win.');
-say('answers', 10.2, 15.6, 'Each is the middle of 4 to 10 wakes, in turns on one server.');
+say('answers', 5.1, 10.3, 'Each is the middle of 4 to 10 wakes, in turns on one server.');
+say('answers', 10.4, 15.5, 'The script that measured them, and all results, are in the repo.');
 function answers(t) {
   const alpha = during(t, AT.answers + 0.3, AT.built + 0.05);
   ROWS.forEach((one, nth) => {
@@ -282,30 +284,33 @@ function answers(t) {
 // 10. How it is built: one page on its way. ---------------------------------------------------------------------------
 const B = AT.built, HOLE = 15 * ACROSS + 24, machineAt = grid(330, 400, 13), PIECE = { x: 1640, y: 400, pitch: 42 };
 const slice = 3 * 8 + 5, sliceAt = (nth) => ({ x: PIECE.x + (nth % 8 - 3.5) * PIECE.pitch, y: PIECE.y + (Math.floor(nth / 8) - 3.5) * PIECE.pitch, w: 36, h: 36 });
-const STEP = { touch: B + 1.6, held: B + 2.6, told: B + 5.2, read: B + 6.6, check: B + 10.8, here: B + 12.4, note: B + 15.4, kept: B + 16.8, patches: B + 20.6 };
+const STEP = { touch: B + 1.6, held: B + 2.6, told: B + 5.2, read: B + 6.6, check: B + 10.8, here: B + 12.4, note: B + 15.4, kept: B + 16.8, patches: B + 20.5, plain: B + 21.2, full: B + 24.3 };
 const has = (nth, t) => (nth < 11 * ACROSS + 9 + Math.max(0, t - STEP.here) * 55 ? [...CELL.ours, 1] : learned.has(nth) ? [...CELL.learned, 1] : [...CELL.empty, 1]);
-ours.go(B, machineAt, 0.9, 0.3).paint(B, (nth, t) => (nth === HOLE ? (t < STEP.touch ? [...CELL.empty, 1] : t < STEP.here ? [...CELL.waited, 0.65 + 0.35 * Math.sin(t * 7)] : [...CELL.learned, 1]) : has(nth, t)), 0.6);
+ours.go(B, machineAt, 0.9, 0.3).paint(B, (nth, t) => (nth === HOLE ? (t < STEP.touch ? [...CELL.empty, 1] : t < STEP.here ? [...CELL.waited, 0.65 + 0.35 * Math.sin(t * 7)] : [...CELL.learned, 1]) : has(nth, t)), 0.6)
+  .paint(STEP.patches, (nth, t) => (nth < ALL * (t - STEP.plain) / (STEP.full - STEP.plain) ? [...CELL.theirs, 1] : [...CELL.empty, 1]), 0.4);
 theirs.go(B, (nth) => (nth < 64 ? sliceAt(nth) : { x: PIECE.x, y: PIECE.y, w: 2, h: 2 }), 0.8, 0.3)
-  .paint(B, (nth, t) => (nth >= 64 ? [...CELL.empty, 0] : nth === slice && t > STEP.read ? [...CELL.learned, t < STEP.check ? 1 : 0.25] : [...CELL.theirs, t > STEP.read ? 0.35 : 0.8]), 0.5);
-for (const [name, kind] of [['touch', 'touch'], ['told', 'step'], ['read', 'step'], ['check', 'check'], ['here', 'here'], ['kept', 'step'], ['patches', 'resolve']]) cue(STEP[name], kind);
+  .paint(B, (nth, t) => (nth >= 64 ? [...CELL.empty, 0] : nth === slice && t > STEP.read ? [...CELL.learned, t < STEP.check ? 1 : 0.25] : [...CELL.theirs, (t > STEP.read ? 0.35 : 0.8)]), 0.5)
+  .paint(STEP.patches, (nth) => [...CELL.theirs, nth < 64 ? 0.1 : 0], 0.4);
+for (const [name, kind] of [['touch', 'touch'], ['told', 'step'], ['read', 'step'], ['check', 'check'], ['here', 'here'], ['kept', 'step'], ['patches', 'off'], ['full', 'late']]) cue(STEP[name], kind);
 say('built', 0.4, 5.2, 'A processor touches a missing page. The <ours>kernel module</ours> lets it sleep.');
 say('built', 5.2, 10.4, 'The <ours>storage engine</ours> reads that page next: 16 KiB, where it read 1 MiB.');
 say('built', 10.4, 15.3, 'Its checksum is right: the page goes in, and the processor goes on.');
 say('built', 15.3, 20.5, 'The <ours>worker</ours> keeps what was touched first, for the next wake and for copies.');
 say('built', 20.5, 25.6, 'Switched off, or without what it needs, virtax loads everything first, as always.');
 function built(t) {
-  const alpha = during(t, B + 0.4, AT.credits + 0.05), hole = machineAt(HOLE), from = sliceAt(slice);
+  const shown = during(t, B + 0.4, AT.credits + 0.05), off = ease((t - STEP.patches) / 0.4), alpha = shown * mix(1, 0.22, off), hole = machineAt(HOLE), from = sliceAt(slice);
   const lit = (from, to) => 0.55 + 0.45 * during(t, from, to, 0.3);
   const box = (x, y, w, h, title, made, on) => { panel(x, y, w, h, alpha, COLOR.panel, on > 0.6 ? COLOR.ours : COLOR.line); write(title, x + 28, y + 54, 38, { bold: true, alpha: alpha * mix(0.75, 1, on) }); write(made, x + w - 28, y + 54, 30, { align: 'right', color: 'soft', alpha }); };
-  write('memory of the machine', 330, 190, 34, { align: 'center', bold: true, alpha });
+  write('memory of the machine', 330, 190, 34, { align: 'center', bold: true, alpha: shown });
   const inKernel = lit(STEP.touch, STEP.told + 0.3), inStorage = lit(STEP.told, STEP.here), inWorker = lit(STEP.note, STEP.patches);
   box(660, 150, 420, 500, 'Kernel module', 'Zig, C', inKernel);
   box(1160, 150, 700, 500, 'Storage engine', 'Rust', inStorage);
   box(660, 690, 1200, 170, 'Worker', 'Rust', inWorker);
   // Kernel module: a processor, awake or held.
-  const held = during(t, STEP.held, STEP.here, 0.25);
-  panel(700, 240, 340, 110, alpha, `rgb(${[mix(34, 90, held) | 0, mix(74, 34, held) | 0, mix(48, 40, held) | 0]})`, held > 0.5 ? COLOR.bad : COLOR.good);
-  write(held > 0.5 ? 'processor sleeps' : 'processor runs', 870, 307, 36, { align: 'center', bold: true, color: held > 0.5 ? 'bad' : 'good', alpha });
+  const held = during(t, STEP.held, STEP.here, 0.25), idle = off * (t < STEP.full ? 1 : 0), state = idle > 0.5 ? ['processor waits', 'theirs'] : held > 0.5 ? ['processor sleeps', 'bad'] : ['processor runs', 'good'];
+  const ground = [0, 1, 2].map((key) => mix(mix([34, 74, 48][key], [90, 34, 40][key], held), [30, 46, 76][key], idle) | 0);
+  panel(700, 240, 340, 110, shown, `rgb(${ground})`, COLOR[state[1]]);
+  write(state[0], 870, 307, 36, { align: 'center', bold: true, color: state[1], alpha: shown });
   write('knows which pages', 700, 420, 32, { color: 'soft', alpha }); write('are still to come', 700, 460, 32, { color: 'soft', alpha });
   write('notes what is', 700, 540, 32, { color: 'soft', alpha }); write('touched first', 700, 580, 32, { color: 'soft', alpha });
   // Storage engine: the order it brings in, and one piece of 1 MiB.
@@ -337,7 +342,7 @@ function built(t) {
     set(COLOR.ours, alpha * (p < 1 ? 1 : 0.95)); const size = mix(11, 32, p); draw.beginPath(); draw.roundRect(mix(a.x, b.x, p) - size / 2, mix(a.y, b.y, p) - Math.sin(p * Math.PI) * 60 - size / 2, size, size, 4); draw.fill();
   });
   write('checksum right', gate.x, gate.y + 88, 30, { align: 'center', bold: true, color: 'good', alpha: alpha * checked });
-  write('Not a program on top of virtax: <ours>eight patches to virtax itself</ours>', 960, 92, 42, { align: 'center', bold: true, alpha: alpha * ease((t - B - 0.6) / 0.4) });
+  write('Not a program on top of virtax: <ours>eight patches to virtax itself</ours>', 960, 92, 42, { align: 'center', bold: true, alpha: shown * ease((t - B - 0.6) / 0.4) });
 }
 
 // 11. What is not ours. -----------------------------------------------------------------------------------------------
@@ -388,7 +393,7 @@ async function prepare() {
   captions.sort((a, b) => a.from - b.from); cues.sort((a, b) => a.time - b.time);
 }
 /** A closer look: [from, to, x, y, how much]. */
-const LOOKS = () => [[WON, WON + 1.7, RIGHT, MIDDLE, 0.07], [TOUCH - 0.2, TOUCH + 1.6, 760, 620, 0.06]];
+const LOOKS = () => [[WON, WON + 1.7, RIGHT, MIDDLE - 80, 0.045], [TOUCH - 0.2, TOUCH + 1.6, 760, 620, 0.06]];
 window.seek = (t) => {
   draw.setTransform(1, 0, 0, 1, 0, 0); draw.globalAlpha = 1; draw.fillStyle = COLOR.back; draw.fillRect(0, 0, 1920, 1080);
   glow(960, 420, 1250, '#2a3a5c', 0.42);
