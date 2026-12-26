@@ -150,9 +150,9 @@ if (recordings['killed-learning'])
 
 // docs/results.md, "Safety": how often each was done, and that no byte was wrong in any.
 const TRIED = [
-  ['120', 'sleeps and wakes in a row, every fifth time back to sleep within 0.4 s of waking'],
-  ['16', 'times the storage server or the worker killed while memory was still arriving'],
-  ['6', 'copies started from a machine whose own memory was only half here'],
+  ['140', 'sleeps and wakes in a row, every fifth time back to sleep within 0.4 s of waking'],
+  ['24', 'times the storage server or the worker killed while memory was still arriving'],
+  ['9', 'copies started from a machine whose own memory was only half here'],
   ['6', 'wakes in turns on virtax as released and on ours, each reading what the other saved'],
   ['160', "steps of virtax's own soak, unchanged. 41 times a machine ran before its memory was whole"],
 ];

@@ -125,18 +125,18 @@ This counts Redis alone, not the guest's kernel, so a real wake needs somewhat m
 
 ## Safety: what we tried to break, 26 December 2026
 
-On our server, with `test/wake/hard.py`: a machine of 1.5 GiB with 768 MiB of random files in memory, whose checksums are compared, and a program that writes 64 MiB of numbers over and over and checks each one it reads back. Every wake started before the memory was whole where the table says *halfway*. No byte was wrong in any of them. `run/hard-5` is worker `1a48ab1a4b8c`; `run/hard-6` is worker `a60bc77b9b00`, the build the numbers below are from.
+On our server, with `test/wake/hard.py`: a machine of 1.5 GiB with 768 MiB of random files in memory, whose checksums are compared, and a program that writes 64 MiB of numbers over and over and checks each one it reads back. Every wake started before the memory was whole where the table says *halfway*. No byte was wrong in any of them. `run/hard-5` is worker `1a48ab1a4b8c`; `run/hard-6` is worker `a60bc77b9b00`; `run/hard-7` is `5501a4f366b7`, the last build, with all eight patches.
 
-| What | Times, in hard-5 and hard-6 |
+| What | Times, in hard-5, hard-6 and hard-7 |
 |---|---:|
-| Sleep and wake in a row, every fifth time put to sleep again within 0.4 s of waking | 100 and 20 |
-| Captured halfway, copied, and the copy put to sleep and woken | 3 and 3 |
-| Storage server killed halfway | 4 and 4 |
-| Worker killed halfway | 4 and 4 |
+| Sleep and wake in a row, every fifth time put to sleep again within 0.4 s of waking | 100, 20 and 20 |
+| Captured halfway, copied, and the copy put to sleep and woken | 3, 3 and 3 |
+| Storage server killed halfway | 4, 4 and 4 |
+| Worker killed halfway | 4, 4 and 4 |
 
-After a kill the files were read and right 23 to 29 s later. Most of that is not ours: systemd waits longer before each restart of a service that was killed often, 11 s the sixth time, and reading 768 MiB for the first time after a wake takes 14 s on this server with virtax as released too.
+After a kill the files were read and right 23 to 33 s later. Most of that is not ours: systemd waits longer before each restart of a service that was killed often, 11 s the sixth time, and reading 768 MiB for the first time after a wake takes 14 s on this server with virtax as released too.
 
-With the server nearly full it works too: machines holding 4.0 to 4.7 GiB of random files, on this server of 8 GB, with about 1.5 GiB free before each wake and mostly 250 to 590 MiB after it. 10 wakes, every byte right, the first answer after 664 to 1,487 ms (`hard.py full 10`, `run/full-1`, worker `a60bc77b9b00`).
+With the server nearly full it works too: machines holding 4.0 to 4.7 GiB of random files, on this server of 8 GB, with about 1.5 GiB free before each wake and mostly 250 to 630 MiB after it. 15 wakes, every byte right, the first answer after 535 to 1,487 ms (`hard.py full`, 10 in `run/full-1` with worker `a60bc77b9b00` and 5 in `run/hard-7`).
 
 ### Back to virtax as released, and forth
 
