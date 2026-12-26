@@ -19,17 +19,28 @@ def sh(machine, script):
     return vx("machine", "exec", machine, "--", "sh", "-c", script).stdout.strip()
 
 
-def machine(image, *command, memory="4G", env=()):
+def machine(image, *command, memory="4G", env=(), net=None):
     name = f"{tag}-{len(made_disks)}"
     disk = json.loads(vx("disk", "from-image", image, "--name", name, "--json").stdout)["id"]
     made_disks.append(disk)
     vx("disk", "wait", disk)
     more = [word for pair in env for word in ("--env", pair)]
+    if net:
+        more += ["--net", f"eth0={net}"]
     it = json.loads(vx("machine", "create", disk, "--name", name, "--cpus", "2", "--memory", memory, *more,
                        "--json", "--", *command).stdout)["id"]
     made_machines.append(it)
     vx("machine", "wait", it, "running")
     answers(it)
+    return it
+
+
+def caller(net, name):
+    """A small machine with curl, to which `name` is this server's own address."""
+    address = subprocess.run("ip -4 route get 1.1.1.1 | sed -n 's/.* src \\([^ ]*\\).*/\\1/p'", shell=True, text=True,
+                             capture_output=True, check=True).stdout.strip()
+    it = machine("docker.io/library/buildpack-deps:stable-curl", "sleep", "infinity", memory="512M", net=net)
+    vx("machine", "exec", it, "--", "sh", "-c", f"echo '{address} {name}' >>/etc/hosts")
     return it
 
 

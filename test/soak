@@ -1,0 +1,64 @@
+#!/bin/bash
+# virtax's own soak of sleeping and waking (worker/try/hibernation-soak of v0.1.21, unchanged) on our one server. It
+# walks machines at random through sleeps, wakes, pauses, stops, points and starts from them, and after each step
+# checks every page of the memory it wrote, that the machine went on from where it was, its disk and its clock.
+# Run on the server as root, with vx set up and no machine on the cluster:
+#
+#   test/soak [minutes] [seed]
+#
+# With POOL_SPEED=200M the pool is slowed as in test/wake/compare, so that more of the steps meet memory still on
+# its way. Its last line says PASS or FAIL, and the command ends the same way.
+set -euo pipefail
+minutes=${1:-20} seed=${2:-1}
+at=$(mktemp -d /root/soak.XXXXXX)
+trap 'rm -rf "$at"' EXIT
+from=https://raw.githubusercontent.com/boxd-sh/virtax/v0.1.21/worker/try
+curl -fsS --retry 3 -o "$at/hibernation-soak" "$from/hibernation-soak"
+curl -fsS --retry 3 -o "$at/alone.sh" "$from/alone.sh"
+(cd "$at" && sha256sum -c --quiet) <<'SUMS'
+8b0123d164dd8b95f7bfbcdf2881a92d37e7213893818d3dd2c154911646c728  hibernation-soak
+e983523bd85374aa7bb53fac235b190ec920b52b1207a3ab5e46b1a76700a273  alone.sh
+SUMS
+command -v jq >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get -qq install -y jq >/dev/null
+
+# The soak asks each worker over ssh for two things in its logs, where virtax's own machines keep them. Here the worker
+# is this server and its log is the journal, so this stands in for ssh and answers both.
+mkdir "$at/bin"
+cat >"$at/bin/ssh" <<'SSH'
+#!/bin/bash
+while [ "$1" = -o ]; do shift 2; done
+shift
+if [ "$1" != bash ]; then
+    journalctl -u virtax-worker -o cat -n 60 --no-pager
+    exit
+fi
+since=$4
+{
+    journalctl -u virtax-worker -u virtax-storage -o cat --no-pager --since "${since/T/ } UTC"
+    find /run/virtax/vmm -name '*.log' -newermt "$since UTC" -exec cat {} + 2>/dev/null
+} | sed 's/\x1b\[[0-9;]*m//g' |
+    grep -a -e "a device cannot go on" -e "cannot be had back from the storage server" -e "WARN.*differ" |
+    while IFS= read -r line; do
+        machine=$(grep -o 'mch_[a-z0-9]*' <<<"$line" | head -1)
+        printf 'journal\t%s\t%s\n' "${machine:-?}" "$line"
+    done
+SSH
+chmod +x "$at/bin/ssh"
+
+if [ -n "${POOL_SPEED:-}" ]; then
+    disk=/dev/$(lsblk -ndo pkname "$(findmnt -nT /var/lib/virtax -o SOURCE)")
+    systemctl set-property --runtime virtax-storage.service "IOReadBandwidthMax=$disk $POOL_SPEED"
+    # What the host remembers of the pool is not read from the disk, so it is made to forget.
+    while sleep 2; do echo 3 >/proc/sys/vm/drop_caches; done &
+    forgets=$!
+    trap 'kill "$forgets"; systemctl set-property --runtime virtax-storage.service "IOReadBandwidthMax="; rm -rf "$at"' EXIT
+    echo "== the pool gives $POOL_SPEED a second at most"
+fi
+began=$(date +%s)
+ended=0
+# Sized for a server of 8 GB: 1 GiB in the first machine, 256 to 512 MiB in the other two.
+PATH="$at/bin:$PATH" SOAK_MINUTES=$minutes SOAK_SEED=$seed SOAK_MACHINES=${SOAK_MACHINES:-3} \
+    SOAK_BIG_GIB=${SOAK_BIG_GIB:-1} SOAK_SIZE_MIN=${SOAK_SIZE_MIN:-256} SOAK_SIZE_MAX=${SOAK_SIZE_MAX:-512} \
+    bash "$at/hibernation-soak" worker-0 2>&1 || ended=$?
+echo "== machines that ran before their memory was there: $(journalctl -u 'virtax-*' -o cat --no-pager "--since=@$began" | grep -c 'the machine starts on memory still on its way' || true)"
+exit "$ended"

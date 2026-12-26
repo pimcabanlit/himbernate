@@ -27,7 +27,9 @@ virtax says this itself. Its post [It's all my faults](https://virtax.dev/blog/i
 5. **The worker starts the machine** when each layer is whole or expected, and leaves the rest arriving.
 6. **What a wake used first is remembered.** It is kept with the sleeping machine, and the next wake loads it before anything faults on it.
 
-All six are built, in `patches/`. As built, starting early (steps 1 to 5):
+7. **Of a piece of memory, only what is needed first is read first.** virtax reads and checks a layer in pieces of 1 MiB. A checksum for every 16 KiB lets storage read and check a small part.
+
+All seven are built, in `patches/`. As built, starting early (steps 1 to 5):
 
 - Storage tells the list with `Incoming::expect` and hears what is asked with `Incoming::wanted`. A layer takes pages only from its list, only whole, and never lays over one that is here.
 - A page is asked for by the fault that needs it, also by one that may not wait (KVM's asynchronous page fault asks, then tries again).
@@ -54,11 +56,20 @@ The first version ran early and learned, and a machine still took long to answer
 
 - **A priority does not help.** Storage and the machines are in control groups of their own, and Linux weighs groups against each other first: a priority counts only within one. So each thread that hands in the rest reads how long it stood in line for a processor (`/proc/thread-self/schedstat`). If it did stand in line, someone else wanted that processor, and it stays away for eight times as long, at most 10 ms after each piece. On an idle host it never waits.
 - **Half of the host's processors at most** hand in the rest, over all machines that wake at the time, in steps of 64 KiB: the kernel gives a machine's thread the processor at the end of a call, seldom within one.
-- **Eight threads each hear one page** that a machine waits for, and read, check and hand in what it asked for themselves, with no queue in between. The first page asked for in a piece brings the 64 KiB around it. The second brings all of the piece, once.
+- **Eight threads each hear one page** that a machine waits for, and read, check and hand in what it asked for themselves, with no queue in between. The first page asked for in a piece brings the 64 KiB around it. All of the piece comes, once, when the machine reads on from there or comes back a fourth time. A layer that can't be read in parts (below) is read a whole piece at a time: then what else was read is kept and handed in later, not read twice.
 - **A page that is asked for wakes one of them, and one that is laid wakes only who waits for it.** A fault asks once, and again after a second, in case storage started anew.
 - **Reads go past the host's file cache** into buffers the engine has a fixed number of, since copying out of the cache cost more than the reading. If the disk does not allow that, they are read as virtax reads them.
-- Between 2 and 16 pieces are read ahead, as many as keep the threads that hand them in busy.
-- Each piece's checksum is checked before any of it is handed in, whichever way it came. The first failure stops the whole bring, and the worker orders it again.
+- Between 2 and 16 pieces are read ahead: as many as keep the threads that hand them in busy, and no more than the pool reads side by side. Storage measures that: if twice as many reads at once don't bring at least a quarter more, they only stand in line, and so would a page a machine waits for, behind them. It tries one more again now and then, since a pool may be slow for only a moment.
+- The checksum of what was read is checked before any of it is handed in, whichever way it came. The first failure stops the whole bring, and the worker orders it again.
+
+Reading in parts (step 7):
+
+On a disk with the speed of a network volume, the waiting moved from the processors to the disk. A machine that waited for one page waited for 1 MiB. What it used first when it last woke, 64 MiB in stretches of 64 KiB, lay in so many pieces that reading those took several times as long as the 64 MiB would.
+
+- A save writes the checksum of each 16 KiB as well, 4 bytes each, behind the layer's data. The index says where they are and what their own checksum is, in bytes that no virtax so far looks at.
+- So **virtax as released reads what we save, and we read what it saved**: without those checksums, or if they are damaged, a layer comes in whole pieces. If the pool has no room for them, the layer is saved without them, and a machine can sleep wherever virtax's own could.
+- What a machine used first is read in as few reads as lie close together, at most 16 at once. If it used half of a piece or more, all of the piece is read.
+- A pool in a bucket is still read in whole pieces: each read there takes long, however small it is.
 
 ## What could go wrong
 

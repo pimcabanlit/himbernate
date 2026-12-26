@@ -1,0 +1,9 @@
+{
+  "name": "himbernate-video",
+  "private": true,
+  "dependencies": {
+    "@fontsource/inter": "^6.0.0",
+    "@fontsource/jetbrains-mono": "^6.0.0",
+    "@xterm/xterm": "^6.0.0"
+  }
+}

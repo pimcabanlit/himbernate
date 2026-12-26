@@ -32,6 +32,9 @@ fetch)
     in_tree checkout -q -b himbernate "$commit"
     shopt -s nullglob
     patches=("$PWD"/patches/*.patch)
+    # git takes no patch without a name for who applies it, which a new computer has none of.
+    in_tree config user.name >/dev/null || in_tree config user.name himbernate
+    in_tree config user.email >/dev/null || in_tree config user.email himbernate@localhost
     [ ${#patches[@]} = 0 ] || in_tree am -q --3way "${patches[@]}"
     echo "upstream: $tag with ${#patches[@]} patches, in $tree, on the branch himbernate"
     ;;

@@ -1,5 +1,6 @@
 #!/bin/bash
-# Gives a Claude Code cloud container (Ubuntu 24.04) what building virtax takes. About a minute; safe to run again.
+# Gives a computer with Ubuntu (a cloud container with 24.04, or the server with 26.04) what building virtax takes.
+# About a minute; safe to run again.
 # virtax's own ./setup does more, but needs ziglang.org and apt.llvm.org, which the container can't reach.
 set -euo pipefail
 
@@ -20,6 +21,13 @@ say "packages"
 apt-get update -qq
 apt-get install -y -qq bc bison build-essential busybox-static cpio e2fsprogs erofs-utils flex libelf-dev libssl-dev kmod linux-headers-gcp python3-venv qemu-system-x86 rpm shellcheck zstd >/dev/null
 
+# For the program that takes container images apart. The cloud container has one.
+command -v go >/dev/null || apt-get install -y -qq golang-go >/dev/null
+
+if ! command -v rustup >/dev/null; then
+    say "rustup"
+    curl -fsSL --retry 3 https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none >/dev/null 2>&1
+fi
 say "Rust $rust, and $rust_ebpf for the eBPF programs"
 rustup toolchain install "$rust" --profile minimal --component clippy,rustfmt >/dev/null 2>&1
 rustup toolchain install "$rust_ebpf" --profile minimal --component rust-src >/dev/null 2>&1
@@ -43,6 +51,4 @@ fi
 say "gitleaks $gitleaks, for scripts/check"
 command -v gitleaks >/dev/null || GOBIN=/usr/local/bin go install "github.com/zricethezav/gitleaks/v8@$gitleaks" >/dev/null 2>&1
 
-headers=$(find /usr/src -maxdepth 1 -name 'linux-headers-*-gcp' | sort -V | tail -1)
-say "done. To build virtax's worker, its module included:"
-echo "  cd upstream && VIRTAX_KERNEL_HEADERS=$headers cargo build --release --locked -p virtax-worker"
+say "done. Next: scripts/upstream fetch, then scripts/pack <directory>"
