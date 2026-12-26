@@ -1,46 +1,30 @@
 <!doctype html>
 <meta charset="utf-8">
 <title>Himbernate</title>
-<link rel="stylesheet" href="node_modules/@xterm/xterm/css/xterm.css">
 <style>
   @font-face { font-family: Mono; src: url(node_modules/@fontsource/jetbrains-mono/files/jetbrains-mono-latin-400-normal.woff2); }
   @font-face { font-family: Mono; font-weight: 700; src: url(node_modules/@fontsource/jetbrains-mono/files/jetbrains-mono-latin-700-normal.woff2); }
   @font-face { font-family: Sans; src: url(node_modules/@fontsource/inter/files/inter-latin-400-normal.woff2); }
   @font-face { font-family: Sans; font-weight: 700; src: url(node_modules/@fontsource/inter/files/inter-latin-700-normal.woff2); }
-  :root { --back: #11151c; --panel: #1a202b; --line: #2c3545; --text: #e8edf5; --soft: #9aa7bb; --ours: #ffb454; --theirs: #7aa2d6; --good: #7fd08a; --bad: #f07178; --bar-ours: #d98a1f; --bar-theirs: #4a86c9; }
-  * { box-sizing: border-box; margin: 0; }
-  body { width: 1920px; height: 1080px; overflow: hidden; background: var(--back); color: var(--text); font: 34px/1.4 Sans; }
-  section { position: absolute; inset: 0; padding: 70px 90px 190px; display: none; flex-direction: column; }
-  section.on { display: flex; }
-  h1 { font-size: 120px; letter-spacing: -3px; line-height: 1.1; }
-  h2 { font-size: 54px; letter-spacing: -1px; line-height: 1.2; margin-bottom: 34px; }
-  .caption { position: absolute; left: 90px; right: 90px; bottom: 56px; min-height: 96px; font-size: 40px; line-height: 1.3; display: flex; align-items: center; }
-  .soft { color: var(--soft); } .ours { color: var(--ours); } .theirs { color: var(--theirs); } .good { color: var(--good); } .bad { color: var(--bad); }
-  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; flex: 1; min-height: 0; }
-  .panel { background: var(--panel); border: 2px solid var(--line); border-radius: 18px; padding: 26px 28px; display: flex; flex-direction: column; overflow: hidden; }
-  .panel header { display: flex; justify-content: space-between; align-items: baseline; font-size: 34px; font-weight: 700; margin-bottom: 18px; }
-  .clock { font: 700 76px/1 Mono; font-variant-numeric: tabular-nums; }
-  .terminal { flex: 1; min-height: 0; }
-  .xterm-viewport { overflow: hidden !important; }
-  table { border-collapse: collapse; width: 100%; font-size: 38px; }
-  td, th { text-align: right; padding: 20px 16px; border-bottom: 2px solid var(--line); font-variant-numeric: tabular-nums; }
-  td:first-child, th:first-child { text-align: left; } th { color: var(--soft); font-weight: 400; }
-  h3 { font-size: 34px; font-weight: 400; color: var(--soft); margin: 20px 0 12px; }
-  .legend { display: flex; align-items: center; gap: 14px; margin-top: -14px; } .legend i { flex: none; width: 20px; height: 20px; border-radius: 5px; } .legend i:not(:first-child) { margin-left: 14px; }
-  .bars { display: grid; grid-template-columns: 520px 1fr; align-items: center; margin-bottom: 18px; }
-  .bar { display: flex; align-items: center; gap: 16px; height: 36px; margin: 2px 0; font-size: 30px; } .bar b { height: 30px; border-radius: 0 4px 4px 0; } .bar em { font-style: normal; font-variant-numeric: tabular-nums; }
-  .tried { display: grid; grid-template-columns: 190px 1fr; gap: 34px 50px; align-items: baseline; } .tried b { font-size: 76px; text-align: right; color: var(--ours); line-height: 1; } .tried p { font-size: 38px; margin: 0; line-height: 1.35; }
-  .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 40px; } .cards p { font-size: 38px; line-height: 1.45; } .cards header span:last-child { font-weight: 400; font-size: 30px; }
-  ul { padding-left: 44px; font-size: 42px; line-height: 1.4; } li { margin-bottom: 26px; } code { font: 38px Mono; }
+  body { margin: 0; background: #0f131a; }
+  canvas { display: block; width: 100vw; height: auto; }
 </style>
 <body>
-<div id="stage"></div>
-<div class="caption" id="caption"></div>
+<canvas id="film" width="1920" height="1080"></canvas>
 <script src="node_modules/@xterm/xterm/lib/xterm.js"></script>
 <script>const recordings = {};</script>
 <script src="recordings/all.js"></script>
+<script src="facts.js"></script>
+<script src="tools.js"></script>
+<script src="scenes.js"></script>
 <script>
-  // The terminals measure their letters once, so the letters are here first.
-  Promise.all(['23px Mono', '700 23px Mono', '34px Sans', '700 34px Sans'].map((font) => document.fonts.load(font)))
-    .then(() => document.body.append(Object.assign(document.createElement('script'), { src: 'scenes.js' })));
+  // Letters are measured once, so the fonts are here first. Then `seek(t)` draws the picture at second t.
+  // Opened by hand with #play, the page plays itself, without sound.
+  Promise.all(['Mono', 'Sans'].flatMap((name) => [`28px ${name}`, `700 28px ${name}`]).map((font) => document.fonts.load(font)))
+    .then(prepare).then(() => {
+      window.ready = true;
+      if (location.hash !== '#play') return;
+      const began = performance.now();
+      (function next() { seek((performance.now() - began) / 1000 % filmLength); requestAnimationFrame(next); })();
+    });
 </script>

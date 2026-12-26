@@ -104,7 +104,7 @@ Every answer was right.
 | 200 MB/s | 19,295 (17,289 to 20,532) | 15,525 (15,368 to 15,993) |
 | as fast as the disk is | 15,553 (13,660 to 15,676) | 14,418 (14,051 to 15,060) |
 
-So when it happens, the answer comes no later than on virtax as released. But **it happened more often with ours**, 8 of 49 times against 1 of 56, which is more than chance explains well. We don't know why. One guess: Node collects some seconds after it was busy, and our machines are put to sleep at another point of that, since they wake sooner. Another: a small collection, which nobody notices when all memory is here, waits for memory when it is not (the one of 4.6 s was such a one). A machine that sleeps because it was idle for minutes should meet it less often; that is not measured.
+So when it happens, the answer comes no later than on virtax as released. But **it happened more often with ours**, 7 of 45 times with learning against 1 of 56 (and 1 of 4 without learning), which is more than chance explains well. We don't know why. One guess: Node collects some seconds after it was busy, and our machines are put to sleep at another point of that, since they wake sooner. Another: a small collection, which nobody notices when all memory is here, waits for memory when it is not (the one of 4.6 s was such a one). A machine that sleeps because it was idle for minutes should meet it less often; that is not measured.
 
 ### What a first touch costs on this server
 

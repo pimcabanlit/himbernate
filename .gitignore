@@ -25,3 +25,4 @@ target-fast/
 # What the video is made with, and the video itself, which is handed in elsewhere
 video/node_modules
 video/*.mp4
+video/*.wav

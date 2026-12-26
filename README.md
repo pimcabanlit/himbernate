@@ -96,7 +96,7 @@ python3 test/wake/programs.py himbernate 5 redis
 
 ### Not solved
 
-A program that wants all of its memory at once gets little from an early start. When Node's garbage collector runs just as its machine wakes, the answer takes 5 to 16 seconds. On virtax as released it then takes as long or longer, but we met it less often there: once in 56 requests, against 8 in 49 on ours. [What we know of it](docs/results.md).
+A program that wants all of its memory at once gets little from an early start. When Node's garbage collector runs just as its machine wakes, the answer takes 5 to 16 seconds. On virtax as released it then takes as long or longer, but we met it less often there: once in 56 requests, against 7 in 45 on ours. [What we know of it](docs/results.md).
 
 Not tried: moving a machine to another server while its memory is still arriving (we have one server; a move waits for all of it first), a pool in a bucket, and virtax's `put_away`, which is off unless set. virtax [fixed a bug in that](https://github.com/boxd-sh/virtax/commit/9830280d5c436207023d5d884723897212602b8f) after v0.1.21, and two rare races in its kernel module ([one](https://github.com/boxd-sh/virtax/commit/0814a60a04b585dd68a6ccf7e0245a501b849b3a), [two](https://github.com/boxd-sh/virtax/commit/9bdc2e43f69fe8dadc7b92e885b6b78e34a05098)), on 25 December. This build is on v0.1.21 and has none of the three.
 
