@@ -148,14 +148,35 @@ if (recordings['killed-learning'])
     };
   });
 
+// docs/results.md, "Safety": how often each was done, and that no byte was wrong in any.
+const TRIED = [
+  ['120', 'sleeps and wakes in a row, every fifth time back to sleep within 0.4 s of waking'],
+  ['16', 'times the storage server or the worker killed while memory was still arriving'],
+  ['6', 'copies started from a machine whose own memory was only half here'],
+  ['6', 'wakes in turns on virtax as released and on ours, each reading what the other saved'],
+  ['160', "steps of virtax's own soak, unchanged. 41 times a machine ran before its memory was whole"],
+];
+scene(18, [
+  [0, 'We did our best to make it hand over wrong memory.'],
+  [12, 'Every byte was compared, every time. <b class="good">None was wrong.</b>'],
+], (section) => {
+  section.innerHTML = `<h2>What else we did to it</h2><div class="tried">${TRIED.map(([times, what]) => `<b>${times}</b><p>${what}</p>`).join('')}</div>`;
+  const cells = [...section.querySelectorAll('.tried > *')];
+  return (at) => {
+    const shown = cells.map((_, nth) => ease((at - 0.6 - Math.floor(nth / 2) * 1.9) / 0.5));
+    cells.forEach((cell, nth) => { cell.style.opacity = shown[nth]; });
+    return shown.join();
+  };
+});
+
 // docs/results.md: the first right answer, medians.
 const ANSWERS = [
   ['On a pool of 200 MB a second', 18, [['Redis, 2 million keys', 12.934, 0.742], ['PostgreSQL, 10 million rows', 17.453, 2.484]]],
-  ['On a fast disk in the server', 18, [['Redis', 3.98, 0.7], ['PostgreSQL', 5.61, 1.38], ['Node, 2.5 million objects', 2.17, 0.61]]],
+  ['On a fast disk in the server', 18, [['Redis', 4.97, 0.84], ['PostgreSQL', 7.752, 1.68], ['Node, 2.5 million objects', 2.948, 0.753]]],
 ];
 scene(18, [
   [0, 'Seconds from asking for the machine to its first right answer. Shorter is better.'],
-  [9, 'Each number is the middle of 4 to 14 wakes, the ways taking turns on one server. Script and results are in the repo.'],
+  [9, 'Each number is the middle of 4 to 10 wakes, the ways taking turns on one server. Script and results are in the repo.'],
 ], (section) => {
   section.innerHTML = `<h2>First right answer after a wake</h2>
     <p class="legend"><i style="background:var(--bar-theirs)"></i>virtax 0.1.21 <i style="background:var(--bar-ours)"></i>Himbernate</p>

@@ -31,31 +31,41 @@ The row with 1 GiB in use is a cached file here too. The single wakes of Redis t
 
 ## Real programs, three ways, 26 December 2026
 
-The proof of what Himbernate does. *Released* is virtax v0.1.21; *early* is our build with `learn = false`, so that a machine runs before its memory is whole; *learning* is our build as it is. Worker `009c5ea5e0be` as released and `a60bc77b9b00` as ours, in `run/compare-1`, and once more for Redis and PostgreSQL in `run/slow-1` (without a slower disk, despite its name).
+The proof of what Himbernate does. *Released* is virtax v0.1.21 (worker `009c5ea5e0be`); *early* is our build with `learn = false`, so that a machine runs before its memory is whole; *learning* is our build as it is, with all eight patches (`5501a4f366b7`). In `run/film-1`.
 
-Made with `test/wake/compare`: each program gets a machine with 2 CPUs and 3 GiB, 2.3 to 3.1 GiB of it in use, or 1.0 to 1.1 for Node. It sleeps, the host's file cache is dropped, and it wakes and is asked for something picked at random, whose right answer is known. The three ways take turns, each time with a new machine and 5 or 6 wakes, of which the first does not count, as nothing is learned before it. So each row is 14 wakes, and 10 for Node: the median, and the least and most.
+Made with `test/wake/compare`: each program gets a machine with 2 CPUs and 3 GiB, 2.3 to 3.1 GiB of it in use, or 1.0 to 1.1 for Node. It sleeps, the host's file cache is dropped, and it wakes and is asked for something picked at random, whose right answer is known. The three ways take turns, each time with a new machine and 6 wakes, of which the first does not count, as nothing is learned before it. So each row is 10 wakes, by two machines: the median, and the least and most.
 
 | Program | Way | Running | First right answer | 100 more answers | All memory here |
 |---|---|---:|---:|---:|---:|
-| Redis, 2 million keys | released | 3,702 (2,799 to 4,955) | 3,982 (3,074 to 5,262) | 4,682 (3,709 to 6,035) | 3,702 |
-| | early | 194 (119 to 287) | 676 (557 to 1,007) | 2,362 (2,111 to 3,690) | 3,754 |
-| | learning | 339 (299 to 536) | 705 (619 to 888) | 2,560 (1,911 to 3,249) | 4,282 |
-| PostgreSQL, 10 million rows | released | 4,932 (3,784 to 6,971) | 5,605 (4,450 to 7,817) | 5,996 (4,846 to 8,263) | 4,932 |
-| | early | 202 (130 to 294) | 1,546 (1,346 to 2,053) | 2,623 (2,331 to 3,270) | 4,471 |
-| | learning | 233 (150 to 444) | 1,379 (1,188 to 1,743) | 2,404 (2,142 to 2,833) | 4,646 |
-| Node, 2.5 million objects | released | 1,882 (1,530 to 2,244) | 2,172 (1,791 to 2,525) | 2,671 (2,163 to 3,212) | 1,882 |
-| | early | 162 (124 to 272) | 724 (633 to 891) | 1,770 (1,589 to 2,056) | 2,164 |
-| | learning | 248 (198 to 533) | 614 (497 to 910) | 1,522 (1,355 to 4,822) | 2,064 |
+| Redis, 2 million keys | released | 4,662 (4,148 to 5,956) | 4,970 (4,418 to 6,274) | 5,682 (5,182 to 7,002) | 4,662 |
+| | early | 272 (155 to 346) | 945 (630 to 1,147) | 3,006 (2,199 to 3,817) | 5,842 |
+| | learning | 446 (358 to 715) | 840 (727 to 1,140) | 2,950 (2,259 to 3,908) | 5,519 |
+| PostgreSQL, 10 million rows | released | 6,970 (5,607 to 8,890) | 7,752 (6,267 to 9,699) | 8,222 (6,714 to 10,225) | 6,970 |
+| | early | 249 (148 to 343) | 1,670 (1,273 to 1,887) | 2,702 (2,148 to 3,186) | 5,309 |
+| | learning | 338 (183 to 487) | 1,680 (1,295 to 2,459) | 2,742 (1,995 to 3,490) | 5,462 |
+| Node, 2.5 million objects | released | 2,634 (1,503 to 3,489) | 2,948 (1,780 to 3,867) | 3,416 (2,203 to 4,546) | 2,634 |
+| | early | 216 (144 to 364) | 859 (634 to 1,135) | 2,328 (1,677 to 3,620) | 3,128 |
+| | learning | 366 (244 to 458) | 753 (621 to 950) | 1,740 (1,544 to 3,784) | 2,446 |
 
-Times count from asking virtax to wake the machine. *100 more answers* is until all 101 are in. The same hundred take a machine that did not sleep 0.5 to 0.6 s for Redis, 0.13 s for PostgreSQL and 0.2 s for Node: each answer starts a client in the machine.
+Times count from asking virtax to wake the machine. *100 more answers* is until all 101 are in. The same hundred take a machine that did not sleep about 0.6 s for Redis, 0.16 s for PostgreSQL and 0.27 s for Node: each answer starts a client in the machine.
 
 What it says:
 
-- The first answer comes 5.6 (Redis), 4.1 (PostgreSQL) and 3.5 times (Node) as soon as on virtax as released, and the hundred and first 1.8, 2.5 and 1.8 times.
-- All of the memory is here about as soon as before: 6% sooner for PostgreSQL, 10% later for Node and 16% later for Redis.
-- **Learning adds little here**, with a disk in the same server: the first answers of PostgreSQL and Node come 11% and 15% sooner with it. Redis, asked for a random key each time, gets nothing from it: 4% later, as what is loaded first competes with the start. *See the slower disk below*, where it adds more.
-- One of Node's wakes with learning took 4.8 s for its hundred answers. Most likely Node's garbage collector: see the web requests below. virtax's own took up to 3.2 s.
-- Putting a machine to sleep takes 0.4 to 0.6 s, 0.04 to 0.12 s of it more than on virtax as released.
+- The first answer comes 5.9 (Redis), 4.6 (PostgreSQL) and 3.9 times (Node) as soon as on virtax as released, and the hundred and first 1.9, 3.0 and 2.0 times.
+- All of the memory is here about as soon as before: 22% sooner for PostgreSQL, 7% sooner for Node and 18% later for Redis.
+- **Learning adds little here**, with a disk in the same server: the first answers of Redis and Node come 11% and 12% sooner with it, and PostgreSQL's no sooner. *See the slower disk below*, where it adds more.
+- Putting a machine to sleep takes longer than on virtax as released: 0.78 s against 0.53 for Redis, 0.82 against 0.62 for PostgreSQL, 0.52 against 0.48 for Node.
+- The server itself was slower in this run than a few hours before, for all three ways. That is why the ways take turns.
+
+The same test on our sixth build (`a60bc77b9b00`, before memory was read in parts), in `run/compare-1` and `run/slow-1`, 14 wakes a row and 10 for Node:
+
+| Program | First right answer: released | early | learning |
+|---|---:|---:|---:|
+| Redis | 3,982 | 676 | 705 |
+| PostgreSQL | 5,605 | 1,546 | 1,379 |
+| Node | 2,172 | 724 | 614 |
+
+That is 5.6, 4.1 and 3.5 times as soon. So reading in parts changed little on this disk; it is for slower ones.
 
 ### On a slower disk, 26 December 2026
 

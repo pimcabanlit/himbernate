@@ -6,14 +6,14 @@
 
 | First right answer after a wake | virtax 0.1.21 | Himbernate | |
 |---|---:|---:|---:|
-| Redis, 2 million keys | 3,982 ms | **705 ms** | 5.6 times as soon |
-| PostgreSQL, 10 million rows | 5,605 ms | **1,379 ms** | 4.1 times |
-| Node, 2.5 million objects | 2,172 ms | **614 ms** | 3.5 times |
+| Redis, 2 million keys | 4,970 ms | **840 ms** | 5.9 times as soon |
+| PostgreSQL, 10 million rows | 7,752 ms | **1,680 ms** | 4.6 times |
+| Node, 2.5 million objects | 2,948 ms | **753 ms** | 3.9 times |
 | **On a slower disk,** 200 MB a second: Redis | 12,934 ms | **742 ms** | 17 times |
 | PostgreSQL | 17,453 ms | **2,484 ms** | 7 times |
 | A web request that wakes a Node machine, also at 200 MB a second | 5,952 ms | **1,327 ms** | 4.5 times |
 
-Medians of 4 to 14 wakes, with 2.3 to 3.1 GiB in use (Node 1.0 to 1.1), on a server with 2 CPUs. [How this was measured, and what is not better](docs/results.md).
+Medians of 4 to 15 wakes, with 2.3 to 3.1 GiB in use (Node 1.0 to 1.1), on a server with 2 CPUs. [How this was measured, and what is not better](docs/results.md).
 
 ## What it does
 
