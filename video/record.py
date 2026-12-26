@@ -6,13 +6,14 @@
 It prints the recording as one line of base64 between two marks, for video/render to play at the speed it had. Nothing
 in it is acted: the commands run, and their output is what they said. Only the typing is.
 """
-import base64, json, os, pty, random, select, sys, time, zlib
+import base64, json, os, pty, random, re, select, sys, time, zlib
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../test/wake"))
 from kinds import Node
 from virtax import answers, caller, done, forget_files, journal, machine, sh, sleep, tag, vx
 
 scene, way = sys.argv[1], sys.argv[2]
+TAKES = 7
 COLUMNS, ROWS = {"request": (54, 19)}.get(scene, (78, 18))
 events, began = [], time.monotonic()
 
@@ -86,20 +87,26 @@ def request():
             vx("machine", "wake", it, "--wait")
             answers(it, *node.ask(random.randrange(node.many)))
             time.sleep(20)
-        sleep(it)
-        time.sleep(3)
-        forget_files()
-        events.clear()
-        globals()["began"] = time.monotonic()
-        since = time.time()
-        run("vx machine get $M | head -8", {"M": it})
-        time.sleep(1)
-        mark("asked")
-        run(ask % 1234567, within=client)
-        time.sleep(2)
-        mark("end")
-        print("\n".join(line for line in journal(since) if "was brought" in line or "on memory still" in line), flush=True)
-        time.sleep(15)
+        # One wake may be a lucky or an unlucky one: the video shows the middle one of TAKES.
+        takes = []
+        for _ in range(TAKES):
+            sleep(it)
+            time.sleep(3)
+            forget_files()
+            events.clear()
+            globals()["began"] = time.monotonic()
+            run("vx machine get $M | head -8", {"M": it})
+            time.sleep(1)
+            wrote = run(ask % random.randrange(node.many), within=client)
+            time.sleep(2)
+            mark("end")
+            took = re.search(r"200, ([0-9.]+) s", wrote)
+            takes.append((float(took[1]) if took else float("inf"), list(events)))
+            print(f"request: {wrote.split()}", flush=True)
+            time.sleep(25)
+        takes.sort(key=lambda take: take[0])
+        events[:] = takes[len(takes) // 2][1]
+        print("the middle one took", takes[len(takes) // 2][0], "s", flush=True)
     finally:
         if host:
             vx("host", "remove", host, check=False)

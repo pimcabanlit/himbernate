@@ -106,7 +106,7 @@ scene(30, [
 if (recordings['request-released'] && recordings['request-learning'])
   scene(24, [
     [0, 'A web server with 2.5 million items in memory sleeps on both. Now somebody asks it for one.'],
-    [9, 'The same server, the same machine, the same request. Storage gives 200 MB a second.'],
+    [9, 'Same server, same kind of machine, storage at 200 MB a second. Each is <b>the middle one of 7</b> wakes, not the best.'],
   ], (section) => {
     section.innerHTML = `<h2>A request wakes a sleeping machine</h2><div class="two">
       ${['released', 'learning'].map((way) => `<div class="panel"><header><span class="${way === 'learning' ? 'ours' : 'theirs'}">${way === 'learning' ? 'Himbernate' : 'virtax 0.1.21'}</span>
