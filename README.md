@@ -6,14 +6,14 @@
 
 | First right answer after a wake | virtax 0.1.21 | Himbernate | |
 |---|---:|---:|---:|
-| Redis, 2 million keys | 3,982 ms | **705 ms** | 5.6 times as soon |
-| PostgreSQL, 10 million rows | 5,605 ms | **1,379 ms** | 4.1 times |
-| Node, 2.5 million objects | 2,172 ms | **614 ms** | 3.5 times |
+| Redis, 2 million keys | 4,970 ms | **840 ms** | 5.9 times as soon |
+| PostgreSQL, 10 million rows | 7,752 ms | **1,680 ms** | 4.6 times |
+| Node, 2.5 million objects | 2,948 ms | **753 ms** | 3.9 times |
 | **On a slower disk,** 200 MB a second: Redis | 12,934 ms | **742 ms** | 17 times |
 | PostgreSQL | 17,453 ms | **2,484 ms** | 7 times |
-| A web request that wakes a Node machine, also at 200 MB a second | 5,952 ms | **1,327 ms** | 4.5 times |
+| A web request that wakes a Node machine, also at 200 MB a second | 6,170 ms | **1,079 ms** | 5.7 times, [but 7 of 45 took 5 to 16 s](#not-solved) |
 
-Medians of 4 to 14 wakes, with 2.3 to 3.1 GiB in use (Node 1.0 to 1.1), on a server with 2 CPUs. [How this was measured, and what is not better](docs/results.md).
+Medians of 4 to 56 wakes, with 2.3 to 3.1 GiB in use (Node 1.0 to 1.1), on a server with 2 CPUs. [How this was measured, and what is not better](docs/results.md).
 
 ## What it does
 
@@ -23,7 +23,7 @@ Himbernate changes virtax itself, so that:
 
 1. **The machine runs at once.** virtax's kernel module knows which pages are still to come. When the machine touches one, it waits for that page alone, and storage fetches it before anything else.
 2. **It learns.** The module notes what a machine touches first after a wake. That is kept with the sleeping machine, and the next wake loads it first. A copy of the machine starts with what its parent learned.
-3. **It reads only what is needed.** Each 16 KiB of a sleeping machine's memory has a checksum of its own, so a page the machine waits for no longer costs reading the whole 1 MiB around it. What we save is laid out so that virtax as released can still read it, and we read what it saved.
+3. **It reads only what is needed.** Each 16 KiB of a sleeping machine's memory has a checksum of its own, so a page the machine waits for no longer costs reading the whole 1 MiB around it. virtax as released can still read what we save, and we read what it saved: a machine that slept on one woke on the other, six times, with every byte right.
 4. **It stays out of the way.** The rest of the memory loads behind the running machine, and steps back whenever the machine wants a processor.
 5. **It never hands over a wrong byte.** Each checksum is checked before the machine can see it. Kill the storage server or the worker halfway, put the machine back to sleep halfway, or copy it halfway: it goes on, with the right memory. If a page can never come, the machine fails loudly, and its sleeping copy stays as it was.
 
@@ -61,7 +61,7 @@ Eight patches on virtax v0.1.21, in [`patches/`](patches/): about 6,700 new line
 | [7. Read what a machine waits for once, and little ahead of it on a slow pool](patches/0007-Read-what-a-machine-waits-for-once-and-little-ahead-.patch) | Storage engine |
 | [8. Read of a piece of memory what a machine needs, not all of it](patches/0008-Read-of-a-piece-of-memory-what-a-machine-needs-not-a.patch) | Storage engine |
 
-What we did to break it, on a real server: 120 sleeps and wakes in a row, a program writing all the while; 6 copies made halfway; the storage server and the worker killed halfway, 8 times each. No byte was wrong. **virtax's own soak of sleeping and waking passes** on our build with a slowed disk: 160 random steps, 41 of them starting a machine before its memory was there. virtax's own tests for its module, storage and worker pass too. [All of it](docs/results.md).
+What we did to break it, on a real server: 140 sleeps and wakes in a row, a program writing all the while; 9 copies made halfway; the storage server and the worker killed halfway, 12 times each; 15 wakes with the server nearly full. No byte was wrong. **virtax's own soak of sleeping and waking passes** on our build with a slowed disk: 160 random steps, 41 of them starting a machine before its memory was there. virtax's own tests for its module, storage and worker pass too. [All of it](docs/results.md).
 
 ## How to run it
 
@@ -94,9 +94,11 @@ python3 test/wake/programs.py himbernate 5 redis
 | go back to virtax as released and forth again, with a sleeping machine | `python3 test/wake/hard.py swap /root/himbernate-build` |
 | virtax's own random walk of sleeps, wakes, points and stops, every page checked | `test/soak 20` |
 
-Not solved: a program that wants all of its memory at once. When Node's garbage collector runs just as its machine wakes (3 of 34 times), the answer takes 5 to 16 seconds; on virtax as released that is no better.
+### Not solved
 
-Not tried: moving a machine to another server while its memory is still arriving (we have one server; a move waits for all of it first), a pool in a bucket, and virtax's `put_away`, which is off unless set. virtax [fixed a bug in that](https://github.com/boxd-sh/virtax/commit/9830280d5c436207023d5d884723897212602b8f) after v0.1.21, which this build does not have.
+A program that wants all of its memory at once gets little from an early start. When Node's garbage collector runs just as its machine wakes, the answer takes 5 to 16 seconds. On virtax as released it then takes as long or longer, but we met it less often there: once in 56 requests, against 8 in 49 on ours. [What we know of it](docs/results.md).
+
+Not tried: moving a machine to another server while its memory is still arriving (we have one server; a move waits for all of it first), a pool in a bucket, and virtax's `put_away`, which is off unless set. virtax [fixed a bug in that](https://github.com/boxd-sh/virtax/commit/9830280d5c436207023d5d884723897212602b8f) after v0.1.21, and two rare races in its kernel module ([one](https://github.com/boxd-sh/virtax/commit/0814a60a04b585dd68a6ccf7e0245a501b849b3a), [two](https://github.com/boxd-sh/virtax/commit/9bdc2e43f69fe8dadc7b92e885b6b78e34a05098)), on 25 December. This build is on v0.1.21 and has none of the three.
 
 ## What is new, and what is not ours
 
