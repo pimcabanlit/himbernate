@@ -58,9 +58,8 @@ ours.go(AT.name, nameAt(330, 13.6), 0.9, 0.5).paint(AT.name, named, 0.7, 0.3);
 cue(AT.name + 0.8, 'name');
 function name(t) {
   const at = t - AT.name, alpha = during(at, 1, LONG.name - 0.2);
-  write('<ours>himbing</ours>, Tagalog for deep sleep, and hibernate', 960, 520, 40, { align: 'center', color: 'soft', alpha });
-  write('Big virtax machines that sleep when idle,', 960, 690, 54, { align: 'center', bold: true, alpha: during(at, 1.3, LONG.name) });
-  write('and can answer about a second after being asked.', 960, 764, 54, { align: 'center', bold: true, alpha: during(at, 1.4, LONG.name) });
+  write('Big virtax machines that sleep when idle,', 960, 630, 54, { align: 'center', bold: true, alpha: during(at, 1.3, LONG.name) });
+  write('and can answer about a second after being asked.', 960, 704, 54, { align: 'center', bold: true, alpha: during(at, 1.4, LONG.name) });
   write('Team demidemi, virtax holiday hackathon 2026', 960, 985, 34, { align: 'center', color: 'soft', alpha: during(at, 2.1, LONG.name - 0.2) });
 }
 
@@ -377,7 +376,6 @@ function end(t) {
   write('A machine does not need all its memory to answer.', 960, 580, 52, { align: 'center', bold: true, alpha: ease((at - 0.9) / 0.4) });
   write('Only what it uses first.', 960, 654, 52, { align: 'center', bold: true, color: 'ours', alpha: ease((at - 1.5) / 0.4) });
   write(facts.repo, 960, 800, 44, { font: 'Mono', align: 'center', alpha: ease((at - 2) / 0.4) });
-  write('By Pim and Claude, team demidemi', 960, 880, 36, { align: 'center', color: 'soft', alpha: ease((at - 2.2) / 0.4) });
 }
 
 // All of it. ----------------------------------------------------------------------------------------------------------
