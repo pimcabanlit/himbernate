@@ -122,12 +122,12 @@ def music():
             put(beat, high(random.standard_normal(len(t)), 7000) * fall(t, 0.001, 0.014), begin + (step + 0.5) * BEAT, 0.13, 0.25)
     s = at
     # How much of each part a scene has. The kill silences all of it until storage is back.
-    pads = [(0, 0), (1.5, 0.32), (s["name"] - 0.5, 0.36), (s["name"] + 0.6, 0.9), (s["race"], 0.8), (s["request"], 0.75), (s["tried"], 0.8), (won, 1.1), (s["end"], 1.1), (plan["length"] - 3, 1.0), (plan["length"] - 0.2, 0)]
-    plucks = [(0, 0), (s["name"], 0), (s["name"] + 1, 0.8), (s["need"], 0.55), (s["race"], 0.6), (s["race"] + 2, 1), (s["replay"], 0.25), (s["request"] - 0.5, 0.3), (s["request"] + 5, 0.75), (s["kill"], 0.45),
-              (s["tried"], 0.6), (won, 1.1), (s["answers"], 0.9), (s["built"], 0.75), (s["credits"], 0.8), (s["end"], 0.9), (plan["length"] - 2.6, 0.5), (plan["length"] - 1.2, 0)]
-    beats = [(0, 0), (s["race"] + 1.2, 0), (s["race"] + 1.4, 1), (s["replay"] - 0.2, 1), (s["replay"] + 0.2, 0), (s["request"] + 5.1, 0), (s["request"] + 5.4, 0.7), (s["kill"], 0.5), (s["kill"] + 0.1, 0), (s["tried"], 0),
-             (s["tried"] + 0.5, 0.75), (won - 0.3, 0.9), (won, 0.5), (s["answers"], 1), (s["built"], 0.65), (s["credits"], 0.4), (s["end"], 0), (plan["length"], 0)]
-    basses = [(0, 0), (s["name"], 0), (s["name"] + 1, 0.7), (s["race"], 0.8), (s["replay"], 0.5), (s["request"], 0.6), (s["tried"], 0.8), (won, 1), (s["end"], 0.7), (plan["length"] - 2, 0)]
+    pads = [(0, 0), (0.8, 0.9), (s["request"], 0.75), (s["need"], 0.8), (s["built"], 0.75), (s["tried"], 0.8), (won, 1.1), (s["end"], 1.1), (plan["length"] - 3, 1.0), (plan["length"] - 0.2, 0)]
+    plucks = [(0, 0), (0.6, 0.8), (s["request"], 0.55), (s["request"] + 5, 0.85), (s["kill"], 0.45), (s["need"], 0.5), (s["race"], 0.6), (s["race"] + 2, 1), (s["replay"], 0.25), (s["built"], 0.7),
+              (s["tried"], 0.6), (won, 1.1), (s["answers"], 0.9), (s["credits"], 0.8), (s["end"], 0.9), (plan["length"] - 2.6, 0.5), (plan["length"] - 1.2, 0)]
+    beats = [(0, 0), (s["request"] + 5.1, 0), (s["request"] + 5.4, 0.8), (s["kill"], 0.5), (s["kill"] + 0.1, 0), (s["race"] + 1.2, 0), (s["race"] + 1.4, 1), (s["replay"] - 0.2, 1), (s["replay"] + 0.2, 0),
+             (s["built"], 0), (s["built"] + 0.5, 0.65), (s["tried"] + 0.5, 0.75), (won - 0.3, 0.9), (won, 0.5), (s["answers"], 1), (s["credits"], 0.4), (s["end"], 0), (plan["length"], 0)]
+    basses = [(0, 0), (0.6, 0.7), (s["request"], 0.6), (s["race"], 0.8), (s["replay"], 0.5), (s["built"], 0.6), (s["tried"], 0.8), (won, 1), (s["end"], 0.7), (plan["length"] - 2, 0)]
     gate = between([(0, 1), (kills, 1), (kills + 0.03, 0.0), (back, 0.0), (back + 2.5, 1), (plan["length"], 1)])
     all_of = sum(part * between(points) for part, points in ((pad, pads), (pluck, plucks), (beat, beats), (bass, basses)))
     return wide(all_of * gate)
@@ -136,9 +136,9 @@ def music():
 # The effects. ----------------------------------------------------------------------------------------------------------
 def effects():
     track = np.zeros((2, SIZE))
-    # The machine breathes while it sleeps.
+    # The machines breathe while they sleep.
     t = seconds(5)
-    put(track, low(random.standard_normal(len(t)), 420) * (0.5 + 0.5 * np.sin(1.5 * t - 1.2)) ** 2 * np.minimum(1, (5 - t) / 1.5), 0, 0.35)
+    put(track, low(random.standard_normal(len(t)), 420) * (0.5 + 0.5 * np.sin(1.5 * t - 1.2)) ** 2 * np.minimum(1, (5 - t) / 1.5), at["request"] + 0.3, 0.35)
 
     def thud(time, loud, deep=46, half=0.16):
         t = seconds(1.4)

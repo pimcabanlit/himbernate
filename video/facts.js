@@ -17,9 +17,9 @@ const facts = {
     [160, "steps of virtax's own soak test, unchanged, 41 with memory still arriving"],
   ],
   early: 41,
-  // docs/results.md: first right answers, medians, seconds; run/slow-3 (4 wakes each) and run/film-1 (10 each).
+  // docs/results.md: first right answers, medians, seconds; run/slow-3 (4 wakes each) and run/film-1 (10 each); the web request's are medians of 56 and 45.
   answers: [
-    ['With storage of 200 MB a second', [['Redis, 2 million keys', 12.934, 0.742], ['PostgreSQL, 10 million rows', 17.453, 2.484]]],
+    ['With storage of 200 MB a second', [['Redis, 2 million keys', 12.934, 0.742], ['PostgreSQL, 10 million rows', 17.453, 2.484], ['Web request, Node', 6.17, 1.079]]],
     ['With a fast disk in the server', [['Redis', 4.97, 0.84], ['PostgreSQL', 7.752, 1.68], ['Node, 2.5 million objects', 2.948, 0.753]]],
   ],
   repo: 'github.com/pimcabanlit/himbernate',
