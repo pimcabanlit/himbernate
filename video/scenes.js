@@ -181,8 +181,9 @@ function killCues() {
   cue(KILL, 'kill'); cue(BACK, 'back'); OKS.forEach((time, nth) => cue(time, 'ok', { nth }));
   say('kill', 0.2, 5.7, 'Now we <bad>kill the storage server</bad>, with most of the memory still on its way.');
   say('kill', 5.7, 8.8, 'The machine waits for what it lacks.');
-  say('kill', 8.8, 12.6, 'Storage comes back, and goes on where it was.');
-  say('kill', 12.6, 18.1, 'Every page is checked before the machine sees it. <good>No byte is wrong.</good>');
+  say('kill', 8.8, 11.9, 'Storage comes back and carries on.');
+  say('kill', 11.9, OKS[3] - AT.kill, 'Every page is checked before the machine sees it.');
+  say('kill', OKS[3] - AT.kill, 18.1, '<good>No byte is wrong.</good>');
   const got = (t) => (t < KILL ? 0.05 * clamp((t - PLAY - 1.9) / 0.15) : t < BACK ? 0.05 : Math.min(1, 0.05 + (t - BACK) / (OKS[3] - BACK - 0.6)));
   ours.go(AT.kill, grid(290, 668, 11.5), 0.9, 0.2).paint(AT.kill, (nth, t) => (nth < got(t) * ALL ? [...CELL.ours, 1] : learned.has(nth) && t > PLAY + 1.85 ? [...CELL.learned, 1] : [...CELL.empty, 1]), 0.6);
   const pool = grid(290, 232, 7.5);
