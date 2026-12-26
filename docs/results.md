@@ -107,6 +107,12 @@ After a kill the files were read and right 23 to 29 s later. Most of that is not
 
 With the server nearly full it works too: machines holding 4.0 to 4.7 GiB of random files, on this server of 8 GB, with about 1.5 GiB free before each wake and mostly 250 to 590 MiB after it. 10 wakes, every byte right, the first answer after 664 to 1,487 ms (`hard.py full 10`, `run/full-1`, worker `a60bc77b9b00`).
 
+### virtax's own soak
+
+virtax tests sleeping and waking with a program of its own, `worker/try/hibernation-soak`: it takes machines on a random walk through sleeps, wakes, pauses, stops, starts, points and copies started from them, each of them full of numbered pages, and after every step that leaves a machine running it compares every one of those pages, its counter, its disk and its clock. We ran it unchanged from v0.1.21 (`test/soak 25`, `run/soak-1`), on our build with all eight patches, worker `5501a4f366b7`, with three machines and the storage server held to 200 MB/s, so that more steps meet memory still on its way.
+
+**PASS**: 160 steps in 25 minutes, no failure, no refusal, no page wrong. 41 times a machine ran before all of its memory was there. Its steps with a move need a second server and were not run.
+
 The 101 tests of the kernel module, 9 of them ours, all pass in a virtual machine with 4 processors on the server (`run/mod-6`).
 
 ## What virtax says of its own wakes

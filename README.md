@@ -60,7 +60,7 @@ Eight patches on virtax v0.1.21, in [`patches/`](patches/): about 6,700 new line
 | [7. Read what a machine waits for once, and little ahead of it on a slow pool](patches/0007-Read-what-a-machine-waits-for-once-and-little-ahead-.patch) | Storage engine |
 | [8. Read of a piece of memory what a machine needs, not all of it](patches/0008-Read-of-a-piece-of-memory-what-a-machine-needs-not-a.patch) | Storage engine |
 
-What we did to break it, on a real server: 120 sleeps and wakes in a row, a program writing all the while; 6 copies made halfway; the storage server and the worker killed halfway, 8 times each. No byte was wrong. virtax's own tests for its module, storage and worker pass too. [All of it](docs/results.md).
+What we did to break it, on a real server: 120 sleeps and wakes in a row, a program writing all the while; 6 copies made halfway; the storage server and the worker killed halfway, 8 times each. No byte was wrong. **virtax's own soak of sleeping and waking passes** on our build with a slowed disk: 160 random steps, 41 of them starting a machine before its memory was there. virtax's own tests for its module, storage and worker pass too. [All of it](docs/results.md).
 
 ## How to run it
 
