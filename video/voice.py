@@ -42,7 +42,7 @@ LINES = [
     ("kill", 15.8, "No byte is wrong.", 17.6),
     ("tried", 0.4, "We tried hard to break it. A hundred and forty sleeps and wakes.", 4.4),
     ("tried", 4.0, "Twenty four killed servers.", 6.3),
-    ("tried", 6.5, "Copies of machines only half here.", 9.2),
+    ("tried", 6.5, "Nine copies, of machines only half here.", 9.2),
     ("tried", 9.4, "Virtax as released, and ours, in turns.", 12.0),
     ("tried", 12.4, "And virtax's own soak test.", 14.6),
     ("tried", 15.5, "Every byte we wrote was compared, every time. None was wrong.", 20.0),
