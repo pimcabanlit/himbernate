@@ -107,6 +107,7 @@ Everything in this repo was made during the hackathon, by Pim and Claude.
 - **virtax** is by [its team at boxd](https://github.com/boxd-sh/virtax). Our changes are the files in `patches/`, and nothing else in the result is ours.
 - **Running a machine before its memory has arrived** is not our idea: Firecracker, QEMU and Cloud Hypervisor do it, with Linux's `userfaultfd`.
 - **Recording what a woken machine touches, and loading that first,** is known from research on Firecracker: [REAP](https://arxiv.org/abs/2101.09355) (2021) and [FaaSnap](https://www.sysnet.ucsd.edu/~voelker/pubs/faasnap-eurosys22.pdf) (2022). We used the ideas, not their code.
+- **The video's narrator** is a computer's voice, from the open model [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) by hexgrad (Apache-2.0).
 - **New is having both inside virtax,** where machines share layers of memory with their copies: the waiting is in virtax's kernel module instead of `userfaultfd`, what was learned goes with the sleeping machine and to its copies, and loading gives way to the machine it is for.
 
 ## Licence

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Makes the video's music and effects, from nothing but arithmetic, so that nobody else's work is in it.
 
-    sound.py CUES.json OUT.wav [music|effects]     CUES.json is what `render --cues` wrote; both parts unless one is said
+    sound.py CUES.json OUT.wav [music|effects|VOICE.wav]
+
+CUES.json is what `render --cues` wrote. Both parts unless one is said; with the narrator that voice.py made, he is put
+over them, and they step back while he speaks.
 
 The music is one chord a bar, at 92 beats a minute, and grows and falls with the scenes; the effects sit on the cues.
-It is brought to -14 LUFS with a true peak of at most -1.5 dB by ffmpeg, which then measures it again.
+It is brought to -14 LUFS (-16 with the narrator) with a true peak of at most -1.5 dB by ffmpeg, which then measures it again.
 """
 import json, os, re, subprocess, sys, wave
 import numpy as np
@@ -198,7 +201,24 @@ def effects():
     return wide(track, 0.19, 0.25, 3)
 
 
+def narrator(file):
+    """The narrator's voice, evened out a little, and how much he speaks at each moment, 0 to 1, from just before to just after."""
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", file, "-af", "highpass=f=70,acompressor=threshold=0.09:ratio=2.5:attack=8:release=160,aresample=48000:resampler=swr", "-ac", "1", "-f", "f32le", "-"], capture_output=True, check=True).stdout
+    voice = np.zeros(SIZE)
+    said = np.frombuffer(raw, "<f4")[:SIZE]
+    voice[:len(said)] = said
+    step = RATE // 100
+    loud = np.abs(voice[:SIZE // step * step]).reshape(-1, step).max(axis=1) > 0.012
+    near = np.convolve(loud, np.ones(61), "same") > 0  # 0.3 s either way
+    soft = np.convolve(np.pad(near.astype(float), 15, "edge"), np.hanning(33)[1:-1] / np.hanning(33).sum(), "valid")
+    return voice / np.sqrt(np.mean(voice[np.abs(voice) > 0.02] ** 2)), np.interp(np.arange(SIZE), np.arange(len(soft)) * step, soft)
+
+
 sound = (0 if only == "effects" else music() * 0.8) + (0 if only == "music" else effects())
+if only and only.endswith(".wav"):
+    voice, speaks = narrator(only)
+    under = sound / np.sqrt(np.mean(sound**2))
+    sound = under * (1 - 0.72 * speaks) * 0.55 + voice * 1.0
 sound = np.tanh(sound / np.max(np.abs(sound)) * 1.25)
 sound *= 0.7 / np.max(np.abs(sound))
 raw = out + ".raw.wav"
@@ -210,7 +230,7 @@ with wave.open(raw, "wb") as file:
 
 def level(more, *args):
     """Runs loudnorm and answers what it measured."""
-    said = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-y", "-i", raw, "-af", f"loudnorm=I=-14:TP=-1.5:LRA=11{more}:print_format=json", *args], capture_output=True, text=True, check=True).stderr
+    said = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-y", "-i", raw, "-af", f"loudnorm=I={-16 if only and only.endswith('.wav') else -14}:TP=-1.5:LRA=11{more}:print_format=json", *args], capture_output=True, text=True, check=True).stderr
     return json.loads(re.search(r"\{[^{}]*\}\s*$", said)[0])
 
 

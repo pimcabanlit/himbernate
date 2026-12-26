@@ -1,6 +1,6 @@
 # The video
 
-Drawn from code and from recordings of our server. Nobody else's music, pictures or footage is in it.
+Drawn from code and from recordings of our server. Nobody else's music, pictures or footage is in it. The narrator is a computer's voice: `am_michael` of [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) by hexgrad (Apache-2.0).
 
 | File | What it does |
 |---|---|
@@ -9,13 +9,15 @@ Drawn from code and from recordings of our server. Nobody else's music, pictures
 | `facts.js` | Every number shown, with its place in `docs/results.md` |
 | `tools.js`, `scenes.js`, `page.html` | Draw the picture of any second. Open `page.html#play` to see it run, without sound |
 | `render` | Makes the mp4: 1920x1080, 60 pictures a second, BT.709 |
-| `sound.py` | Makes the music and effects from the times that `render --cues` writes |
+| `voice.py` | The narrator's lines, and says each at its moment |
+| `sound.py` | Makes the music and effects from the times that `render --cues` writes, and puts the narrator over them |
 
 ```sh
 cd video && npm ci
 ./render --check                              # can every caption be read in its time?
 ./render --cues cues.json
-python3 sound.py cues.json himbernate.wav     # beside the mp4, so that render puts it in
+python3 voice.py cues.json voice.wav MODEL_DIR # needs the model and `pip install kokoro-onnx`; see the file
+python3 sound.py cues.json himbernate.wav voice.wav # beside the mp4, so that render puts it in
 ./render himbernate.mp4
 ```
 
