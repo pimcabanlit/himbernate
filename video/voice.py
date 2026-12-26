@@ -28,7 +28,7 @@ LINES = [
     ("kill", 8.9, "Storage comes back, and carries on.", 11.7),
     ("kill", 12.0, "Every page is checked before the machine sees it.", 15.4),
     ("kill", 15.8, "No byte is wrong.", 17.6),
-    ("need", 0.4, "Himbernate works inside virtax itself, where machines share memory with their copies.", 5.2),
+    ("need", 0.4, "Himbernate works inside virtax, where machines share memory with their copies.", 5.2),
     ("need", 5.6, "Redis holds over two gigabytes here. One answer needs about four megabytes.", 11.3),
     ("race", 0.2, "Wake both.", 1.2),
     ("race", 2.2, "Himbernate has answered. Zero point seven seconds.", 5.8),

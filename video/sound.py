@@ -44,6 +44,8 @@ def high(signal, cut):
 def put(track, signal, time, loud=1.0, side=0.0):
     """Lays `signal` on the two-sided `track` from `time`; `side` is -1 for left to 1 for right."""
     begin = int(time * RATE)
+    if begin < 0:  # What would be heard before the video starts is not.
+        signal, begin = signal[-begin:], 0
     signal = signal[: max(0, SIZE - begin)]
     for ear, share in enumerate((np.cos((side + 1) * np.pi / 4), np.sin((side + 1) * np.pi / 4))):
         track[ear, begin : begin + len(signal)] += signal * loud * share * 1.414
