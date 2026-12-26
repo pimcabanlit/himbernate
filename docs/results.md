@@ -87,24 +87,24 @@ virtax keeps sleeping memory in a pool, which on a bigger cluster is often reach
 
 ### A web request that wakes a machine, 26 December 2026
 
-virtax can wake a machine when a request comes for it, and holds that request for up to 10 seconds. Here the Node machine of the tables above (2.5 million objects, 1.0 to 1.2 GiB in use) sleeps behind such a host, with the pool at 200 MB/s, and a small machine on another network asks for one object over HTTPS. `test/wake/compare BUILD request 1 5` in `run/request-1`, worker `5501a4f366b7` as ours; the time curl gives, medians of the last 4 of 5 requests, and the least and most.
+virtax can wake a machine when a request comes for it, and holds that request for up to 10 seconds. Here the Node machine of the tables above (2.5 million objects, 1.0 to 1.2 GiB in use) sleeps behind such a host, with the pool at 200 MB/s, and a small machine on another network asks for one object over HTTPS. The time curl gives, all of the day's requests together but the first of each machine, before which nothing is learned: `test/wake/request.py` in `run/request-1` and `run/request-2`, a copy of it that also logs what Node does (`run/why-1`), and the video's recordings (`run/film-2`, `run/film-3`). Worker `5501a4f366b7` as ours.
 
-| Way | Until the answer |
-|---|---:|
-| released | 5,952 (5,788 to 8,181) |
-| early | 1,358 (908 to 16,195) |
-| learning | 1,327 (767 to 8,730) |
+| Way | Requests | Median (least to most) | Mean | Slow ones |
+|---|---:|---:|---:|---|
+| released | 56 | 6,170 (5,724 to 18,770) | 6,498 | one, 18.8 s |
+| early | 4 | 1,358 (908 to 16,195) | | one, 16.2 s |
+| learning | 45 | 1,079 (767 to 16,340) | 2,620 | seven: 4.6, 6.3, 8.7, 10.0, 13.0, 16.2 and 16.3 s |
 
-All 15 answers were right. In a longer run of our build alone (`run/why-1`), 31 of 34 requests were answered after 0.8 to 1.7 s, half of them within 1.0 s, and three after 4.6, 16.2 and 16.3 s.
+Every answer was right.
 
-**Why a few take so long.** It is Node's garbage collector: it sometimes looks through all of the machine's memory just as it wakes, and answers nobody meanwhile. Awake, that takes this machine 1.5 to 1.9 s; just after a wake it takes far longer, on virtax as released too, for each page touched first costs about 50 µs on this server (see below). Asked to collect right after a wake, three times each (`run/gc-1`), until the answer after it:
+**Why some take so long.** In the run that logged it, all three slow ones were Node's garbage collector, which looks through all of the machine's memory and answers nobody meanwhile. The two of 16 s seem to have begun just before the machine was put to sleep, so that it woke in the middle of one: they took 0.4 and 2.4 s longer than the machine had been awake. Awake, a collection takes this machine 1.5 to 1.9 s; just after a wake it takes far longer, on virtax as released too, for each page touched first costs about 50 µs on this server (see below). Asked to collect right after a wake, three times each (`run/gc-1`), until the answer after it:
 
 | Pool | released | learning |
 |---|---:|---:|
 | 200 MB/s | 19,295 (17,289 to 20,532) | 15,525 (15,368 to 15,993) |
 | as fast as the disk is | 15,553 (13,660 to 15,676) | 14,418 (14,051 to 15,060) |
 
-So we don't make it worse, and don't solve it either: a program that wants all of its memory at once gets little from an early start.
+So when it happens, the answer comes no later than on virtax as released. But **it happened more often with ours**, 8 of 49 times against 1 of 56, which is more than chance explains well. We don't know why. One guess: Node collects some seconds after it was busy, and our machines are put to sleep at another point of that, since they wake sooner. Another: a small collection, which nobody notices when all memory is here, waits for memory when it is not (the one of 4.6 s was such a one). A machine that sleeps because it was idle for minutes should meet it less often; that is not measured.
 
 ### What a first touch costs on this server
 

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Does a web request wake a big machine in time? Run on the server, as root, with vx set up:
 
-    request.py LABEL [times]
+    request.py LABEL [times] [idle]
 
 A machine runs a web server whose 2.5 million objects are all in memory, behind a virtax host made with --wakes: a
 request that comes while the machine sleeps wakes it, and virtax holds the request for up to 10 seconds. Each time the
 machine is put to sleep, the host's file cache is dropped, and one request asks for an object picked at random. It says
 what came back and after how long, as curl saw it. curl runs in a small machine on a network of its own, since the
-server can't reach its own hosts and such a machine does as a caller from outside does. Everything is removed at the end.
+server can't reach its own hosts and such a machine does as a caller from outside does. Between an answer and
+the next sleep the machine is left alone for `idle` seconds, 20 unless said. Everything is removed at the end.
 """
 import json, random, statistics, sys, time
 
@@ -16,6 +17,7 @@ from virtax import answers, caller, done, forget_files, sleep, tag, vx
 
 label = sys.argv[1]
 times = int(sys.argv[2]) if len(sys.argv) > 2 else 6
+idle = int(sys.argv[3]) if len(sys.argv) > 3 else 20
 random.seed(label)
 name = f"{tag}.example.com"
 
@@ -52,7 +54,7 @@ try:
         print(json.dumps(rows[-1]), flush=True)
         # Whatever came of it, the machine wakes: the next sleep is of a whole one.
         answers(it, *node.ask(1))
-        time.sleep(20)
+        time.sleep(idle)
 except Exception as wrong:
     print(f"stopped: {wrong}"[:1500], flush=True)
 finally:
