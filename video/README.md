@@ -1,6 +1,6 @@
 # The video
 
-Drawn from code and from recordings of our server. Nobody else's music, pictures or footage is in it. The narrator is a computer's voice: `am_michael` of [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) by hexgrad (Apache-2.0).
+Drawn from code and from recordings of our server. Nobody else's music, pictures or footage is in it. The narrator is a computer's voice: `bm_george` of [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) by hexgrad (Apache-2.0).
 
 | File | What it does |
 |---|---|

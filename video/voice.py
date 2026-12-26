@@ -17,8 +17,8 @@ RATE = 24000
 # Scene, seconds into it, words, and the second by which it must be said. A line starts later if the one before it is
 # still being said, and is said a little faster if it would not fit.
 LINES = [
-    ("asleep", 0.4, "This big machine is asleep.", 2.4),
-    ("asleep", 2.6, "Someone asks it a question.", 4.6),
+    ("asleep", 0.4, "A big machine, asleep.", 2.4),
+    ("asleep", 2.5, "Someone asks it a question.", 4.7),
     ("asleep", 4.8, "First, all of its memory has to come back.", 8.0),
     ("name", 0.5, "This is Himbernate. Himbing is Tagalog for deep sleep.", 4.1),
     ("name", 4.2, "Now it can answer about a second after being asked.", 7.4),
@@ -32,7 +32,7 @@ LINES = [
     ("replay", 6.8, "If it touches a page that is missing, it waits for that one alone.", 11.1),
     ("replay", 11.4, "The rest comes behind, and steps aside when the machine wants a processor.", 15.9),
     ("request", 0.4, "Now a web server, with two and a half million items, asleep on both.", 4.9),
-    ("request", 5.05, "Someone asks for one.", 6.5),
+    ("request", 5.0, "Someone asks for one.", 6.7),
     ("request", 7.0, "One and a half seconds.", 8.8),
     ("request", 11.6, "After only twenty idle seconds, seven of forty five requests were slow. After seventy five seconds, none of thirty.", 19.2),
     ("kill", 0.4, "Now we kill the storage server, with most of the memory still on its way.", 5.0),
@@ -40,10 +40,10 @@ LINES = [
     ("kill", 8.9, "Storage comes back, and carries on.", 11.7),
     ("kill", 12.0, "Every page is checked before the machine sees it.", 15.4),
     ("kill", 15.8, "No byte is wrong.", 17.6),
-    ("tried", 0.4, "We did our best to break it. A hundred and forty sleeps and wakes.", 4.4),
-    ("tried", 4.0, "Twenty four kills of its servers.", 6.3),
-    ("tried", 6.5, "Copies of machines that were only half here.", 9.2),
-    ("tried", 9.4, "Switching to virtax as released, and back.", 12.0),
+    ("tried", 0.4, "We tried hard to break it. A hundred and forty sleeps and wakes.", 4.4),
+    ("tried", 4.0, "Twenty four killed servers.", 6.3),
+    ("tried", 6.5, "Copies of machines only half here.", 9.2),
+    ("tried", 9.4, "Virtax as released, and ours, in turns.", 12.0),
     ("tried", 12.4, "And virtax's own soak test.", 14.6),
     ("tried", 15.5, "Every byte we wrote was compared, every time. None was wrong.", 20.0),
     ("answers", 0.4, "The first right answer. Redis: seventeen times as soon. Postgres: seven.", 5.4),
@@ -55,7 +55,7 @@ LINES = [
     ("built", 15.4, "The worker keeps what was touched first, for the next wake, and for copies.", 20.2),
     ("built", 20.7, "Switched off, virtax loads everything first, as always.", 25.0),
     ("credits", 0.5, "Starting early is not our idea, and neither is learning what comes first.", 5.4),
-    ("credits", 5.2, "New is having both inside virtax, with memory shared between copies.", 9.9),
+    ("credits", 5.2, "New is having both in virtax, with memory shared between copies.", 9.9),
     ("end", 0.5, "A machine does not need all its memory to answer. Only what it uses first.", 5.4),
 ]
 # Names the tokenizer does not say right.
@@ -70,7 +70,7 @@ FASTEST = 1.12
 def ready():
     """What each process of the pool needs: the model, the voice, and what turns words into sounds."""
     global voice, session, tokenizer
-    voice = np.fromfile(f"{model}/voices/{sys.argv[4] if len(sys.argv) > 4 else 'am_michael'}.bin", np.float32).reshape(-1, 256)
+    voice = np.fromfile(f"{model}/voices/{sys.argv[4] if len(sys.argv) > 4 else 'bm_george'}.bin", np.float32).reshape(-1, 256)
     own = onnxruntime.SessionOptions()
     own.intra_op_num_threads = 1
     session, tokenizer = onnxruntime.InferenceSession(f"{model}/model.onnx", own), Tokenizer()
