@@ -2,6 +2,130 @@
 
 Every number we quote comes from here. Milliseconds unless it says otherwise.
 
+## On virtax v0.1.22, 27 December 2026
+
+virtax v0.1.22 came out on 27 December, and the server runs it since then (`run/upgrade-0.1.22`). Everything in this section was measured again on it, with our patches moved onto it: *released* is virtax v0.1.22 (worker `14e3906ad7d1`), *early* and *learning* are our build of it with all nine patches (worker `74377a3a7cbb`, module `0.1.22+himbernate.8.25bf05e0`), built as virtax builds its releases (`scripts/pack`). The sections after this one are the tests on v0.1.21 and v0.1.20, kept as they were, and the names in italics point to them.
+
+### Real programs, three ways
+
+The test of *Real programs, three ways* below, unchanged: `test/wake/compare BUILD PROGRAM 2 6` for Redis, PostgreSQL and Node, in `run/time-22`. Each row is the median of 10 wakes (2 machines of 6 wakes, the first of each not counted), and the least and most.
+
+| Program | Way | Running | First right answer | 100 more answers | All memory here |
+|---|---|---:|---:|---:|---:|
+| Redis, 2 million keys | released | 2,956 (2,740 to 3,879) | 3,270 (3,034 to 4,157) | 4,014 (3,697 to 4,979) | 2,956 |
+| | early | 148 (123 to 216) | 636 (565 to 741) | 1,880 (1,800 to 2,044) | 3,036 |
+| | learning | 235 (202 to 303) | 543 (517 to 630) | 1,758 (1,623 to 1,844) | 2,914 |
+| PostgreSQL, 10 million rows | released | 4,391 (3,721 to 5,393) | 5,075 (4,420 to 6,060) | 5,487 (4,856 to 6,451) | 4,391 |
+| | early | 192 (140 to 252) | 1,430 (1,262 to 1,812) | 2,275 (2,028 to 2,739) | 4,437 |
+| | learning | 189 (149 to 211) | 1,171 (1,097 to 1,394) | 1,900 (1,720 to 2,043) | 3,644 |
+| Node, 2.5 million objects | released | 1,389 (1,163 to 2,262) | 1,665 (1,473 to 2,542) | 2,118 (1,823 to 3,015) | 1,389 |
+| | early | 144 (112 to 184) | 642 (607 to 684) | 1,391 (1,361 to 1,483) | 1,817 |
+| | learning | 227 (162 to 344) | 622 (543 to 675) | 1,329 (1,164 to 1,425) | 1,755 |
+
+The same hundred answers take a machine that did not sleep 0.47 to 0.52 s for Redis, 0.12 to 0.15 s for PostgreSQL and 0.21 to 0.24 s for Node.
+
+- The first answer comes 6.0 (Redis), 4.3 (PostgreSQL) and 2.7 times (Node) as soon as on virtax v0.1.22 as released, and the hundred and first 2.3, 2.9 and 1.6 times.
+- All of the memory is here about as soon as before: 1% sooner for Redis, 17% sooner for PostgreSQL, and 26% later for Node.
+- Learning makes the first answer 15% sooner for Redis, 18% for PostgreSQL and 3% for Node.
+- Putting a machine to sleep now takes as long as on the release: 455 against 468 ms for Redis, 566 against 580 for PostgreSQL, 412 against 416 for Node.
+- virtax as released woke all three faster than on 26 December (Redis's first answer 3,270 against 4,970). The server was slower that day for every way, and the ways take turns so that each row meets the same server.
+
+### On a slower disk
+
+As in *On a slower disk* below: the storage server may read no more than 200 MB a second from its disk. `POOL_SPEED=200M test/wake/compare BUILD PROGRAM 1 5`, in `run/time-22`, each row the median of 4 wakes.
+
+| Program | Way | Running | First right answer | 100 more answers | All memory here |
+|---|---|---:|---:|---:|---:|
+| Redis, 2 million keys | released | 12,588 (12,463 to 12,734) | 12,872 (12,771 to 12,991) | 13,582 (13,395 to 13,652) | 12,588 |
+| | early | 201 (114 to 224) | 958 (895 to 1,065) | 3,350 (3,180 to 3,393) | 12,476 |
+| | learning | 167 (143 to 202) | 785 (639 to 895) | 2,913 (2,810 to 3,122) | 12,512 |
+| PostgreSQL, 10 million rows | released | 16,688 (16,487 to 17,051) | 17,370 (17,237 to 17,719) | 17,792 (17,658 to 18,118) | 16,688 |
+| | early | 184 (114 to 193) | 2,988 (2,295 to 3,175) | 4,670 (3,969 to 5,177) | 16,711 |
+| | learning | 138 (118 to 187) | 2,678 (2,390 to 2,769) | 4,020 (3,916 to 4,103) | 16,796 |
+
+- The first answer comes 16 (Redis) and 6.5 times (PostgreSQL) as soon as on virtax as released, and the hundred and first 4.7 and 4.4 times.
+- All of the memory is here as soon as before, within 1% either way.
+- Learning makes the first answer 18% (Redis) and 10% (PostgreSQL) sooner, and the hundred and first 13% and 14%.
+
+### A web request that wakes a machine
+
+The test of *A web request that wakes a machine* below, unchanged: the Node machine sleeps behind virtax's waking host with the pool at 200 MB/s, and a small machine on another network asks for one object over HTTPS. `test/wake/request.py LABEL 45` and, left idle for 75 seconds before each sleep, `test/wake/request.py LABEL 31 75`; released in `run/request-22-released`, learning in `run/request-22`. The first request of each machine is not counted, as below. Every answer was right.
+
+| Way | Idle before each sleep | Requests | Median (least to most) | Mean | Slow ones |
+|---|---|---:|---:|---:|---|
+| released | as the test leaves it | 44 | 6,252 (5,768 to 7,653) | 6,300 | none |
+| learning | as the test leaves it | 44 | 954 (650 to 6,045) | 1,154 | one, 6.0 s |
+| released | 75 s | 30 | 6,176 (5,774 to 7,142) | 6,289 | none |
+| learning | 75 s | 30 | 892 (853 to 10,093) | 1,345 | one, 10.1 s |
+
+- The median answer comes 6.6 times as soon as on virtax v0.1.22 as released, and 6.9 times after 75 idle seconds.
+- Fewer were slow than on v0.1.21: 1 of 44 against 7 of 45. But after 75 idle seconds one of 30 was slow too, where on v0.1.21 none was, so idling longer is not shown to help here. We did not log what Node did in these runs; the slow ones look like the garbage collector of *Why some take so long* below, which we have not shown.
+- virtax as released answers about as on 26 December (6,252 against 6,170 ms), and none of its answers was slow.
+
+### Safety
+
+The tests of *Safety* below, on the same builds, in `run/safe-1`, `run/safe-2`, `run/storage-why`, `run/storage-why-2` and `run/safe-3`. No byte was wrong in any of them.
+
+| What | Times | |
+|---|---:|---|
+| Sleep and wake in a row, every fifth time put to sleep again within 0.4 s of waking | 100 | first answers 575 to 898 ms; all 10 looked at closely started early |
+| Captured halfway, copied, and the copy put to sleep and woken | 9 | the copy's first answer 649 to 914 ms |
+| Worker killed halfway | 12 | read again 26 to 83 s later, longer as systemd's delay grows (below) |
+| Storage server killed halfway, on ours | 27 | 22 read again 24 to 82 s later; 5 times the test as it was gave up before the server was back (below) |
+| Storage server killed halfway, on virtax as released | 24 | 23 read again 20 s later; once it hung (below) |
+| With the server nearly full | 15 | machines holding 4.4 to 4.7 GiB of random files, 1.5 GiB free before each wake and 395 to 2,160 MiB after it; first answer 475 to 1,120 ms |
+| Back to virtax as released and forth (`hard.py swap`) | 6 | first answer 2.8 to 3.5 s on the release, 0.5 to 0.8 s on ours |
+
+**When the storage server is killed.** A machine whose memory is still arriving waits for it, and that memory comes from the storage server, so a machine on ours waits for as long as that server is down: its files were read again about 22 s after systemd had started the server again. On virtax as released all of the memory is here before the machine runs, and the files were read again 20 s after each kill, the server back or not. How long the server stays down is virtax's own setting: its unit starts it again 2 s after a kill, growing to 60 s after ten kills that close together. So on ours the reads took 24 s after the first kill of a row and 82 s after the eleventh. In `run/safe-1` and `run/storage-why` the test gave up on its own read 5 times, each time before the server was back and with nothing read wrong (*the machine's worker, or init in the machine, does not answer*). The test asks again now, for up to 180 s, and `server/way` starts every build from systemd's shortest delay: in `run/storage-why-2`, 12 kills on each build, all right.
+
+**virtax as released once hung.** In `run/storage-why`, the twelfth kill of a row on virtax v0.1.22 as released (so started again 60 s later) left its machine without its disk: the worker said *its storage server has not said what it writes … to on this link within 10 s: the machine runs on here, untouched* every 130 s for two hours, until the job was stopped at its 3-hour limit. It did not happen again in the 12 kills of `run/storage-why-2`. It is virtax's own, and we have not looked into it.
+
+**virtax's own soak** (`test/soak 25 1`, storage at 200 MB/s, `run/safe-3`): PASS, 168 steps in 25 minutes, no failure, no refusal, no page wrong; 65 times a machine ran before all of its memory was there.
+
+The 118 tests of the kernel module on v0.1.22, ours among them, all pass in a virtual machine with 4 processors on the server (`run/safe-2`).
+
+### Random schedules against a plain copy
+
+A test of our own for the kernel module, `random_schedules_read_what_a_plain_copy_holds` (patch 9, `worker/kernel/tests/memory/schedules.rs`). A seed makes a stack of layers, some still arriving, some files, and machines over them; their threads read and write through the mapping, the kernel and the module's own read, while storage brings pages in no order and now and then twice, layers are frozen, merged, given up and handed in anew, machines forked and pages given back and put away. The test keeps what every page must hold in its own memory and compares every byte read with it. It runs in an emulated machine with 4 processors in a cloud container (`test/module/in-emulated-vm random_schedules`), with our patches 1 to 8 as on `claude/virtax-0.1.22` at `5111e9f`.
+
+| Run | Time | Writes | Accesses that waited | Late | Freezes | Merges | Forks | Given up |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 400 schedules from seed 1, pages put away in every third batch | 119 s | 55,384 | 6,831 | 0 | 2,784 | 661 | 276 | 202 |
+| The same, no pages put away (`VIRTAX_TRY_WITHOUT=put-away`) | 103 s | 55,385 | 6,946 | 0 | 2,784 | 678 | 276 | 205 |
+| Seed 7, 8 times | 2 s | 496 | 176 | 0 | 40 | 0 | 0 | 0 |
+
+Every schedule passed. Besides every byte, the test fails when a page that was waited for came more than 2 s later without storage ever having been asked for it, and when more than 1 in 100 of the accesses that waited are *late*: they ended more than 0.75 s after the last page they waited for was laid, which is a fault that went on only when it looked again by itself, after a second.
+
+**Long runs.** Then batches of 1,600 schedules, one after another, from seed 1001 in steps of 1,600, with no pages put away, on our module and on virtax v0.1.22 without our patches (no layer arriving), one after the other in the same container:
+
+| Run | Batches run | Passed | Writes in the batches that passed | Accesses that waited, in those | Late | Lost a write |
+|---|---:|---:|---:|---:|---:|---|
+| Our module, seeds 1001 to 29800, 2 hours | 18 | 16 | 3,490,250 | 445,429 | 0 | Seed 11339: page 3 of machine 2, read by the kernel. Seed 13159: page 114 of machine 3, read through the mapping. Each write 1 of thread 0 |
+| virtax v0.1.22, seeds 1001 to 45800, 1 h 55 min | 27 | 26 | 5,659,554 | none, no layer arrives | 0 | Seed 34997: page 100 of machine 1, write 1 of thread 1, the same through the mapping and the kernel |
+
+One batch of virtax's, from seed 20201, did not run: the emulated machine's own kernel panicked while it started its disk, before the module was loaded. Neither of our two failing seeds fails alone, 40 times each, on our module or on virtax's, so the lost write needs what the schedules before it left behind, or a timing. The sums are of the batches that passed, from each batch's own last line.
+
+**What it found.** Two things, neither of them caught by the tests before it:
+
+- *Ours, fixed.* Seed 7, on our patches before `e3ec331`: a write to a page below a file's hole, whose page was still on its way, failed (`EFAULT`, or `SIGBUS` through the mapping) instead of waiting for it. The fix is in patch 1, with a test of its own (`arriving::a_page_below_a_files_hole_is_waited_for`). Seed 7 passes since.
+- *virtax's own, not fixed.* While pages are put away, a machine now and then reads an older value of a page than the one it last wrote. It happens on virtax v0.1.22 without our patches too, with no layer arriving (`VIRTAX_TRY_ARRIVING=0`): seed 461 read page 13 of machine 3 with an older value at word 173, the same through the mapping, the kernel and the module's read; and seed 448, repeated with seeds 448 to 463 beside three other runs, lost a write to page 35 of machine 1 after 481 s. It is rare: first seen only in batches that put pages away, it came later without them too, on virtax's own module as on ours (the long runs above): 2 schedules in 28,800 on ours, 1 in 43,200 on virtax's. Too few to tell whether ours loses more. A test that writes into pages being put away and nothing else (`writes_into_pages_being_put_away_are_kept`) lost nothing, so what else it needs is still open. virtax's #2225 and #2228 are close to it and are marked fixed in v0.1.22. Not reported to virtax yet.
+
+**Mistakes planted on purpose.** `test/module/planted/run` puts each of nine mistakes into the module, runs the same 400 schedules on it with no pages put away (so that virtax's own lost write, seen without it only about once in 14,000 schedules or fewer, is unlikely to pass for a catch in 400), and takes it out again.
+
+| Mistake | Caught? | What the test said, and after how long (with the build) |
+|---|---|---|
+| A fault asks storage for the next page, not its own | Yes | Seed 2: a page came 2.2 s after it was waited for, and storage was never asked for it (43 s) |
+| A layer can be finished with pages missing | Yes | Seed 5: a layer said whole with 12 pages missing (21 s) |
+| Storage lays a page again over one that is already here | Yes | Seed 1: the module's read gave storage's rubbish for a page (22 s) |
+| A merge takes a layer still arriving | Yes | Seed 2: the merge went through where it must be refused (22 s) |
+| A fault reads below a layer that was given up | Yes | Seed 4: a page read as zeros, which its layer has by then (22 s) |
+| The module's read neither waits nor refuses a page on its way | Yes | Seed 4: the module's read gave zeros for a page still on its way (22 s) |
+| A layer given up stays so when its pages come again | Yes | A machine over the layer handed in anew was refused (27 s) |
+| Waiters are woken only when the whole layer is in | Yes | Seed 1: a page came 4.6 s after it was waited for, and storage was never asked for it (34 s) |
+| A fault unmaps a page after letting go of its bucket's lock (virtax's #2238) | No | Every schedule passed (135 s). A narrow race, which the build thread found by reading the code |
+
+Before the test checked asks and lateness, the two mistakes it now catches by them passed every byte and only made the schedules slow: asking for the next page took 795 s with 27 accesses late, and waking only for the whole layer 406 s with 2,322 late, where the schedules take about 2 minutes. The module's read without its wait alone was not a mistake the schedules could see: the look after it still refuses a page on its way, so the read went round until the page came, and every byte was right (479 s, 6 accesses late). With that refusal taken out too, it is the row above.
+
 ## Baseline: virtax v0.1.20 as released, 25 December 2026
 
 On our server: Vultr VX1 in Tokyo, 2 CPUs, 8 GB of memory, Ubuntu 26.04, kernel 7.0.0-48. Test machine: 2 CPUs, 4 GiB. Median of 2 to 3 sleeps and wakes, the host's file cache dropped before each wake. Made with `test/wake/measure.py`.
@@ -19,7 +143,7 @@ The rows with 1 and 2 GiB in use hold a file of random bytes in the machine's fi
 
 ## Baseline: virtax v0.1.21 as released, 25 December 2026
 
-The same server, script and machine, after the upgrade; worker `009c5ea5e0be`. Medians of 3 sleeps and wakes, in `run/wake-0.1.21`. This is the baseline to compare with from here on.
+The same server, script and machine, after the upgrade; worker `009c5ea5e0be`. Medians of 3 sleeps and wakes, in `run/wake-0.1.21`. It was the baseline until v0.1.22.
 
 | Machine | Sleep | Wake | First answer | of which loading | Loaded |
 |---|---:|---:|---:|---:|---:|
@@ -29,7 +153,7 @@ The same server, script and machine, after the upgrade; worker `009c5ea5e0be`. M
 
 The row with 1 GiB in use is a cached file here too. The single wakes of Redis took 2,675, 2,991 and 3,486 ms, so a difference of a few hundred ms says nothing. With 2 GiB in use the server had no room to wake the machine, and the parts with 3 GiB and with cached files did not run.
 
-## Real programs, three ways, 26 December 2026
+## Real programs, three ways, on virtax v0.1.21, 26 December 2026
 
 The proof of what Himbernate does. *Released* is virtax v0.1.21 (worker `009c5ea5e0be`); *early* is our build with `learn = false`, so that a machine runs before its memory is whole; *learning* is our build as it is, with all eight patches (`5501a4f366b7`). In `run/film-1`.
 
@@ -132,7 +256,7 @@ Measured on 25 December 2026 in a cloud container, without virtax: 2 million key
 
 This counts Redis alone, not the guest's kernel, so a real wake needs somewhat more.
 
-## Safety: what we tried to break, 26 December 2026
+## Safety: what we tried to break, on virtax v0.1.21, 26 December 2026
 
 On our server, with `test/wake/hard.py`: a machine of 1.5 GiB with 768 MiB of random files in memory, whose checksums are compared, and a program that writes 64 MiB of numbers over and over and checks each one it reads back. Every wake started before the memory was whole where the table says *halfway*. No byte was wrong in any of them. `run/hard-5` is worker `1a48ab1a4b8c`; `run/hard-6` is worker `a60bc77b9b00`; `run/hard-7` is `5501a4f366b7`, the last build, with all eight patches.
 
@@ -158,48 +282,6 @@ virtax tests sleeping and waking with a program of its own, `worker/try/hibernat
 **PASS**: 160 steps in 25 minutes, no failure, no refusal, no page wrong. 41 times a machine ran before all of its memory was there. Its steps with a move need a second server and were not run.
 
 The 101 tests of the kernel module, 9 of them ours, all pass in a virtual machine with 4 processors on the server (`run/mod-6`).
-
-### Random schedules against a plain copy, 27 December 2026
-
-A test of our own for the kernel module, `random_schedules_read_what_a_plain_copy_holds` (patch 9, `worker/kernel/tests/memory/schedules.rs`). A seed makes a stack of layers, some still arriving, some files, and machines over them; their threads read and write through the mapping, the kernel and the module's own read, while storage brings pages in no order and now and then twice, layers are frozen, merged, given up and handed in anew, machines forked and pages given back and put away. The test keeps what every page must hold in its own memory and compares every byte read with it. It runs in an emulated machine with 4 processors in a cloud container (`test/module/in-emulated-vm random_schedules`), with our patches 1 to 8 as on `claude/virtax-0.1.22` at `5111e9f`.
-
-| Run | Time | Writes | Accesses that waited | Late | Freezes | Merges | Forks | Given up |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 400 schedules from seed 1, pages put away in every third batch | 119 s | 55,384 | 6,831 | 0 | 2,784 | 661 | 276 | 202 |
-| The same, no pages put away (`VIRTAX_TRY_WITHOUT=put-away`) | 103 s | 55,385 | 6,946 | 0 | 2,784 | 678 | 276 | 205 |
-| Seed 7, 8 times | 2 s | 496 | 176 | 0 | 40 | 0 | 0 | 0 |
-
-Every schedule passed. Besides every byte, the test fails when a page that was waited for came more than 2 s later without storage ever having been asked for it, and when more than 1 in 100 of the accesses that waited are *late*: they ended more than 0.75 s after the last page they waited for was laid, which is a fault that went on only when it looked again by itself, after a second.
-
-**Long runs.** Then batches of 1,600 schedules, one after another, from seed 1001 in steps of 1,600, with no pages put away, on our module and on virtax v0.1.22 without our patches (no layer arriving), one after the other in the same container:
-
-| Run | Batches run | Passed | Writes in the batches that passed | Accesses that waited, in those | Late | Lost a write |
-|---|---:|---:|---:|---:|---:|---|
-| Our module, seeds 1001 to 29800, 2 hours | 18 | 16 | 3,490,250 | 445,429 | 0 | Seed 11339: page 3 of machine 2, read by the kernel. Seed 13159: page 114 of machine 3, read through the mapping. Each write 1 of thread 0 |
-| virtax v0.1.22, seeds 1001 to 45800, 1 h 55 min | 27 | 26 | 5,659,554 | none, no layer arrives | 0 | Seed 34997: page 100 of machine 1, write 1 of thread 1, the same through the mapping and the kernel |
-
-One batch of virtax's, from seed 20201, did not run: the emulated machine's own kernel panicked while it started its disk, before the module was loaded. Neither of our two failing seeds fails alone, 40 times each, on our module or on virtax's, so the lost write needs what the schedules before it left behind, or a timing. The sums are of the batches that passed, from each batch's own last line.
-
-**What it found.** Two things, neither of them caught by the tests before it:
-
-- *Ours, fixed.* Seed 7, on our patches before `e3ec331`: a write to a page below a file's hole, whose page was still on its way, failed (`EFAULT`, or `SIGBUS` through the mapping) instead of waiting for it. The fix is in patch 1, with a test of its own (`arriving::a_page_below_a_files_hole_is_waited_for`). Seed 7 passes since.
-- *virtax's own, not fixed.* While pages are put away, a machine now and then reads an older value of a page than the one it last wrote. It happens on virtax v0.1.22 without our patches too, with no layer arriving (`VIRTAX_TRY_ARRIVING=0`): seed 461 read page 13 of machine 3 with an older value at word 173, the same through the mapping, the kernel and the module's read; and seed 448, repeated with seeds 448 to 463 beside three other runs, lost a write to page 35 of machine 1 after 481 s. It is rare: first seen only in batches that put pages away, it came later without them too, on virtax's own module as on ours (the long runs above): 2 schedules in 28,800 on ours, 1 in 43,200 on virtax's. Too few to tell whether ours loses more. A test that writes into pages being put away and nothing else (`writes_into_pages_being_put_away_are_kept`) lost nothing, so what else it needs is still open. virtax's #2225 and #2228 are close to it and are marked fixed in v0.1.22. Not reported to virtax yet.
-
-**Mistakes planted on purpose.** `test/module/planted/run` puts each of nine mistakes into the module, runs the same 400 schedules on it with no pages put away (so that virtax's own lost write, seen without it only about once in 14,000 schedules or fewer, is unlikely to pass for a catch in 400), and takes it out again.
-
-| Mistake | Caught? | What the test said, and after how long (with the build) |
-|---|---|---|
-| A fault asks storage for the next page, not its own | Yes | Seed 2: a page came 2.2 s after it was waited for, and storage was never asked for it (43 s) |
-| A layer can be finished with pages missing | Yes | Seed 5: a layer said whole with 12 pages missing (21 s) |
-| Storage lays a page again over one that is already here | Yes | Seed 1: the module's read gave storage's rubbish for a page (22 s) |
-| A merge takes a layer still arriving | Yes | Seed 2: the merge went through where it must be refused (22 s) |
-| A fault reads below a layer that was given up | Yes | Seed 4: a page read as zeros, which its layer has by then (22 s) |
-| The module's read neither waits nor refuses a page on its way | Yes | Seed 4: the module's read gave zeros for a page still on its way (22 s) |
-| A layer given up stays so when its pages come again | Yes | A machine over the layer handed in anew was refused (27 s) |
-| Waiters are woken only when the whole layer is in | Yes | Seed 1: a page came 4.6 s after it was waited for, and storage was never asked for it (34 s) |
-| A fault unmaps a page after letting go of its bucket's lock (virtax's #2238) | No | Every schedule passed (135 s). A narrow race, which the build thread found by reading the code |
-
-Before the test checked asks and lateness, the two mistakes it now catches by them passed every byte and only made the schedules slow: asking for the next page took 795 s with 27 accesses late, and waking only for the whole layer 406 s with 2,322 late, where the schedules take about 2 minutes. The module's read without its wait alone was not a mistake the schedules could see: the look after it still refuses a page on its way, so the read went round until the page came, and every byte was right (479 s, 6 accesses late). With that refusal taken out too, it is the row above.
 
 ## What virtax says of its own wakes
 
