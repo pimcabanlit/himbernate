@@ -13,9 +13,10 @@ require('http').createServer((request, answer) => {
 
 class Redis:
     many = 2_000_000
+    memory = "3G"
 
     def make(self):
-        it = machine("docker.io/library/redis:7", "redis-server", "--save", "", "--enable-debug-command", "yes", memory="3G")
+        it = machine("docker.io/library/redis:7", "redis-server", "--save", "", "--enable-debug-command", "yes", memory=self.memory)
         sh(it, f"until redis-cli ping; do sleep 0.2; done; redis-cli debug populate {self.many} key 1000")
         return it
 
@@ -25,6 +26,19 @@ class Redis:
     def batch(self, ns):
         return ("for n in " + " ".join(map(str, ns)) + "; do redis-cli getrange key:$n 0 $((5 + ${#n})); done",
                 "\n".join(f"value:{n}" for n in ns))
+
+
+
+class BigRedis(Redis):
+    """Twice the keys, about as big as a machine on our server of 8 GB can be beside the worker and storage server."""
+    many = 4_000_000
+    memory = "5G"
+
+    def make(self):
+        it = super().make()
+        used = sh(it, "redis-cli info memory | grep -E '^used_memory(_rss)?:' | tr -d '\\r' | tr '\\n' ' '")
+        print("big-redis holds", used, "and the machine", sh(it, "free -m | sed -n 2p"), flush=True)
+        return it
 
 
 class Postgres:

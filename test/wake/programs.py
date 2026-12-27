@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """How soon do real programs answer after a wake? Run on the server, as root, with vx set up:
 
-    programs.py LABEL [wakes] [redis,postgres,node]
+    programs.py LABEL [wakes] [redis,postgres,node,big-redis]
 
 Each program gets a machine and its data, all of it in memory. Then it sleeps and wakes again and again, and each
 time is asked for something picked at random, whose right answer is known. Times are from asking virtax to wake the
@@ -10,7 +10,7 @@ memory is here. The machines and their disks are removed at the end.
 """
 import json, random, statistics, sys, time
 
-from kinds import Node, Postgres, Redis
+from kinds import BigRedis, Node, Postgres, Redis
 from virtax import answers, done, forget_files, remove, sh, sleep, tag, wake
 
 label = sys.argv[1]
@@ -66,7 +66,7 @@ found = []
 try:
     for name in which:
         try:
-            found += measure(name, {"redis": Redis, "postgres": Postgres, "node": Node}[name]())
+            found += measure(name, {"redis": Redis, "postgres": Postgres, "node": Node, "big-redis": BigRedis}[name]())
         except Exception as wrong:
             print(f"{name} stopped: {wrong}"[:1500], flush=True)
 finally:
