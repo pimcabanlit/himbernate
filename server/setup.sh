@@ -6,7 +6,7 @@
 set -euo pipefail
 
 export HOME=/root DEBIAN_FRONTEND=noninteractive
-VERSION=0.1.21
+VERSION=0.1.22
 RELEASES=https://storage.googleapis.com/virtax-releases
 WORK=/root/virtax            # cluster.toml and the cluster's secrets: keep it private
 STATUS=$WORK/status

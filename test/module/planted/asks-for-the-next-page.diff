@@ -1,0 +1,13 @@
+diff --git a/worker/kernel/zig/Layer.zig b/worker/kernel/zig/Layer.zig
+index 50955c2..2127200 100644
+--- a/worker/kernel/zig/Layer.zig
++++ b/worker/kernel/zig/Layer.zig
+@@ -248,7 +248,7 @@ pub fn tellLaid(layer: *Layer, first: u64, count: u64) void {
+ 
+ /// Asks storage for the page at `index` before the others.
+ pub fn ask(layer: *Layer, index: u64) void {
+-    if (@atomicLoad(?*kernel.Arrivals, &layer.arrivals, .acquire)) |arrivals| kernel.arrivals.ask(arrivals, index);
++    if (@atomicLoad(?*kernel.Arrivals, &layer.arrivals, .acquire)) |arrivals| kernel.arrivals.ask(arrivals, index + 1);
+ }
+ 
+ /// Asks for the page at `index` and waits until it is here or the layer is given up; false

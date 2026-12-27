@@ -2,12 +2,12 @@
 # Puts our build of virtax's worker and kernel module on the server, or virtax's own release back. Run as root:
 #
 #   server/swap ours <directory>    what scripts/pack wrote: virtax-worker.zst (in parts) and the module's package
-#   server/swap release             virtax's worker and module, as v0.1.21 has them
+#   server/swap release             virtax's worker and module, as v0.1.22 has them
 #
 # No machine may run meanwhile: the module can only be changed while nothing uses it. Sleeping machines stay as they
 # are, in the pool. If the new build does not come up, virtax's release is put back.
 set -euo pipefail
-version=0.1.21
+version=0.1.22
 release=https://storage.googleapis.com/virtax-releases/releases/$version
 kept=/root/virtax/release-$version
 binary=/usr/local/bin/virtax-worker

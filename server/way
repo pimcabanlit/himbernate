@@ -23,6 +23,9 @@ early)
 learning) ours "${2:?which directory?}" ;;
 *) sed -n '2,6p' "$0"; exit 2 ;;
 esac
+# Started anew, systemd waits again from its shortest delay after a kill (the storage server's count of restarts
+# starts at 0), so every build is tested from the same start.
+systemctl restart virtax-storage
 systemctl restart virtax-worker
 for _ in $(seq 60); do
     systemctl is-active -q virtax-worker && vx node list 2>/dev/null | grep -q '^worker-0 .* alive ' && break

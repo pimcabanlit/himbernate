@@ -1,0 +1,12 @@
+diff --git a/worker/kernel/zig/storage.zig b/worker/kernel/zig/storage.zig
+index f62e393..4e120e7 100644
+--- a/worker/kernel/zig/storage.zig
++++ b/worker/kernel/zig/storage.zig
+@@ -154,7 +154,6 @@ export fn virtax_storage_lay(layer: *Layer, first: u64, count: u64, pages: [*]*k
+ 
+ /// A layer whose pages are expected is whole only once each of them is here.
+ export fn virtax_storage_finish(layer: *Layer) callconv(.c) c_int {
+-    if (!layer.isComplete()) return -E.INVAL;
+     layer.markWhole();
+     return 0;
+ }

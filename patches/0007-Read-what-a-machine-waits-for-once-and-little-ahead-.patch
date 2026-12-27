@@ -363,10 +363,10 @@ index d64021e5a671eea9cb3e04342631026edad710f7..fe5c5c9b36492c78ad3de0db0b5f8c37
          self.held.lock().unwrap_or_else(PoisonError::into_inner)
      }
 diff --git a/worker/storage/src/engine/shared.rs b/worker/storage/src/engine/shared.rs
-index aacd12d2780fb26f4f13fe18661c47837f428378..a02cdc6649b72c4abaffd4299e2b2871d8df38dc 100644
+index e4c6c6c60ac9c6d140dc9c53ffefbc990ce5c019..7769c3fd05d036062212c0ef96d899034b02d528 100644
 --- a/worker/storage/src/engine/shared.rs
 +++ b/worker/storage/src/engine/shared.rs
-@@ -76,7 +76,10 @@ pub struct Shared {
+@@ -79,7 +79,10 @@ pub struct Shared {
      pub pieces: Pieces,
      /// Who hands in what no machine waits for of layers machines run on, on
      /// half the processors at most: the machines have the others.
@@ -378,7 +378,7 @@ index aacd12d2780fb26f4f13fe18661c47837f428378..a02cdc6649b72c4abaffd4299e2b2871
      stopped: AtomicBool,
      threads: Mutex<Vec<JoinHandle<()>>>,
      /// Held by a stop for as long as it waits for the threads: a second
-@@ -142,10 +145,11 @@ impl Shared {
+@@ -149,10 +152,11 @@ impl Shared {
              cluster,
              chunk,
              writer: Mutex::new(writer.chunks),

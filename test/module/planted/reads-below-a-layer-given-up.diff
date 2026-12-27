@@ -1,0 +1,29 @@
+diff --git a/worker/kernel/zig/Layer.zig b/worker/kernel/zig/Layer.zig
+index 50955c2..16832c9 100644
+--- a/worker/kernel/zig/Layer.zig
++++ b/worker/kernel/zig/Layer.zig
+@@ -285,7 +285,7 @@ pub fn keep(layer: *Layer, index: u64, page: *kernel.Page) Error!?*kernel.Page {
+ 
+ pub fn lookup(layer: *Layer, index: u64) Error!?*kernel.Page {
+     // Looked at first: a page that arrives meanwhile is found below.
+-    if (layer.awaits(index)) return error.Arriving;
++    if (layer.awaits(index) and !layer.isGivenUp()) return error.Arriving;
+     const found = switch (layer.origin) {
+         .file => try layer.fromFile(index),
+         .received, .kept => try layer.fromStore(index),
+diff --git a/worker/kernel/zig/fault.zig b/worker/kernel/zig/fault.zig
+index 4240577..e6782b9 100644
+--- a/worker/kernel/zig/fault.zig
++++ b/worker/kernel/zig/fault.zig
+@@ -119,10 +119,7 @@ fn arrived(region: *Region, bucket: u32, index: u64, fault: *kernel.VmFault, map
+     while (true) {
+         const chain = @atomicLoad(*Chain, &region.chain, .acquire);
+         const layer = chain.awaited(index, holed) orelse return null;
+-        if (layer.isGivenUp()) {
+-            kernel.lock.releaseBucket(region.table, bucket);
+-            return -E.IO;
+-        }
++        if (layer.isGivenUp()) return null;
+         // Held past the lock: the region may be gone once the fault's own
+         // lock is dropped, and the layer with it.
+         layer.hold();

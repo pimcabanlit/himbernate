@@ -1,0 +1,14 @@
+diff --git a/worker/kernel/zig/fault.zig b/worker/kernel/zig/fault.zig
+index 4240577..3765d98 100644
+--- a/worker/kernel/zig/fault.zig
++++ b/worker/kernel/zig/fault.zig
+@@ -130,8 +130,8 @@ fn arrived(region: *Region, bucket: u32, index: u64, fault: *kernel.VmFault, map
+         // page_mkwrite can neither drop its lock nor be retried; see below.
+         // Unmapped under the bucket, as every unmap is (Region.zap).
+         if (mapped) {
+-            region.zap(index, 1);
+             kernel.lock.releaseBucket(region.table, bucket);
++            region.zap(index, 1);
+             layer.ask(index);
+             return @intCast(kernel.fault.nopage());
+         }

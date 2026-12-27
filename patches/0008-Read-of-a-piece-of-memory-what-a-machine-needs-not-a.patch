@@ -26,7 +26,7 @@ whole pieces.
  6 files changed, 601 insertions(+), 91 deletions(-)
 
 diff --git a/worker/storage/src/engine/format.rs b/worker/storage/src/engine/format.rs
-index 5efe6afbe8ffe78ca7cb0ac279c3a980cddd68fa..4a46ad0adadfa9ffec8307f5662024d9613317fb 100644
+index 2b661644850344d26fae2439cf290951070b7bbe..be213924cedb7849d9883bfca0a0fb6bbe9f2225 100644
 --- a/worker/storage/src/engine/format.rs
 +++ b/worker/storage/src/engine/format.rs
 @@ -501,11 +501,49 @@ pub fn decode_extents(header: &MapHeader, body: &[u8]) -> Result<Vec<Extent>, Fo
@@ -121,7 +121,7 @@ index 5efe6afbe8ffe78ca7cb0ac279c3a980cddd68fa..4a46ad0adadfa9ffec8307f5662024d9
  }
  
  impl MemoryHeader {
-@@ -1024,6 +1076,7 @@ mod tests {
+@@ -1058,6 +1110,7 @@ mod tests {
          let index = MemoryIndex {
              tag: tag("m"),
              crcs: vec![1, 2, 3, 4],

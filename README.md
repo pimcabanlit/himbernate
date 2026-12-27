@@ -4,16 +4,16 @@
 
 *Himbing* (Tagalog for deep sleep) + *hibernate*. Team demidemi's entry for the [virtax holiday hackathon](https://virtax.dev/hackathon/), 21 December 2026 to 2 January 2027.
 
-| First right answer after a wake | virtax 0.1.21 | Himbernate | |
+| First right answer after a wake | virtax 0.1.22 | Himbernate | |
 |---|---:|---:|---:|
-| Redis, 2 million keys | 4,970 ms | **840 ms** | 5.9 times as soon |
-| PostgreSQL, 10 million rows | 7,752 ms | **1,680 ms** | 4.6 times |
-| Node, 2.5 million objects | 2,948 ms | **753 ms** | 3.9 times |
-| **On a slower disk,** 200 MB a second: Redis | 12,934 ms | **742 ms** | 17 times |
-| PostgreSQL | 17,453 ms | **2,484 ms** | 7 times |
-| A web request that wakes a Node machine, also at 200 MB a second | 6,170 ms | **1,079 ms** | 5.7 times, [but 7 of 45 took 5 to 16 s; none of 30 did after a longer idle time](#not-solved) |
+| Redis, 2 million keys | 3,270 ms | **543 ms** | 6.0 times as soon |
+| PostgreSQL, 10 million rows | 5,075 ms | **1,171 ms** | 4.3 times |
+| Node, 2.5 million objects | 1,665 ms | **622 ms** | 2.7 times |
+| **On a slower disk,** 200 MB a second: Redis | 12,872 ms | **785 ms** | 16 times |
+| PostgreSQL | 17,370 ms | **2,678 ms** | 6.5 times |
+| A web request that wakes a Node machine, also at 200 MB a second | 6,252 ms | **954 ms** | 6.6 times, [but 1 of 44 took 6 s, and 1 of 30 took 10 s after a longer idle time](#not-solved) |
 
-Medians of 4 to 56 wakes, with 2.3 to 3.1 GiB in use (Node 1.0 to 1.1), on a server with 2 CPUs. [How this was measured, and what is not better](docs/results.md).
+Medians of 4 to 44 wakes, with 2.3 to 3.1 GiB in use (Node 1.0 to 1.1), on a server with 2 CPUs, all measured on 27 December 2026. [How this was measured, and what is not better](docs/results.md).
 
 ## What it does
 
@@ -48,7 +48,7 @@ sequenceDiagram
 
 ## How it is built
 
-Eight patches on virtax v0.1.21, in [`patches/`](patches/): about 6,700 new lines, nearly a third of them tests.
+Nine patches on virtax v0.1.22, in [`patches/`](patches/): about 9,600 new lines, nearly half of them tests.
 
 | Patch | Where in virtax |
 |---|---|
@@ -60,15 +60,16 @@ Eight patches on virtax v0.1.21, in [`patches/`](patches/): about 6,700 new line
 | [6. Bring what a machine waits for at once, and leave it the processors](patches/0006-Bring-what-a-machine-waits-for-at-once-and-leave-it-.patch) | Module and storage engine |
 | [7. Read what a machine waits for once, and little ahead of it on a slow pool](patches/0007-Read-what-a-machine-waits-for-once-and-little-ahead-.patch) | Storage engine |
 | [8. Read of a piece of memory what a machine needs, not all of it](patches/0008-Read-of-a-piece-of-memory-what-a-machine-needs-not-a.patch) | Storage engine |
+| [9. Check machines on arriving layers against a plain copy, on random schedules](patches/0009-Check-machines-on-arriving-layers-against-a-plain-co.patch) | Kernel module's tests (Rust), only a test |
 
-What we did to break it, on a real server: 140 sleeps and wakes in a row, a program writing all the while; 9 copies made halfway; the storage server and the worker killed halfway, 12 times each; 15 wakes with the server nearly full. No byte was wrong. **virtax's own soak of sleeping and waking passes** on our build with a slowed disk: 160 random steps, 41 of them starting a machine before its memory was there. virtax's own tests for its module, storage and worker pass too. [All of it](docs/results.md).
+What we did to break it, on a real server: 100 sleeps and wakes in a row, a program writing all the while; 9 copies made halfway; the worker killed halfway 12 times, and the storage server 27 times; 15 wakes with the server nearly full. No byte was wrong. **virtax's own soak of sleeping and waking passes** on our build with a slowed disk: 168 random steps, 65 of them starting a machine before its memory was there. virtax's own tests for its module (118 of them, on the server), storage and worker pass too. And patch 9 is a tester of our own that runs the module on random schedules and checks every byte against a plain copy: 28,800 schedules on ours, which also caught a mistake of ours before any other test did, and 43,200 on virtax as released. [All of it](docs/results.md).
 
 ## How to run it
 
 You need a server with `/dev/kvm`, Ubuntu 26.04 and nothing on it you care about. Ours is a Vultr VX1 with 2 CPUs, 8 GB of memory and a 120 GB disk.
 
 ```sh
-# 1. virtax 0.1.21, tested with one small machine. As root.
+# 1. virtax 0.1.22, tested with one small machine. As root.
 git clone https://github.com/pimcabanlit/himbernate && cd himbernate
 bash server/setup.sh
 . /root/.virtax-env
@@ -93,12 +94,15 @@ python3 test/wake/programs.py himbernate 5 redis
 | try to break it: many wakes, copies, killed servers | `python3 test/wake/hard.py many 100` (or `copy`, `storage`, `worker`, `full`) |
 | go back to virtax as released and forth again, with a sleeping machine | `python3 test/wake/hard.py swap /root/himbernate-build` |
 | virtax's own random walk of sleeps, wakes, points and stops, every page checked | `test/soak 20` |
+| see a wake without a server: our server's terminal, recorded | `asciinema play video/recordings/request-learning.cast` (and `request-released`, `killed-learning`) |
 
 ### Not solved
 
-A program that wants all of its memory at once gets little from an early start. When Node's garbage collector runs just as its machine wakes, the answer takes 5 to 16 seconds. On virtax as released it then takes as long or longer, but we met it less often there: once in 56 requests, against 7 in 45 on ours. Those machines were put to sleep about 20 seconds after their last work. Left idle for 75 seconds first, none of 30 was slow, on either, so give a machine a minute or so before you put it to sleep. [What we know of it](docs/results.md).
+A program that wants all of its memory at once gets little from an early start. When Node's garbage collector runs just as its machine wakes, the answer takes several seconds longer; on virtax as released it then takes as long or longer. On virtax 0.1.21 we met it 7 times in 45 requests on ours, against once in 56 on the release. On 0.1.22 one request in 44 was slow (6 s), and one in 30 (10 s) when the machines were idle for 75 seconds before they slept, against none on the release; we did not check that these were the collector too. [What we know of it](docs/results.md#a-web-request-that-wakes-a-machine).
 
-Not tried: moving a machine to another server while its memory is still arriving (we have one server; a move waits for all of it first), a pool in a bucket, and virtax's `put_away`, which is off unless set. virtax [fixed a bug in that](https://github.com/boxd-sh/virtax/commit/9830280d5c436207023d5d884723897212602b8f) after v0.1.21, and two rare races in its kernel module ([one](https://github.com/boxd-sh/virtax/commit/0814a60a04b585dd68a6ccf7e0245a501b849b3a), [two](https://github.com/boxd-sh/virtax/commit/9bdc2e43f69fe8dadc7b92e885b6b78e34a05098)), on 25 December. This build is on v0.1.21 and has none of the three.
+Our random tester found that virtax 0.1.22 itself, without our patches, now and then loses a write: once in 43,200 schedules. On ours it happened twice in 28,800. It needs what the schedules before it left behind, or a timing, and we have not found its cause. [The details](docs/results.md#random-schedules-against-a-plain-copy).
+
+Not tried: moving a machine to another server while its memory is still arriving (we have one server; a move waits for all of it first), a pool in a bucket, and virtax's `put_away`, which is off unless set.
 
 ## What is new, and what is not ours
 
@@ -107,7 +111,8 @@ Everything in this repo was made during the hackathon, by Pim and Claude.
 - **virtax** is by [its team at boxd](https://github.com/boxd-sh/virtax). Our changes are the files in `patches/`, and nothing else in the result is ours.
 - **Running a machine before its memory has arrived** is not our idea: Firecracker, QEMU and Cloud Hypervisor do it, with Linux's `userfaultfd`.
 - **Recording what a woken machine touches, and loading that first,** is known from research on Firecracker: [REAP](https://arxiv.org/abs/2101.09355) (2021) and [FaaSnap](https://www.sysnet.ucsd.edu/~voelker/pubs/faasnap-eurosys22.pdf) (2022). We used the ideas, not their code.
-- **New is having both inside virtax,** where machines share layers of memory with their copies: the waiting is in virtax's kernel module instead of `userfaultfd`, what was learned goes with the sleeping machine and to its copies, and loading gives way to the machine it is for.
+- **The video's narrator** is a computer's voice, from the open model [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) by hexgrad (Apache-2.0).
+- **What we built is both, inside virtax,** where machines share layers of memory with their copies: the waiting is in virtax's kernel module instead of `userfaultfd`, what was learned goes with the sleeping machine and to its copies, and loading gives way to the machine it is for.
 
 ## Licence
 

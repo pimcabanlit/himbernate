@@ -25,7 +25,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  worker/kernel/c/virtax.h                |   3 +-
  worker/kernel/tests/memory/arriving.rs  | 115 ++++++
  worker/kernel/zig/Layer.zig             |  16 +-
- worker/kernel/zig/fault.zig             |   7 +-
+ worker/kernel/zig/fault.zig             |   6 +-
  worker/kernel/zig/kernel.zig            |   4 +-
  worker/kernel/zig/storage.zig           |   2 +-
  worker/storage/src/engine/engine.rs     |   2 +-
@@ -39,7 +39,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  worker/storage/src/memory.rs            |   5 +-
  worker/storage/tests/engine/arriving.rs | 172 +++++++-
  worker/storage/tests/engine/through.rs  |  27 +-
- 18 files changed, 1593 insertions(+), 196 deletions(-)
+ 18 files changed, 1592 insertions(+), 196 deletions(-)
  create mode 100644 worker/storage/src/engine/pace.rs
  create mode 100644 worker/storage/src/engine/turns.rs
 
@@ -175,10 +175,10 @@ index d0cf5fc4e4678355b3e0e81a4bb2befbf6219123..ccb7a9d0244c51995b24c06584d8c293
 +	return __ret < 0 ? -EINTR : 0;
  }
 diff --git a/worker/kernel/c/virtax.h b/worker/kernel/c/virtax.h
-index a7eb5004f3975fe64e5967b73e0be1ba40fc90f2..7101579aa3ddeadf4467398dc6f10a6310cbd6ab 100644
+index 1cc053f7b3dfcb503aee8c96d19b013a313a6239..0223fc2d172cf728bf34cf98b4c6ed9ac39f39df 100644
 --- a/worker/kernel/c/virtax.h
 +++ b/worker/kernel/c/virtax.h
-@@ -98,8 +98,9 @@ struct arrivals *virtax_arrivals_new(void);
+@@ -109,8 +109,9 @@ struct arrivals *virtax_arrivals_new(void);
  void virtax_arrivals_free(struct arrivals *arrivals);
  u64 virtax_arrivals_seen(struct arrivals *arrivals);
  void virtax_arrivals_tell(struct arrivals *arrivals);
@@ -190,10 +190,10 @@ index a7eb5004f3975fe64e5967b73e0be1ba40fc90f2..7101579aa3ddeadf4467398dc6f10a63
  void virtax_arrivals_ask(struct arrivals *arrivals, u64 index);
  bool virtax_arrivals_take(struct arrivals *arrivals, u64 *index);
 diff --git a/worker/kernel/tests/memory/arriving.rs b/worker/kernel/tests/memory/arriving.rs
-index cf987a6c3b5824895ee31b34207e12724b927190..5639b22e56d0ddd1961a4ccb0c0c2d820435178d 100644
+index 9d43048e0abb27b1581863c2d44afd0ede14d4b0..85363de090eaf1dafb7953edb2df053059b98214 100644
 --- a/worker/kernel/tests/memory/arriving.rs
 +++ b/worker/kernel/tests/memory/arriving.rs
-@@ -289,6 +289,121 @@ fn a_layer_that_is_arriving_keeps_to_what_was_told_of_it() {
+@@ -369,6 +369,121 @@ fn a_layer_that_is_arriving_keeps_to_what_was_told_of_it() {
      forgotten(&control, [&name, &late]);
  }
  
@@ -316,10 +316,10 @@ index cf987a6c3b5824895ee31b34207e12724b927190..5639b22e56d0ddd1961a4ccb0c0c2d82
  /// 1 here: once a page that was missing comes, and not before, the others are
  /// waited for once more, and come. So also when storage never let go of it.
 diff --git a/worker/kernel/zig/Layer.zig b/worker/kernel/zig/Layer.zig
-index 2f8cff23abce9d15d2104a1ce4b39c2c11eafa2c..140bb366b0f3a6239f0c155248d3540a75182b8e 100644
+index 666a07009b271462344c9ed8273efd3f3dcf18e4..50955c283ed306fbfadd1109336fbc4158de9b23 100644
 --- a/worker/kernel/zig/Layer.zig
 +++ b/worker/kernel/zig/Layer.zig
-@@ -237,17 +237,25 @@ pub fn tell(layer: *Layer) void {
+@@ -241,17 +241,25 @@ pub fn tell(layer: *Layer) void {
      if (@atomicLoad(?*kernel.Arrivals, &layer.arrivals, .acquire)) |arrivals| kernel.arrivals.tell(arrivals);
  }
  
@@ -346,7 +346,7 @@ index 2f8cff23abce9d15d2104a1ce4b39c2c11eafa2c..140bb366b0f3a6239f0c155248d3540a
      while (true) {
          const seen = kernel.arrivals.seen(arrivals);
          if (!layer.awaits(index) or layer.isGivenUp()) return true;
-@@ -255,8 +263,10 @@ pub fn waitFor(layer: *Layer, index: u64) bool {
+@@ -259,8 +267,10 @@ pub fn waitFor(layer: *Layer, index: u64) bool {
              layer.giveUp();
              return true;
          }
@@ -360,20 +360,14 @@ index 2f8cff23abce9d15d2104a1ce4b39c2c11eafa2c..140bb366b0f3a6239f0c155248d3540a
  }
  
 diff --git a/worker/kernel/zig/fault.zig b/worker/kernel/zig/fault.zig
-index 3ae7a37fcf05dfed7399ab22816505fc28c77eef..a4131dd1c09aa74ab1d37b42fe658e315a95711a 100644
+index cacf898e6105920f42052f6438e99d708b269408..4240577406a5f6ae9420ccf7185a2b6485b5b0aa 100644
 --- a/worker/kernel/zig/fault.zig
 +++ b/worker/kernel/zig/fault.zig
-@@ -96,14 +96,17 @@ fn arrived(region: *Region, bucket: u32, index: u64, fault: *kernel.VmFault, map
-         layer.hold();
-         defer layer.put();
-         kernel.lock.releaseBucket(region.table, bucket);
--        layer.ask(index);
-         // page_mkwrite can neither drop its lock nor be retried; see below.
-         if (mapped) {
-+            layer.ask(index);
-             region.zap(index, 1);
+@@ -136,9 +136,11 @@ fn arrived(region: *Region, bucket: u32, index: u64, fault: *kernel.VmFault, map
              return @intCast(kernel.fault.nopage());
          }
+         kernel.lock.releaseBucket(region.table, bucket);
+-        layer.ask(index);
          switch (kernel.fault.waiting(fault)) {
 -            .not_at_all => return @intCast(kernel.fault.retry()),
 +            .not_at_all => {
@@ -384,10 +378,10 @@ index 3ae7a37fcf05dfed7399ab22816505fc28c77eef..a4131dd1c09aa74ab1d37b42fe658e31
                  kernel.fault.release(fault);
                  _ = layer.waitFor(index);
 diff --git a/worker/kernel/zig/kernel.zig b/worker/kernel/zig/kernel.zig
-index 3c35e348cec2e9031600e1162d68f9f330315b14..3684aabb70b4788bcae9885248262445521d64bb 100644
+index 616f31590b52eb20e817e0a71db2156af958be30..736f53ac97d541f52211feb9352c03187d427203 100644
 --- a/worker/kernel/zig/kernel.zig
 +++ b/worker/kernel/zig/kernel.zig
-@@ -195,9 +195,10 @@ pub const arrivals = struct {
+@@ -204,9 +204,10 @@ pub const arrivals = struct {
      extern fn virtax_arrivals_free(which: *Arrivals) void;
      extern fn virtax_arrivals_seen(of: *Arrivals) u64;
      extern fn virtax_arrivals_tell(of: *Arrivals) void;
@@ -399,7 +393,7 @@ index 3c35e348cec2e9031600e1162d68f9f330315b14..3684aabb70b4788bcae9885248262445
      extern fn virtax_arrivals_stalled(of: *Arrivals) bool;
      extern fn virtax_arrivals_ask(of: *Arrivals, index: u64) void;
      extern fn virtax_arrivals_take(of: *Arrivals, index: *u64) bool;
-@@ -206,6 +207,7 @@ pub const arrivals = struct {
+@@ -215,6 +216,7 @@ pub const arrivals = struct {
      pub const free = virtax_arrivals_free;
      pub const seen = virtax_arrivals_seen;
      pub const tell = virtax_arrivals_tell;
@@ -408,10 +402,10 @@ index 3c35e348cec2e9031600e1162d68f9f330315b14..3684aabb70b4788bcae9885248262445
      pub const stalled = virtax_arrivals_stalled;
      pub const ask = virtax_arrivals_ask;
 diff --git a/worker/kernel/zig/storage.zig b/worker/kernel/zig/storage.zig
-index 435f590c8f5d31bb5d412312dd863854c996e38d..ecc8c9a88753ebc91d02dd8f40034b2ccba40352 100644
+index 345b63e76e81d4b486f8a6a547fd3e3449171a31..f62e39354054a81c49c04561c1724ea592dfb2fd 100644
 --- a/worker/kernel/zig/storage.zig
 +++ b/worker/kernel/zig/storage.zig
-@@ -145,7 +145,7 @@ export fn virtax_storage_lay(layer: *Layer, first: u64, count: u64, pages: [*]*k
+@@ -148,7 +148,7 @@ export fn virtax_storage_lay(layer: *Layer, first: u64, count: u64, pages: [*]*k
      }
      // One handed in again that was here already says nothing of the rest.
      if (came) layer.comeBack();
@@ -421,7 +415,7 @@ index 435f590c8f5d31bb5d412312dd863854c996e38d..ecc8c9a88753ebc91d02dd8f40034b2c
  }
  
 diff --git a/worker/storage/src/engine/engine.rs b/worker/storage/src/engine/engine.rs
-index 7ee51581e21d206513c1e52207c21b2afc41719b..10de8a0cf300743dcc06d63a9d1751f75790d673 100644
+index e470fa0768949e0b1640bde03bb992c416b83272..8410cf24b6ed4a8e1d0a08a11ea70f896dea11da 100644
 --- a/worker/storage/src/engine/engine.rs
 +++ b/worker/storage/src/engine/engine.rs
 @@ -260,7 +260,7 @@ impl Engine {
@@ -1031,7 +1025,7 @@ index d4822e24a769d6cda406f7de53aaf6ce81fda6d3..dd8d39c08d32362f7543d483e92fc34c
          assert_eq!(
              runs.pieces_of(&[3, 0, 3, u32::MAX]),
 diff --git a/worker/storage/src/engine/mod.rs b/worker/storage/src/engine/mod.rs
-index fae9f3262677365ca7e53b4c8168c3ec9056a988..9451ba640ad2832fb4dd591838dd2aa2714b3077 100644
+index 9be634c96d0ebc9f9bb5055d4067ba9cd696294c..261c9d4c37692ada9ec2617be5b42d3021c3582d 100644
 --- a/worker/storage/src/engine/mod.rs
 +++ b/worker/storage/src/engine/mod.rs
 @@ -10,6 +10,7 @@ pub use format::{BLOCK, SegmentHeader, SegmentKind};
@@ -1057,8 +1051,8 @@ index fae9f3262677365ca7e53b4c8168c3ec9056a988..9451ba640ad2832fb4dd591838dd2aa2
 -pub use pool::{FilePool, LetGo, PoolFailure, PoolIo, ReadDone, WriteDone};
 +pub use pool::{Aside, AsideDone, FilePool, LetGo, PoolFailure, PoolIo, ReadDone, WriteDone};
  pub use room::RoomKept;
- pub use virtax_host_module::Pages;
- 
+ #[cfg(feature = "testing")]
+ pub use store::link_into_record;
 diff --git a/worker/storage/src/engine/pace.rs b/worker/storage/src/engine/pace.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..19e86445b127cf17634169832e07a33c98d51fc8
@@ -1586,10 +1580,10 @@ index 4c430d0d6600e4d000ff7987db37eae4891d8ed2..3d4376fc4a91095bc06792474a2f5ab3
 +    }
 +}
 diff --git a/worker/storage/src/engine/shared.rs b/worker/storage/src/engine/shared.rs
-index d9003aae75aae754dc53e6bf6a5145d400e5cda5..aacd12d2780fb26f4f13fe18661c47837f428378 100644
+index 2b5d3ffbceb38b2a6633ecaa73ffb477b1f2c687..e4c6c6c60ac9c6d140dc9c53ffefbc990ce5c019 100644
 --- a/worker/storage/src/engine/shared.rs
 +++ b/worker/storage/src/engine/shared.rs
-@@ -74,6 +74,9 @@ pub struct Shared {
+@@ -77,6 +77,9 @@ pub struct Shared {
      pub chunk: u64,
      pub writer: Mutex<super::store::Keeping>,
      pub pieces: Pieces,
@@ -1599,7 +1593,7 @@ index d9003aae75aae754dc53e6bf6a5145d400e5cda5..aacd12d2780fb26f4f13fe18661c4783
      stopped: AtomicBool,
      threads: Mutex<Vec<JoinHandle<()>>>,
      /// Held by a stop for as long as it waits for the threads: a second
-@@ -140,6 +143,9 @@ impl Shared {
+@@ -147,6 +150,9 @@ impl Shared {
              chunk,
              writer: Mutex::new(writer.chunks),
              pieces,
