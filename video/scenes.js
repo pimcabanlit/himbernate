@@ -1,7 +1,7 @@
 // The video, drawn from the second it is at: seek(t) draws the picture, and render asks for each. The numbers are in
 // facts.js; the terminals show recordings (record.py). `cues` tells sound.py what happens when.
 // The scenes in their order, and their seconds: first that it runs, how fast, and what a kill does; then why, and how.
-const LONG = { name: 6, request: 14.6, kill: 18, need: 11.5, race: 16.4, replay: 16, built: 25.5, tried: 20.5, answers: 23.9, credits: 10, end: 6.5 };
+const LONG = { name: 6, request: 14.6, kill: 18.3, need: 11.5, race: 16.4, replay: 16, built: 25.5, tried: 20.5, answers: 23.9, credits: 10, end: 6.5 };
 const AT = {};
 let filmLength = 0;
 for (const [name, long] of Object.entries(LONG)) { AT[name] = filmLength; filmLength = Math.round((filmLength + long) * 100) / 100; }
@@ -168,7 +168,7 @@ function killCues() {
   say('kill', 5.7, 8.8, 'The machine waits for what it lacks.');
   say('kill', 8.8, 11.9, 'Storage comes back and carries on.');
   say('kill', 11.9, OKS[3] - AT.kill, 'Every page is checked before the machine sees it.');
-  say('kill', OKS[3] - AT.kill, 18.1, '<good>No byte is wrong.</good>');
+  say('kill', OKS[3] - AT.kill, 18.4, '<good>No byte is wrong.</good>');
   const got = (t) => (t < KILL ? 0.05 * clamp((t - PLAY - 1.9) / 0.15) : t < BACK ? 0.05 : Math.min(1, 0.05 + (t - BACK) / (OKS[3] - BACK - 0.6)));
   ours.go(AT.kill, grid(290, 668, 11.5), 0.9, 0.2).paint(AT.kill, (nth, t) => (nth < got(t) * ALL ? [...CELL.ours, 1] : learned.has(nth) && t > PLAY + 1.85 ? [...CELL.learned, 1] : [...CELL.empty, 1]), 0.6);
   const pool = grid(290, 232, 7.5);

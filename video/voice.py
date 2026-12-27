@@ -21,7 +21,7 @@ LINES = [
     ("name", 1.5, "Big machines sleep when idle, and can answer about a second after being asked.", 6.1),
     ("request", 0.4, "These are real recordings from our server. A web server sleeps, on both.", 4.9),
     ("request", 5.0, "Someone asks for one.", 6.7),
-    ("request", 7.0, "One and a half seconds.", 8.8),
+    ("request", 7.0, "One point four seconds.", 8.8),
     ("request", 11.9, "Virtax took six point six.", 14.4),
     ("kill", 0.3, "Recorded too: we kill the storage server, with most of the memory still on its way.", 5.6),
     ("kill", 5.9, "The machine waits for what it lacks.", 8.6),

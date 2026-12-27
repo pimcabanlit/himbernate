@@ -61,6 +61,7 @@ The test of *A web request that wakes a machine* below, unchanged: the Node mach
 - The median answer comes 6.6 times as soon as on virtax v0.1.22 as released, and 6.9 times after 75 idle seconds.
 - Fewer were slow than on v0.1.21: 1 of 44 against 7 of 45. But after 75 idle seconds one of 30 was slow too, where on v0.1.21 none was, so idling longer is not shown to help here. We did not log what Node did in these runs; the slow ones look like the garbage collector of *Why some take so long* below, which we have not shown.
 - virtax as released answers about as on 26 December (6,252 against 6,170 ms), and none of its answers was slow.
+- The video's recordings (`video/record.py`, `run/film-4`) are the middle one of 7 requests each, the same way: 1,359 ms (695 to 1,594) on ours with learning, and 6,646 (5,773 to 6,986) on virtax as released.
 
 ### Safety
 
