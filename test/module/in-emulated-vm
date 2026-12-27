@@ -40,7 +40,11 @@ sed -e "s|^here=.*|here=$try|" \
     -e "s|^ *root_sha256=.*|    root_sha256=$sum|" \
     -e 's|-enable-kvm -cpu host|-accel tcg,thread=multi -cpu max|' \
     -e 's|,cache=none,aio=native||' \
-    -e 's|\[ -w /dev/kvm \] .*|:|' "$try/in-vm" >"$script"
+    -e 's|\[ -w /dev/kvm \] .*|:|' \
+    -e 's|VIRTAX_TRY_FREEZE_SECONDS=${VIRTAX_TRY_FREEZE_SECONDS:-}|& VIRTAX_TRY_SEED=${VIRTAX_TRY_SEED:-} VIRTAX_TRY_SCHEDULES=${VIRTAX_TRY_SCHEDULES:-} VIRTAX_TRY_REPEAT=${VIRTAX_TRY_REPEAT:-} VIRTAX_TRY_TELL=${VIRTAX_TRY_TELL:-} VIRTAX_TRY_ARRIVING=${VIRTAX_TRY_ARRIVING:-} VIRTAX_TRY_WITHOUT=${VIRTAX_TRY_WITHOUT:-}|' \
+    "$try/in-vm" >"$script"
+# The random schedules' own settings (tests/memory/schedules.rs) reach the test too.
+grep -q 'VIRTAX_TRY_SEED=' "$script" || { echo "virtax's in-vm has changed: this script no longer fits it" >&2; exit 1; }
 if grep -qE 'enable-kvm -cpu host\)$|as_root=sudo' <(sed '/aarch64)/,/;;/d' "$script"); then
     echo "virtax's in-vm has changed: this script no longer fits it" >&2
     exit 1

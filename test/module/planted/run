@@ -1,0 +1,65 @@
+#!/bin/bash
+# Puts each mistake planted here on purpose into the kernel module in upstream/, runs the random schedules
+# (tests/memory/schedules.rs, ours) on it in an emulated machine, takes the mistake out again, and says whether the
+# schedules caught it and how. Without KVM, like test/module/in-emulated-vm, which it runs.
+#
+#   test/module/planted/run [name ...]       the mistakes named (their files' names without .diff), or every one
+#
+# VIRTAX_TRY_SEED and VIRTAX_TRY_SCHEDULES (400 here) choose the schedules, as for in-emulated-vm. Pages are not put
+# away (VIRTAX_TRY_WITHOUT=put-away here): virtax 0.1.22 itself now and then loses a write while it puts pages away
+# (docs/results.md), which would look like a catch. A mistake counts as caught when the schedules fail; a run whose
+# schedules pass but whose accesses waited longer than they should for a page already there ("late") is said too, as
+# slow and not caught. What a run said is in target/planted/<name>.log under upstream/.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$here/../../.."
+[ -e upstream/worker/kernel ] || { echo "no upstream yet: scripts/upstream fetch" >&2; exit 1; }
+logs=upstream/target/planted
+mkdir -p "$logs"
+names=("$@")
+[ ${#names[@]} -ne 0 ] || mapfile -t names < <(cd "$here" && ls -- *.diff | sed 's/\.diff$//')
+export VIRTAX_TRY_SCHEDULES=${VIRTAX_TRY_SCHEDULES:-400}
+export VIRTAX_TRY_WITHOUT=${VIRTAX_TRY_WITHOUT-put-away}
+# 400 schedules take about 2 to 3 minutes here: a run still going after 7 has its kernel stacks written out by in-vm,
+# and is stopped 4 minutes later.
+export VIRTAX_TRY_STALL_SECONDS=${VIRTAX_TRY_STALL_SECONDS:-420}
+caught=0
+slow=0
+for name in "${names[@]}"; do
+    diff=$here/$name.diff
+    [ -f "$diff" ] || { echo "no planted mistake $name" >&2; exit 1; }
+    git -C upstream apply --check "$diff"
+    git -C upstream apply "$diff"
+    trap 'git -C upstream apply -R "$diff"' EXIT
+    started=$(date +%s)
+    status=0
+    timeout $((VIRTAX_TRY_STALL_SECONDS + 240 + 180)) test/module/in-emulated-vm random_schedules >"$logs/$name.log" 2>&1 ||
+        status=$?
+    if [ "$status" -eq 0 ]; then
+        late=$(grep -a -o -E '[0-9]+ late' "$logs/$name.log" | tail -1 | cut -d' ' -f1)
+        if [ "${late:-0}" -gt 0 ]; then
+            slow=$((slow + 1))
+            said="NOT CAUGHT, but slow: every schedule passed, $late accesses late"
+        else
+            said="NOT CAUGHT: every schedule passed"
+        fi
+    elif ! grep -aq '^running [0-9]* test' "$logs/$name.log"; then
+        echo "$name: the module or the test did not build or start with it (see $logs/$name.log)" >&2
+        exit 1
+    else
+        caught=$((caught + 1))
+        said=$(grep -a -m1 -A1 -E 'virtax-try: schedules: seed [0-9]+: [^0-9]|hangs for|FAILED|panicked' "$logs/$name.log" |
+            sed 's/^.*virtax-try: schedules: //' | tr -d '\r' |
+            awk 'NR == 1 { first = $0; if (first !~ /panicked at/) { print; exit } } NR == 2 { print first " " $0 }' ||
+            true)
+        if [ -z "$said" ] && [ "$status" -eq 124 ]; then
+            waiting=$(grep -a -c ' D virtax_arrivals_wait ' "$logs/$name.log" || true)
+            said="the schedules stop getting on, with $waiting waits for a page in the kernel stacks written out"
+        fi
+        said="caught: ${said:-the run failed (see the log)}"
+    fi
+    git -C upstream apply -R "$diff"
+    trap - EXIT
+    echo "$name: $said ($(($(date +%s) - started)) s)"
+done
+echo "${caught} of ${#names[@]} planted mistakes caught, and $slow more only seen as slow"

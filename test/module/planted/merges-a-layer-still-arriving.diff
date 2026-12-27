@@ -1,0 +1,13 @@
+diff --git a/worker/kernel/zig/control.zig b/worker/kernel/zig/control.zig
+index 46f15c5..1c71dd9 100644
+--- a/worker/kernel/zig/control.zig
++++ b/worker/kernel/zig/control.zig
+@@ -166,7 +166,7 @@ fn mergeLayers(argument: *abi.Merge) c_int {
+     }
+     const at = merge.find(region.chain, merged) orelse return failed(argument, .not_together);
+     for (region.chain.layers[at .. at + argument.count]) |layer| {
+-        if (layer.is == .own or layer.origin == .file or !layer.isWhole()) return -E.INVAL;
++        if (layer.is == .own or layer.origin == .file) return -E.INVAL;
+     }
+     merge.region(region, at, argument.count, argument.as) catch |failure| return switch (failure) {
+         error.OutOfMemory => -E.NOMEM,
