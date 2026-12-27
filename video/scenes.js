@@ -261,7 +261,7 @@ function answers(t) {
     write(`${one.slow.toFixed(1)} s`, after('slow'), one.y + 13, 36, { font: 'Mono', bold: true, color: 'theirs', alpha: shown('slow') });
     write(`${one.quick.toFixed(1)} s`, after('quick'), one.y + 56, 36, { font: 'Mono', bold: true, color: 'ours', alpha: shown('quick') });
     const times = one.slow / one.quick;
-    write(`${times > 6.5 ? times.toFixed(0) : times.toFixed(1)} times as soon`, after('quick') + 130, one.y + 56, 34, { color: 'text', alpha: alpha * ease((t - rowAt(nth) - 1.2) / 0.3) });
+    write(`${times >= 10 ? times.toFixed(0) : times.toFixed(1)} times as soon`, after('quick') + 130, one.y + 56, 34, { color: 'text', alpha: alpha * ease((t - rowAt(nth) - 1.2) / 0.3) });
   });
   write(`<theirs>${facts.version}</theirs>`, 1500, 92, 34, { align: 'right', alpha }); write('<ours>Himbernate</ours>', 1830, 92, 34, { align: 'right', alpha });
 }
