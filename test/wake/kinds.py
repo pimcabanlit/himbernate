@@ -30,9 +30,10 @@ class Redis:
 
 
 class BigRedis(Redis):
-    """Twice the keys, about as big as a machine on our server of 8 GB can be beside the worker and storage server."""
-    many = 4_000_000
-    memory = "5G"
+    """Half as much again, about as big as a machine on our server of 8 GB can be beside the worker and storage server.
+    With 4 million keys and 5 GiB the server ran out of memory before the first wake (run/big-1)."""
+    many = 3_000_000
+    memory = "4G"
 
     def make(self):
         it = super().make()
