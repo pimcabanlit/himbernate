@@ -80,9 +80,9 @@ ours.go(AT.race - 0.1, grid(RIGHT, MIDDLE, 20), 0.9, 0.2).paint(AT.race - 0.1, (
 theirs.go(AT.race - 0.1, grid(960, 440, 25), 0.01, 0).go(AT.race - 0.05, grid(LEFT, MIDDLE, 20), 0.9, 0.2).paint(AT.race - 0.1, (nth, t) => filled.theirs(nth, Math.max(0, t - GO)), 0.6);
 cue(GO, 'go'); cue(WON, 'answer'); cue(LOST, 'late');
 say('race', 0.2, 2.04, 'Wake both.');
-say('race', 2.04, 5.8, 'Himbernate <ours>answers after 0.7 s</ours>. virtax is still loading.');
+say('race', 2.04, 5.8, `Himbernate <ours>answers after ${RACE.ours.answer.toFixed(1)} s</ours>. virtax is still loading.`);
 say('race', 5.8, 14, 'A wake there &ldquo;takes as long as bringing the memory there from the pool&rdquo;, say its docs.'.replaceAll('&ldquo;', '“').replaceAll('&rdquo;', '”'));
-say('race', 14, 16.5, '12.9 s, and 0.7 s.');
+say('race', 14, 16.5, `${RACE.released.answer.toFixed(1)} s, and ${RACE.ours.answer.toFixed(1)} s.`);
 const legend = (x, y, items, alpha) => { for (const [color, said] of items) { set(`rgb(${color})`, alpha); draw.fillRect(x, y - 21, 22, 22); x += 34 + write(said, x + 34, y, 28, { color: 'soft', alpha }) + 30; } };
 /** The clock and its name above a machine; the clock turns green, and jumps, when it is `over`. */
 function clock(x, y, label, time, over, alpha, size = 100, wide = 800) {
@@ -92,7 +92,7 @@ function clock(x, y, label, time, over, alpha, size = 100, wide = 800) {
 }
 function race(t) {
   const alpha = during(t, AT.race + 0.5, AT.replay + 0.1), time = Math.max(0, t - GO);
-  clock(100, 140, '<theirs>virtax 0.1.21</theirs>', time, RACE.released.answer, alpha);
+  clock(100, 140, `<theirs>${facts.version}</theirs>`, time, RACE.released.answer, alpha);
   clock(1020, 140, '<ours>Himbernate</ours>', time, RACE.ours.answer, alpha);
   legend(100, 782, [[CELL.theirs, 'here'], [CELL.empty, 'still to come']], alpha);
   legend(1020, 782, [[CELL.learned, 'came first'], [CELL.ours, 'here'], [CELL.empty, 'still to come']], alpha);
@@ -140,11 +140,11 @@ function requestCues() {
   say('request', 7.5, 11.5, 'Same server. Each is the middle one of 7 wakes.');
   const { slow } = facts;
   say('request', 11.8, 14.7, `<ours>${curl.learning.toFixed(1)} s</ours>, against ${curl.released.toFixed(1)} s.`);
-  say('answers', 10.1, 18.9, `Web requests: <ours>${slow.ours[0]} of ${slow.ours[1]}</ours> took ${slow.ours[2]} after about ${slow.idle[0]} s idle (virtax: ${slow.released[0]} of ${slow.released[1]}).\nAfter ${slow.idle[1]} s, <good>none of ${slow.rested}</good> did.`);
+  say('answers', 10.1, 18.9, `Web requests: <ours>${slow.ours[0]} of ${slow.ours[1]}</ours> took ${slow.ours[2]} (virtax: ${slow.released[0]} of ${slow.released[1]}).\nIdle ${slow.idle} s first: <ours>${slow.rested[0]} of ${slow.rested[1]}</ours> took ${slow.rested[2]} (virtax: ${slow.restedReleased[0]} of ${slow.restedReleased[1]}).`);
 }
 function request(t) {
   const alpha = during(t, AT.request + 0.35, AT.kill + 0.05);
-  for (const [way, x, label] of [['released', 30, '<theirs>virtax 0.1.21</theirs>'], ['learning', 975, '<ours>Himbernate</ours>']]) {
+  for (const [way, x, label] of [['released', 30, `<theirs>${facts.version}</theirs>`], ['learning', 975, '<ours>Himbernate</ours>']]) {
     const it = tape[`request-${way}`], sent = it.marks('ran').at(-1), time = t - SENT, took = curl[way], done = time >= took;
     write(label, x + 150, 128, 42, { bold: true, alpha });
     write(done ? '<good>answered</good>' : time > 0 ? 'asked' : 'asleep', x + 150, 174, 32, { color: 'soft', alpha });
@@ -198,14 +198,14 @@ function kill(t) {
 }
 
 // 8. What else we did to it: as many squares as times. ----------------------------------------------------------------
-const EACH = 2.95, tryAt = (nth) => AT.tried + 0.5 + nth * EACH, GATHER = tryAt(5), SHAPES = [[20, 38], [6, 104], [3, 176], [3, 200], [16, 48]];
+const EACH = 2.95, tryAt = (nth) => AT.tried + 0.5 + nth * EACH, GATHER = tryAt(5), SHAPES = [[20, 38], [8, 84], [3, 176], [3, 200], [16, 46]];
 const spot = (kind, nth) => {
   const [across, pitch] = SHAPES[kind], many = facts.tried[kind][0], down = Math.ceil(many / across);
   return { x: 1420 + (nth % across - (across - 1) / 2) * pitch, y: 474 + (Math.floor(nth / across) - (down - 1) / 2) * pitch, w: pitch * 0.8, h: pitch * 0.8 };
 };
 const whose = [];
 facts.tried.forEach(([many], kind) => { for (let nth = 0; nth < many; nth++) whose.push([kind, nth]); });
-const walked = new Set(); for (let nth = 0; walked.size < facts.early; nth++) walked.add(Math.floor(rnd(nth, 21) * 160));
+const walked = new Set(); for (let nth = 0; walked.size < facts.early; nth++) walked.add(Math.floor(rnd(nth, 21) * facts.tried[4][0]));
 const nowhere = (nth) => ({ x: 1420 + (rnd(nth) - 0.5) * 900, y: 430 + (rnd(nth, 3) - 0.5) * 700, w: 2, h: 2 });
 ours.go(AT.tried, (nth) => (whose[nth] ? { ...spot(whose[nth][0], whose[nth][1]) } : nowhere(nth)), 0.8, 0.3);
 ours.paint(AT.tried, (nth, t) => {
@@ -248,7 +248,7 @@ for (const [squares, strokes, color] of [[theirs, bar('slow', 0), CELL.theirs], 
 }
 ROWS.forEach((one, nth) => cue(rowAt(nth), 'bar', { nth, long: one.slow }));
 say('answers', 0.3, 4.9, 'Seconds from waking the machine to its first right answer.');
-say('answers', 5.1, 10.1, 'Each is the middle of 4 to 56 wakes, on the same server.');
+say('answers', 5.1, 10.1, 'Each is the middle of 4 to 44 wakes, on the same server.');
 say('answers', 18.9, 24, 'The script that measured them, and all results, are in the repo.');
 function answers(t) {
   const alpha = during(t, AT.answers + 0.3, AT.credits + 0.05);
@@ -263,7 +263,7 @@ function answers(t) {
     const times = one.slow / one.quick;
     write(`${times > 6.5 ? times.toFixed(0) : times.toFixed(1)} times as soon`, after('quick') + 130, one.y + 56, 34, { color: 'text', alpha: alpha * ease((t - rowAt(nth) - 1.2) / 0.3) });
   });
-  write('<theirs>virtax 0.1.21</theirs>', 1500, 92, 34, { align: 'right', alpha }); write('<ours>Himbernate</ours>', 1830, 92, 34, { align: 'right', alpha });
+  write(`<theirs>${facts.version}</theirs>`, 1500, 92, 34, { align: 'right', alpha }); write('<ours>Himbernate</ours>', 1830, 92, 34, { align: 'right', alpha });
 }
 
 // 10. How it is built: one page on its way. ---------------------------------------------------------------------------
