@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Keeps the recordings (record.py) in a job's log, read from standard input, for the page: recordings/all.js."""
+"""Keeps the recordings (record.py) in a job's log, read from standard input, for the page: recordings/all.js.
+
+Each is also kept as recordings/NAME.cast, which `asciinema play` shows in a terminal as it was."""
 import base64, json, os, re, sys, zlib
 
 kept = os.path.join(os.path.dirname(os.path.abspath(__file__)), "recordings", "all.js")
@@ -12,3 +14,8 @@ for found in re.findall(r"RECORDING ([A-Za-z0-9+/=]+) END", sys.stdin.read()):
     print(f"{recording['scene']}-{recording['way']}: {recording['events'][-1][0]:.1f} s")
 with open(kept, "w") as out:
     out.writelines(f'recordings["{name}"] = {json.dumps(recording)};\n' for name, recording in sorted(have.items()))
+for name, recording in have.items():
+    title = f"Himbernate, {name}: a real recording from our server. Only the typing is scripted."
+    with open(os.path.join(os.path.dirname(kept), f"{name}.cast"), "w") as out:
+        out.write(json.dumps({"version": 2, "width": recording["columns"], "height": recording["rows"], "title": title}) + "\n")
+        out.writelines(json.dumps([time, "o", what]) + "\n" for time, what in recording["events"] if isinstance(what, str))

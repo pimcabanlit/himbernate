@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Makes the video's music and effects, from nothing but arithmetic, so that nobody else's work is in it.
 
-    sound.py CUES.json OUT.wav [music|effects]     CUES.json is what `render --cues` wrote; both parts unless one is said
+    sound.py CUES.json OUT.wav [music|effects|VOICE.wav]
+
+CUES.json is what `render --cues` wrote. Both parts unless one is said; with the narrator that voice.py made, he is put
+over them, and they step back while he speaks.
 
 The music is one chord a bar, at 92 beats a minute, and grows and falls with the scenes; the effects sit on the cues.
-It is brought to -14 LUFS with a true peak of at most -1.5 dB by ffmpeg, which then measures it again.
+It is brought to -14 LUFS (-16 with the narrator) with a true peak of at most -1.5 dB by ffmpeg, which then measures it again.
 """
 import json, os, re, subprocess, sys, wave
 import numpy as np
@@ -41,6 +44,8 @@ def high(signal, cut):
 def put(track, signal, time, loud=1.0, side=0.0):
     """Lays `signal` on the two-sided `track` from `time`; `side` is -1 for left to 1 for right."""
     begin = int(time * RATE)
+    if begin < 0:  # What would be heard before the video starts is not.
+        signal, begin = signal[-begin:], 0
     signal = signal[: max(0, SIZE - begin)]
     for ear, share in enumerate((np.cos((side + 1) * np.pi / 4), np.sin((side + 1) * np.pi / 4))):
         track[ear, begin : begin + len(signal)] += signal * loud * share * 1.414
@@ -119,12 +124,12 @@ def music():
             put(beat, high(random.standard_normal(len(t)), 7000) * fall(t, 0.001, 0.014), begin + (step + 0.5) * BEAT, 0.13, 0.25)
     s = at
     # How much of each part a scene has. The kill silences all of it until storage is back.
-    pads = [(0, 0), (1.5, 0.32), (s["name"] - 0.5, 0.36), (s["name"] + 0.6, 0.9), (s["race"], 0.8), (s["request"], 0.75), (s["tried"], 0.8), (won, 1.1), (s["end"], 1.1), (plan["length"] - 3, 1.0), (plan["length"] - 0.2, 0)]
-    plucks = [(0, 0), (s["name"], 0), (s["name"] + 1, 0.8), (s["need"], 0.55), (s["race"], 0.6), (s["race"] + 2, 1), (s["replay"], 0.25), (s["request"] - 0.5, 0.3), (s["request"] + 5, 0.75), (s["kill"], 0.45),
-              (s["tried"], 0.6), (won, 1.1), (s["answers"], 0.9), (s["built"], 0.75), (s["credits"], 0.8), (s["end"], 0.9), (plan["length"] - 2.6, 0.5), (plan["length"] - 1.2, 0)]
-    beats = [(0, 0), (s["race"] + 1.2, 0), (s["race"] + 1.4, 1), (s["replay"] - 0.2, 1), (s["replay"] + 0.2, 0), (s["request"] + 5.1, 0), (s["request"] + 5.4, 0.7), (s["kill"], 0.5), (s["kill"] + 0.1, 0), (s["tried"], 0),
-             (s["tried"] + 0.5, 0.75), (won - 0.3, 0.9), (won, 0.5), (s["answers"], 1), (s["built"], 0.65), (s["credits"], 0.4), (s["end"], 0), (plan["length"], 0)]
-    basses = [(0, 0), (s["name"], 0), (s["name"] + 1, 0.7), (s["race"], 0.8), (s["replay"], 0.5), (s["request"], 0.6), (s["tried"], 0.8), (won, 1), (s["end"], 0.7), (plan["length"] - 2, 0)]
+    pads = [(0, 0), (0.8, 0.9), (s["request"], 0.75), (s["need"], 0.8), (s["built"], 0.75), (s["tried"], 0.8), (won, 1.1), (s["end"], 1.1), (plan["length"] - 3, 1.0), (plan["length"] - 0.2, 0)]
+    plucks = [(0, 0), (0.6, 0.8), (s["request"], 0.55), (s["request"] + 5, 0.85), (s["kill"], 0.45), (s["need"], 0.5), (s["race"], 0.6), (s["race"] + 2, 1), (s["replay"], 0.25), (s["built"], 0.7),
+              (s["tried"], 0.6), (won, 1.1), (s["answers"], 0.9), (s["credits"], 0.8), (s["end"], 0.9), (plan["length"] - 2.6, 0.5), (plan["length"] - 1.2, 0)]
+    beats = [(0, 0), (s["request"] + 5.1, 0), (s["request"] + 5.4, 0.8), (s["kill"], 0.5), (s["kill"] + 0.1, 0), (s["race"] + 1.2, 0), (s["race"] + 1.4, 1), (s["replay"] - 0.2, 1), (s["replay"] + 0.2, 0),
+             (s["built"], 0), (s["built"] + 0.5, 0.65), (s["tried"] + 0.5, 0.75), (won - 0.3, 0.9), (won, 0.5), (s["answers"], 1), (s["credits"], 0.4), (s["end"], 0), (plan["length"], 0)]
+    basses = [(0, 0), (0.6, 0.7), (s["request"], 0.6), (s["race"], 0.8), (s["replay"], 0.5), (s["built"], 0.6), (s["tried"], 0.8), (won, 1), (s["end"], 0.7), (plan["length"] - 2, 0)]
     gate = between([(0, 1), (kills, 1), (kills + 0.03, 0.0), (back, 0.0), (back + 2.5, 1), (plan["length"], 1)])
     all_of = sum(part * between(points) for part, points in ((pad, pads), (pluck, plucks), (beat, beats), (bass, basses)))
     return wide(all_of * gate)
@@ -133,9 +138,9 @@ def music():
 # The effects. ----------------------------------------------------------------------------------------------------------
 def effects():
     track = np.zeros((2, SIZE))
-    # The machine breathes while it sleeps.
+    # The machines breathe while they sleep.
     t = seconds(5)
-    put(track, low(random.standard_normal(len(t)), 420) * (0.5 + 0.5 * np.sin(1.5 * t - 1.2)) ** 2 * np.minimum(1, (5 - t) / 1.5), 0, 0.35)
+    put(track, low(random.standard_normal(len(t)), 420) * (0.5 + 0.5 * np.sin(1.5 * t - 1.2)) ** 2 * np.minimum(1, (5 - t) / 1.5), at["request"] + 0.3, 0.35)
 
     def thud(time, loud, deep=46, half=0.16):
         t = seconds(1.4)
@@ -198,7 +203,24 @@ def effects():
     return wide(track, 0.19, 0.25, 3)
 
 
+def narrator(file):
+    """The narrator's voice, evened out a little, and how much he speaks at each moment, 0 to 1, from just before to just after."""
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", file, "-af", "highpass=f=70,acompressor=threshold=0.09:ratio=2.5:attack=8:release=160,aresample=48000:resampler=swr", "-ac", "1", "-f", "f32le", "-"], capture_output=True, check=True).stdout
+    voice = np.zeros(SIZE)
+    said = np.frombuffer(raw, "<f4")[:SIZE]
+    voice[:len(said)] = said
+    step = RATE // 100
+    loud = np.abs(voice[:SIZE // step * step]).reshape(-1, step).max(axis=1) > 0.012
+    near = np.convolve(loud, np.ones(61), "same") > 0  # 0.3 s either way
+    soft = np.convolve(np.pad(near.astype(float), 15, "edge"), np.hanning(33)[1:-1] / np.hanning(33).sum(), "valid")
+    return voice / np.sqrt(np.mean(voice[np.abs(voice) > 0.02] ** 2)), np.interp(np.arange(SIZE), np.arange(len(soft)) * step, soft)
+
+
 sound = (0 if only == "effects" else music() * 0.8) + (0 if only == "music" else effects())
+if only and only.endswith(".wav"):
+    voice, speaks = narrator(only)
+    under = sound / np.sqrt(np.mean(sound**2))
+    sound = under * (1 - 0.72 * speaks) * 0.55 + voice * 1.0
 sound = np.tanh(sound / np.max(np.abs(sound)) * 1.25)
 sound *= 0.7 / np.max(np.abs(sound))
 raw = out + ".raw.wav"
@@ -210,7 +232,7 @@ with wave.open(raw, "wb") as file:
 
 def level(more, *args):
     """Runs loudnorm and answers what it measured."""
-    said = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-y", "-i", raw, "-af", f"loudnorm=I=-14:TP=-1.5:LRA=11{more}:print_format=json", *args], capture_output=True, text=True, check=True).stderr
+    said = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-y", "-i", raw, "-af", f"loudnorm=I={-16 if only and only.endswith('.wav') else -14}:TP=-1.5:LRA=11{more}:print_format=json", *args], capture_output=True, text=True, check=True).stderr
     return json.loads(re.search(r"\{[^{}]*\}\s*$", said)[0])
 
 
