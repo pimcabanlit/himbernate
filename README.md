@@ -11,9 +11,11 @@
 | Node, 2.5 million objects | 1,665 ms | **622 ms** | 2.7 times |
 | **On a slower disk,** 200 MB a second: Redis | 12,872 ms | **785 ms** | 16 times |
 | PostgreSQL | 17,370 ms | **2,678 ms** | 6.5 times |
+| **A bigger Redis,** 3 million keys, at 200 MB a second | 19,040 ms | **761 ms** | 25 times |
+| The same at 100 MB a second | 37,514 ms | **1,220 ms** | 31 times |
 | A web request that wakes a Node machine, also at 200 MB a second | 6,252 ms | **954 ms** | 6.6 times, [but 1 of 44 took 6 s, and 1 of 30 took 10 s after a longer idle time](#not-solved) |
 
-Medians of 4 to 44 wakes, with 2.3 to 3.1 GiB in use (Node 1.0 to 1.1), on a server with 2 CPUs, all measured on 27 December 2026. [How this was measured, and what is not better](docs/results.md).
+Medians of 4 to 44 wakes, with 2.3 to 3.1 GiB in use (Node 1.0 to 1.1; the bigger Redis says 3.2 GiB), on a server with 2 CPUs, all measured on 27 December 2026. [How this was measured, and what is not better](docs/results.md).
 
 ## What it does
 

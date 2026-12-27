@@ -49,7 +49,7 @@ LINES = [
     ("tried", 9.4, "Virtax as released, and ours, in turns.", 12.0),
     ("tried", 12.4, "And virtax's own soak test.", 14.6),
     ("tried", 15.5, "Every byte we wrote was compared, every time. None was wrong.", 20.0),
-    ("answers", 0.4, "The first right answer. Redis: sixteen times as soon. Postgres: six and a half.", 5.4),
+    ("answers", 0.4, "First answers. A bigger Redis: twenty five times as soon. Postgres: six and a half.", 5.4),
     ("answers", 6.0, "On a fast disk, it is about three to six times.", 10.0),
     ("answers", 10.4, "A few web requests were still slow: one of forty four, and one of thirty after a longer idle time.", 18.7),
     ("answers", 19.2, "The script, and all the results, are in the repo.", 23.6),

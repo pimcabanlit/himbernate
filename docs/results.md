@@ -47,6 +47,26 @@ As in *On a slower disk* below: the storage server may read no more than 200 MB 
 - All of the memory is here as soon as before, within 1% either way.
 - Learning makes the first answer 18% (Redis) and 10% (PostgreSQL) sooner, and the hundred and first 13% and 14%.
 
+### A bigger machine
+
+The more a machine holds, the longer virtax as released takes to wake it, while the first answer on ours needs about as much as before. So the same test with a Redis of 3 million keys of 1,000 bytes (`big-redis` in `test/wake/kinds.py`, a machine of 4 GiB; Redis says it uses 3,123 MiB, 3,234 MiB resident), about as big as a machine can be on our server of 8 GB beside the worker and the storage server. `POOL_SPEED=200M` and `100M test/wake/compare BUILD big-redis 2 4`, in `run/big-2` and `run/big-3`; each row is the median of 6 wakes (2 machines of 4 wakes, the first of each not counted). Every answer was right.
+
+| Pool | Way | Running | First right answer | 100 more answers | All memory here |
+|---|---|---:|---:|---:|---:|
+| 200 MB/s | released | 18,689 (18,566 to 18,785) | 19,040 (18,905 to 19,109) | 19,713 (19,510 to 19,819) | 18,689 |
+| | early | 194 (95 to 239) | 1,122 (1,067 to 1,196) | 3,726 (3,579 to 3,777) | 18,582 |
+| | learning | 124 (90 to 183) | 761 (653 to 855) | 3,067 (2,887 to 3,176) | 18,620 |
+| 100 MB/s | released | 37,206 (36,904 to 37,467) | 37,514 (37,220 to 37,761) | 38,126 (37,820 to 38,813) | 37,206 |
+| | early | 135 (120 to 158) | 2,456 (2,078 to 3,145) | 8,028 (7,482 to 8,442) | 37,225 |
+| | learning | 122 (98 to 157) | 1,220 (1,175 to 1,461) | 6,478 (5,862 to 6,976) | 37,314 |
+
+The same hundred answers take a machine that did not sleep 0.45 to 0.61 s.
+
+- The first answer comes 25 times as soon as on virtax v0.1.22 as released at 200 MB/s, and 31 times at 100 MB/s; the hundred and first 6.4 and 5.9 times.
+- Learning makes the first answer 32% sooner at 200 MB/s and 50% at 100 MB/s.
+- All of the memory is here as soon as before, within 1%.
+- A first try with 4 million keys in a machine of 5 GiB (`run/big-1`) ran the server out of memory before the first wake, and it had to be restarted.
+
 ### A web request that wakes a machine
 
 The test of *A web request that wakes a machine* below, unchanged: the Node machine sleeps behind virtax's waking host with the pool at 200 MB/s, and a small machine on another network asks for one object over HTTPS. `test/wake/request.py LABEL 45` and, left idle for 75 seconds before each sleep, `test/wake/request.py LABEL 31 75`; released in `run/request-22-released`, learning in `run/request-22`. The first request of each machine is not counted, as below. Every answer was right.
