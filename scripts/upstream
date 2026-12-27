@@ -8,8 +8,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 url=https://github.com/boxd-sh/virtax.git
-tag=v0.1.21
-commit=defc4b89c7bf02fb8206424f1e828d8444fabe9f
+tag=v0.1.22
+commit=16cf28c7007d8668b7bdfad0a0afa0014780e116
 tree=upstream
 
 die() { echo "upstream: $*" >&2; exit 1; }

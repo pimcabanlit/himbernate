@@ -67,10 +67,10 @@ index f658b1820a01662a0f476ec060eba36117716abb..df9174b67e590097f43997d535f7530c
  	return waited < 0 ? -EINTR : 0;
  }
 diff --git a/worker/kernel/c/virtax.h b/worker/kernel/c/virtax.h
-index c6f213d5fd62da159bb30d99dd2a88b6d15c0564..a51ebc10421938c4aaea38830063278f23d04b28 100644
+index b92f1755fada71821f0da477aa73be34ffaa4017..8bf70a9377aa9d2d2c65f230f1fb132b22575008 100644
 --- a/worker/kernel/c/virtax.h
 +++ b/worker/kernel/c/virtax.h
-@@ -97,6 +97,7 @@ struct arrivals *virtax_arrivals_new(void);
+@@ -108,6 +108,7 @@ struct arrivals *virtax_arrivals_new(void);
  void virtax_arrivals_free(struct arrivals *arrivals);
  u64 virtax_arrivals_seen(struct arrivals *arrivals);
  void virtax_arrivals_tell(struct arrivals *arrivals);
@@ -244,10 +244,10 @@ index 17b29e570e5866148ffd67590f66151bad209061..2f6b59bd08fc7132d68e45a7774443ae
      forgotten(&control, [&name, &late]);
  }
 diff --git a/worker/kernel/zig/Layer.zig b/worker/kernel/zig/Layer.zig
-index 5a9dc29e157a6c2ad84c5bf57803260b4db9f228..c6f0744ac637baf13615b670aebec10f503b09ca 100644
+index f05f5f76f2510f09507206c4021c058f06a58b03..d70160fc3129d5a5fa61c082f6b4a84e69e6c893 100644
 --- a/worker/kernel/zig/Layer.zig
 +++ b/worker/kernel/zig/Layer.zig
-@@ -165,7 +165,7 @@ pub fn isWhole(layer: *const Layer) bool {
+@@ -169,7 +169,7 @@ pub fn isWhole(layer: *const Layer) bool {
  
  pub fn markWhole(layer: *Layer) void {
      @atomicStore(bool, &layer.whole, true, .release);
@@ -256,7 +256,7 @@ index 5a9dc29e157a6c2ad84c5bf57803260b4db9f228..c6f0744ac637baf13615b670aebec10f
  }
  
  /// Whether a region may be made over the layer: it is whole, or the pages it
-@@ -185,7 +185,7 @@ pub fn isGivenUp(layer: *const Layer) bool {
+@@ -189,7 +189,7 @@ pub fn isGivenUp(layer: *const Layer) bool {
  /// Says that what is missing of the layer will not come.
  pub fn giveUp(layer: *Layer) void {
      @atomicStore(bool, &layer.given_up, true, .release);
@@ -265,7 +265,7 @@ index 5a9dc29e157a6c2ad84c5bf57803260b4db9f228..c6f0744ac637baf13615b670aebec10f
  }
  
  /// Makes known the pages the layer will have, their bits in `pages`, which
-@@ -228,6 +228,11 @@ pub fn tell(layer: *Layer) void {
+@@ -232,6 +232,11 @@ pub fn tell(layer: *Layer) void {
      if (@atomicLoad(?*kernel.Arrivals, &layer.arrivals, .acquire)) |arrivals| kernel.arrivals.tell(arrivals);
  }
  
@@ -322,10 +322,10 @@ index 4a25397b6662f460f4a031726d1b23b0fd7da4d9..d8ff3de3c771d2eacf3450cf79fd2b05
      }
  }
 diff --git a/worker/kernel/zig/control.zig b/worker/kernel/zig/control.zig
-index 65110e608b1ac0f36cbc2a56c80aed1cf267797c..fa38002e77148fc516ce72022bc67326390c4510 100644
+index ba6f72b4470ca92335514eff00ee3a84def8a70d..37c8d149e2dc6b0e12addfb463b6144d41f0f210 100644
 --- a/worker/kernel/zig/control.zig
 +++ b/worker/kernel/zig/control.zig
-@@ -236,6 +236,12 @@ fn giveUpLayer(argument: *abi.GiveUp) c_int {
+@@ -282,6 +282,12 @@ fn giveUpLayer(argument: *abi.GiveUp) c_int {
      return done(argument);
  }
  
@@ -338,7 +338,7 @@ index 65110e608b1ac0f36cbc2a56c80aed1cf267797c..fa38002e77148fc516ce72022bc67326
  /// Finds the region under the module's lock and pins it, so that it is not
  /// removed, then reads it without that lock: the pages are copied to the
  /// caller, which may fault on a region's mapping, and such a fault takes the
-@@ -301,6 +307,7 @@ export fn virtax_control_ioctl(command: u32, argument: [*]u8) callconv(.c) c_int
+@@ -369,6 +375,7 @@ fn locked(command: u32, argument: [*]u8) c_int {
          abi.control.put_away => putAway(@ptrCast(@alignCast(argument))),
          abi.control.held => Away.held(@ptrCast(@alignCast(argument))),
          abi.control.give_up => giveUpLayer(@ptrCast(@alignCast(argument))),
@@ -347,10 +347,10 @@ index 65110e608b1ac0f36cbc2a56c80aed1cf267797c..fa38002e77148fc516ce72022bc67326
          else => -E.NOTTY,
      };
 diff --git a/worker/kernel/zig/kernel.zig b/worker/kernel/zig/kernel.zig
-index 48a0d9dd6d72d9b606ab382577be6f4be2201e36..3c35e348cec2e9031600e1162d68f9f330315b14 100644
+index e8448fbfa77188ef296abf00faf4df4bf8019428..616f31590b52eb20e817e0a71db2156af958be30 100644
 --- a/worker/kernel/zig/kernel.zig
 +++ b/worker/kernel/zig/kernel.zig
-@@ -195,6 +195,8 @@ pub const arrivals = struct {
+@@ -204,6 +204,8 @@ pub const arrivals = struct {
      extern fn virtax_arrivals_free(which: *Arrivals) void;
      extern fn virtax_arrivals_seen(of: *Arrivals) u64;
      extern fn virtax_arrivals_tell(of: *Arrivals) void;
@@ -604,10 +604,10 @@ index a5fecbe7e56f3b2c30924862834943ad22848a10..b47cf72e1d28436c1e93d7e387262ae5
              "a layer of memory was brought"
          );
 diff --git a/worker/storage/src/engine/mod.rs b/worker/storage/src/engine/mod.rs
-index 48fba5b655042e1e3b51d80a97e48c8067fa5553..fae9f3262677365ca7e53b4c8168c3ec9056a988 100644
+index 469438e008076968c1be466f459b93fee833cdd5..9be634c96d0ebc9f9bb5055d4067ba9cd696294c 100644
 --- a/worker/storage/src/engine/mod.rs
 +++ b/worker/storage/src/engine/mod.rs
-@@ -176,5 +176,20 @@ pub trait PageSource {
+@@ -178,5 +178,20 @@ pub trait PageSource {
  
  pub trait PageSink: Sync {
      fn write(&self, from: u64, data: &[u8]) -> io::Result<()>;
@@ -695,7 +695,7 @@ index ba47f51f999161ef4414f0fc423b8abb9c417015..0863786e6d81dc07c705ed966e3c1010
  }
  
 diff --git a/worker/storage/tests/engine.rs b/worker/storage/tests/engine.rs
-index bf436e8d2eddd7555fbc57aac46e7742fcc6ce19..0984112199999d7cbaf08dc0a2ea8e12beed9081 100644
+index d7275b5630f3215838c623db86b5e495f2dbe6ab..76bf8f8bce20a5a74d6d2bbdd89a6640989b38b1 100644
 --- a/worker/storage/tests/engine.rs
 +++ b/worker/storage/tests/engine.rs
 @@ -5025,6 +5025,9 @@ mod bucket_bench;

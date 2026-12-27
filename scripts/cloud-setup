@@ -4,7 +4,7 @@
 # virtax's own ./setup does more, but needs ziglang.org and apt.llvm.org, which the container can't reach.
 set -euo pipefail
 
-# As virtax v0.1.21 pins them (setup, rust-toolchain.toml, worker/ebpf/rust-toolchain.toml).
+# As virtax v0.1.22 pins them (setup, rust-toolchain.toml, worker/ebpf/rust-toolchain.toml).
 rust=1.100
 rust_ebpf=nightly-2026-11-26
 zig=0.17.1
