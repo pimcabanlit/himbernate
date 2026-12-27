@@ -165,14 +165,17 @@ def full(wakes):
              str(size)], stdout=subprocess.PIPE, text=True,
             # Should there be too little, the kernel ends this and nothing of virtax's.
             preexec_fn=lambda: open("/proc/self/oom_score_adj", "w").write("1000"))
-        holds.stdout.readline()
-        before = available()
-        woke = wake(it)
-        now = check(it, f"wake {at}")
-        left.append(available())
-        ended = holds.poll()
-        holds.kill()
-        holds.wait()
+        try:
+            holds.stdout.readline()
+            before = available()
+            woke = wake(it)
+            now = check(it, f"wake {at}")
+            left.append(available())
+            ended = holds.poll()
+        finally:
+            # Also when the wake fails: the holder must not keep the server full for the tests after this one.
+            holds.kill()
+            holds.wait()
         if now < turns:
             raise SystemExit(f"  wake {at}: WRONG: the count went back from {turns} to {now}")
         turns = now
