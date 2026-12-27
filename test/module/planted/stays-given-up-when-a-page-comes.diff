@@ -1,0 +1,12 @@
+diff --git a/worker/kernel/zig/storage.zig b/worker/kernel/zig/storage.zig
+index f62e393..b51efab 100644
+--- a/worker/kernel/zig/storage.zig
++++ b/worker/kernel/zig/storage.zig
+@@ -147,7 +147,6 @@ export fn virtax_storage_lay(layer: *Layer, first: u64, count: u64, pages: [*]*k
+         if (!fresh[at]) came = true;
+     }
+     // One handed in again that was here already says nothing of the rest.
+-    if (came) layer.comeBack();
+     if (laid.* != 0) layer.tellLaid(first, laid.*);
+     return answer;
+ }

@@ -1,0 +1,15 @@
+diff --git a/worker/kernel/zig/Layer.zig b/worker/kernel/zig/Layer.zig
+index 50955c2..d1c039a 100644
+--- a/worker/kernel/zig/Layer.zig
++++ b/worker/kernel/zig/Layer.zig
+@@ -243,7 +243,9 @@ pub fn tell(layer: *Layer) void {
+ 
+ /// Wakes who waits for one of the `count` pages from `first` on, just laid.
+ pub fn tellLaid(layer: *Layer, first: u64, count: u64) void {
+-    if (@atomicLoad(?*kernel.Arrivals, &layer.arrivals, .acquire)) |arrivals| kernel.arrivals.laid(arrivals, first, count);
++    if (@atomicLoad(?*kernel.Arrivals, &layer.arrivals, .acquire)) |arrivals| {
++        _ = .{ arrivals, first, count };
++    }
+ }
+ 
+ /// Asks storage for the page at `index` before the others.

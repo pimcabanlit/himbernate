@@ -1,0 +1,13 @@
+diff --git a/worker/kernel/zig/storage.zig b/worker/kernel/zig/storage.zig
+index f62e393..11d66af 100644
+--- a/worker/kernel/zig/storage.zig
++++ b/worker/kernel/zig/storage.zig
+@@ -140,7 +140,7 @@ export fn virtax_storage_ready(layer: *Layer, first: u64, count: u64, pages: [*]
+ /// one pass (`kernel.store.lay`): those laid become the layer's and are
+ /// marked touched; the rest stay the caller's to free.
+ export fn virtax_storage_lay(layer: *Layer, first: u64, count: u64, pages: [*]*kernel.Page, fresh: [*]bool, offset: u64, bytes: u64, laid: *u64) callconv(.c) c_int {
+-    const answer = kernel.store.lay(layer.store, first, count, pages, fresh, offset, bytes, layer.isExpected(), laid);
++    const answer = kernel.store.lay(layer.store, first, count, pages, fresh, offset, bytes, false, laid);
+     var came = false;
+     for (0..laid.*) |at| {
+         layer.touch(first + at);

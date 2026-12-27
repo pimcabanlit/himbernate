@@ -1,0 +1,21 @@
+diff --git a/worker/kernel/zig/read.zig b/worker/kernel/zig/read.zig
+index 91dcff1..56aec9e 100644
+--- a/worker/kernel/zig/read.zig
++++ b/worker/kernel/zig/read.zig
+@@ -30,7 +30,7 @@ fn seen(chain: *const Chain, index: u64, bounce: *?*kernel.Page, away: *?Away_)
+         level -= 1;
+         const layer = chain.layers[level];
+         if (index >= layer.pages) continue;
+-        if (layer.awaits(index)) return error.Arriving;
++        if (layer.awaits(index)) continue;
+         var entry: u64 = 0;
+         if (kernel.store.look(layer.store, index, &entry)) |page| {
+             kernel.page.get(page);
+@@ -161,7 +161,6 @@ pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, zeros: u64, c
+         const group_end = @min(end, (index | (group - 1)) + 1);
+         const bucket = Region.bucketOf(index);
+         var looked: u64 = 0;
+-        failed = arrive(region, index, if (holed) index + 1 else group_end, holed);
+         if (failed != 0) break;
+         kernel.lock.holdBucket(region.table, bucket);
+         const chain = @atomicLoad(*Chain, &region.chain, .acquire);

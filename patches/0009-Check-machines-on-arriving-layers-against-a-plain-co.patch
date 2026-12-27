@@ -1,0 +1,2142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 02:54:26 +0000
+Subject: [PATCH] Check machines on arriving layers against a plain copy, on
+ random schedules
+
+A seed makes a stack of layers, some still arriving, some files and some
+whole, and machines over it. Their threads read and write while storage
+brings what is asked for and more, in no order and now and then twice,
+while layers are frozen and merged, machines forked, pages given back and
+put away, and layers given up and handed in anew. The test keeps what every
+page must hold in its own memory, the simplest way it can, and compares
+every byte read with it: through a mapping, through the kernel, and through
+the control's read. A seed fixes what is made and what each thread does,
+so a failure names one; how the threads fall is left to the machine.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ worker/kernel/tests/memory/main.rs      |    1 +
+ worker/kernel/tests/memory/schedules.rs | 2102 +++++++++++++++++++++++
+ 2 files changed, 2103 insertions(+)
+ create mode 100644 worker/kernel/tests/memory/schedules.rs
+
+diff --git a/worker/kernel/tests/memory/main.rs b/worker/kernel/tests/memory/main.rs
+index 9450d1222b90e56892a117c39780d3916532e775..d0946a437dcfcfbf24431efbf8a7adf93ae76d46 100644
+--- a/worker/kernel/tests/memory/main.rs
++++ b/worker/kernel/tests/memory/main.rs
+@@ -23,5 +23,6 @@ mod moving;
+ mod reading;
+ mod release;
+ mod removal;
++mod schedules;
+ mod storage_device;
+ mod used;
+diff --git a/worker/kernel/tests/memory/schedules.rs b/worker/kernel/tests/memory/schedules.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1082aa9e16f9be9ddd5531a15248a92428c09db
+--- /dev/null
++++ b/worker/kernel/tests/memory/schedules.rs
+@@ -0,0 +1,2102 @@
++//! Random schedules, each checked against a plain copy: a seed makes a stack
++//! of layers, some still arriving, and machines over it; then threads read
++//! and write those machines while storage brings pages, layers are frozen,
++//! merged, given up and handed in anew, and pages are put away. The test
++//! keeps in its own memory what every page must hold, in the simplest way it
++//! can, and every page read is compared with that, all of its bytes. An
++//! access that waits for a page must have had storage asked for it, and go
++//! on soon after it came.
++//!
++//! A seed fixes what is made and what each thread does, not how the threads
++//! fall between each other: a failure names its seed, and running that seed
++//! many times is how to see it again.
++//!
++//! - `VIRTAX_TRY_SEED`: the first seed (1 without it).
++//! - `VIRTAX_TRY_SCHEDULES`: how many seeds from there on (48 without it).
++//! - `VIRTAX_TRY_REPEAT`: how often each is run (once without it).
++//! - `VIRTAX_TRY_ARRIVING=0`: no layer arrives, to try virtax's own module.
++//! - `VIRTAX_TRY_WITHOUT`: parts left out, split by commas, to find which a
++//!   failure needs: `kernel-writes`, `control-reads`, `advice`,
++//!   `running-changes`, `release`, `visitor`, `put-away`.
++//! - `VIRTAX_TRY_TELL`: says what each schedule does, as it does it.
++
++use std::cell::Cell;
++use std::io;
++use std::os::unix::fs::FileExt;
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
++use std::sync::{Arc, Mutex, PoisonError, RwLock};
++use std::time::{Duration, Instant};
++
++use virtax_host_module::{
++    Control, Incoming, MemoryLayerName, PAGE, Pages, Region, RegionName, Storage, is_whole,
++};
++use virtax_machine::{Bytes, HostFile};
++
++use crate::away::{File, put_away};
++use crate::common::{frozen_layer, layer, mapped, own, read_out, removed, try_directory};
++use crate::mapping::{Address, Mapping};
++
++const WORDS: usize = PAGE as usize / 8;
++/// How many schedules run beside each other, for their waits to overlap.
++const BESIDE: usize = 4;
++/// How many schedules share one order to put pages away, or none.
++const BATCH: u64 = 16;
++/// Threads of one machine: each writes one word of a page, its own.
++const GUESTS: usize = 3;
++/// How long one access may take before the test says that it hangs.
++const HANGS: Duration = Duration::from_secs(90);
++/// A fault looks again by itself after a second: one that goes on this long
++/// after its page came was not woken by it.
++const LATE: Duration = Duration::from_millis(750);
++/// A fault asks storage for its page at once: a page that came this long
++/// after it was waited for, and was never asked for until then, came by
++/// chance, and a host's storage would never have brought it.
++const UNASKED: Duration = Duration::from_secs(2);
++
++type Page = [u64; WORDS];
++
++/// What went wrong, with nothing yet said of the seed.
++type Outcome<T = ()> = Result<T, String>;
++
++// ---- Chance ----
++
++fn mixed(of: u64) -> u64 {
++    let mut at = of.wrapping_add(0x9e37_79b9_7f4a_7c15);
++    at = (at ^ (at >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
++    at = (at ^ (at >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
++    at ^ (at >> 31)
++}
++
++fn hashed(parts: &[u64]) -> u64 {
++    parts.iter().fold(0x51ed, |sum, part| mixed(sum ^ part))
++}
++
++struct Chance(AtomicU64);
++
++impl Chance {
++    fn of(parts: &[u64]) -> Self {
++        Self(AtomicU64::new(hashed(parts)))
++    }
++
++    fn next(&self) -> u64 {
++        mixed(self.0.fetch_add(1, Ordering::Relaxed).wrapping_add(1))
++    }
++
++    fn below(&self, end: u64) -> u64 {
++        self.next() % end
++    }
++
++    fn between(&self, first: u64, last: u64) -> u64 {
++        first + self.below(last - first + 1)
++    }
++
++    fn one_in(&self, many: u64) -> bool {
++        self.below(many) == 0
++    }
++
++    /// Now and then lets the other threads get ahead.
++    fn dawdle(&self) {
++        match self.below(12) {
++            0 => std::thread::sleep(Duration::from_micros(self.below(1500))),
++            1 | 2 => std::thread::yield_now(),
++            3 | 4 => (0..self.below(3000)).for_each(|_| std::hint::spin_loop()),
++            _ => {}
++        }
++    }
++}
++
++// ---- What the pages of layers hold ----
++
++/// Which pages a layer has, in runs, so that some neighbours come from it and
++/// some from below.
++fn scattered(chance: &Chance, pages: u64) -> Vec<bool> {
++    let mut has = Vec::new();
++    let mut it = chance.one_in(2);
++    while has.len() < pages as usize {
++        let run = match chance.below(3) {
++            0 => 1,
++            1 => chance.between(2, 9),
++            _ => chance.between(10, 48),
++        };
++        has.extend((0..run).map(|_| it));
++        it = !it;
++    }
++    has.truncate(pages as usize);
++    has
++}
++
++/// The page a layer has at `index`: every word of it is found nowhere else.
++/// One in eight is all zeros, which is a page too and hides what lies below.
++fn held(layer: u64, index: u64) -> Page {
++    let of = hashed(&[layer, index]);
++    if of.is_multiple_of(8) {
++        return [0; WORDS];
++    }
++    std::array::from_fn(|word| mixed(of ^ word as u64) | 1)
++}
++
++fn bytes(page: &Page) -> &[u8] {
++    // SAFETY: any words are bytes, of the same length, for as long as the page is lent.
++    unsafe { std::slice::from_raw_parts(page.as_ptr().cast(), PAGE as usize) }
++}
++
++fn runs_of(has: &[bool]) -> Vec<Pages> {
++    let mut runs: Vec<Pages> = Vec::new();
++    for index in (0..).zip(has).filter(|(_, has)| **has).map(|(at, _)| at) {
++        match runs.last_mut() {
++            Some(run) if run.from.0 + run.size.0 == index * PAGE => run.size.0 += PAGE,
++            _ => runs.push(run(index, 1)),
++        }
++    }
++    runs
++}
++
++fn run(first: u64, count: u64) -> Pages {
++    Pages {
++        from: Bytes(first * PAGE),
++        size: Bytes(count * PAGE),
++    }
++}
++
++// ---- A layer still arriving ----
++
++struct Arriving {
++    name: MemoryLayerName,
++    id: u64,
++    has: Vec<bool>,
++    /// When each page was laid, in nanoseconds of the test; 0 while missing.
++    laid: Vec<AtomicU64>,
++    /// When storage was first asked for each page, the same way; 0 if never.
++    asked: Vec<AtomicU64>,
++    incoming: RwLock<Option<Incoming>>,
++    /// Set before the layer is given up, until it surely came back.
++    given_up: AtomicBool,
++    /// Set once storage said that it is whole.
++    whole: AtomicBool,
++    /// Its pages are counted in [`FILLING`] until it is whole.
++    filling: AtomicBool,
++}
++
++/// The pages of the layers being handed in, of every schedule: the module
++/// puts none of them away while storage has the layer open, so the keep
++/// ordered is always more than these, as a host's is more than what it
++/// receives. Below it, storage would find no room, as it does without
++/// machines running on the layer.
++static FILLING: AtomicU64 = AtomicU64::new(0);
++
++impl Arriving {
++    fn settle(&self) {
++        if self.filling.swap(false, Ordering::AcqRel) {
++            FILLING.fetch_sub(
++                self.has.iter().filter(|has| **has).count() as u64,
++                Ordering::AcqRel,
++            );
++        }
++    }
++}
++
++impl Drop for Arriving {
++    fn drop(&mut self) {
++        self.settle();
++    }
++}
++
++fn now() -> u64 {
++    static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
++    STARTED.get_or_init(Instant::now).elapsed().as_nanos() as u64 + 1
++}
++
++impl Arriving {
++    fn is_here(&self, index: u64) -> bool {
++        self.laid[index as usize].load(Ordering::Acquire) != 0
++    }
++
++    fn missing(&self) -> Vec<u64> {
++        (0..self.has.len() as u64)
++            .filter(|&index| self.has[index as usize] && !self.is_here(index))
++            .collect()
++    }
++
++    fn open(&self, storage: &Storage) -> Outcome {
++        let incoming = storage
++            .incoming(&self.name)
++            .map_err(|error| format!("storage opens {}: {error}", self.name))?
++            .map_err(|failure| failure.to_string())?;
++        incoming
++            .expect(&runs_of(&self.has))
++            .map_err(|error| format!("{} is told its pages: {error}", self.name))?;
++        *self
++            .incoming
++            .write()
++            .unwrap_or_else(PoisonError::into_inner) = Some(incoming);
++        Ok(())
++    }
++
++    fn with<T>(&self, work: impl FnOnce(&Incoming) -> T) -> Option<T> {
++        self.incoming
++            .read()
++            .unwrap_or_else(PoisonError::into_inner)
++            .as_ref()
++            .map(work)
++    }
++
++    /// Lays the pages from `first` on, `count` of them, in one write.
++    fn lay(&self, first: u64, count: u64) -> Outcome {
++        let pages: Vec<Page> = (first..first + count).map(|at| held(self.id, at)).collect();
++        self.write(first, &pages)?;
++        for at in first..first + count {
++            let _ = self.laid[at as usize].compare_exchange(
++                0,
++                now(),
++                Ordering::AcqRel,
++                Ordering::Acquire,
++            );
++        }
++        Ok(())
++    }
++
++    fn write(&self, first: u64, pages: &[Page]) -> Outcome {
++        let flat: Vec<u8> = pages.iter().flat_map(|page| bytes(page).to_vec()).collect();
++        let until = Instant::now() + HANGS;
++        loop {
++            let Some(wrote) = self.with(|incoming| incoming.write(first * PAGE, &flat)) else {
++                return Err(format!("{} is not open", self.name));
++            };
++            match wrote {
++                Ok(()) => return Ok(()),
++                // No room within the module's bound: storage tries again.
++                Err(error) if no_room(&error) && Instant::now() < until => {}
++                Err(error) => return Err(format!("{} takes page {first}: {error}", self.name)),
++            }
++        }
++    }
++
++    /// Lays the page at `index` and up to `more` of those after it.
++    fn lay_from(&self, index: u64, more: u64) -> Outcome {
++        let end = (index..self.has.len() as u64)
++            .take(more as usize + 1)
++            .take_while(|&at| self.has[at as usize])
++            .last()
++            .unwrap_or(index);
++        self.lay(index, end - index + 1)
++    }
++}
++
++// ---- A machine, and the plain copy of its memory ----
++
++/// Where a page of a machine comes from, but for its own layer.
++#[derive(Clone)]
++struct Below {
++    page: Arc<Page>,
++    /// The arriving layer that has it, by its place in the schedule's list.
++    awaits: Option<usize>,
++}
++
++#[derive(Clone, Copy, PartialEq)]
++enum Kind {
++    File,
++    Arriving(usize),
++    Plain,
++}
++
++struct Machine {
++    id: u64,
++    region: Region,
++    mapping: Mapping,
++    /// The layers under its own, lowest first.
++    under: Vec<(MemoryLayerName, Kind)>,
++    below: Vec<Below>,
++    own: Vec<Option<Arc<Page>>>,
++    /// The pages written since the module was last asked which were, while
++    /// the machine stood still.
++    written: Vec<bool>,
++    /// Those it told of since then, while the machine ran.
++    told: Vec<bool>,
++}
++
++impl Machine {
++    fn size(&self) -> u64 {
++        self.below.len() as u64
++    }
++
++    fn page(&self, index: u64) -> &Arc<Page> {
++        let at = index as usize;
++        self.own[at].as_ref().unwrap_or(&self.below[at].page)
++    }
++
++    fn awaits(&self, index: u64) -> Option<usize> {
++        match &self.own[index as usize] {
++            Some(_) => None,
++            None => self.below[index as usize].awaits,
++        }
++    }
++
++    fn view(&self) -> Vec<Below> {
++        (0..self.size())
++            .map(|index| Below {
++                page: self.page(index).clone(),
++                awaits: self.awaits(index),
++            })
++            .collect()
++    }
++}
++
++/// What a stretch of a schedule in which the machine is used knows of it.
++struct Stretch<'a> {
++    machine: u64,
++    number: u64,
++    region: &'a Region,
++    address: Address,
++    start: Vec<Below>,
++    /// Which word of a page each of its threads writes.
++    words: [usize; GUESTS],
++    begun: Vec<[AtomicU32; GUESTS]>,
++    done: Vec<[AtomicU32; GUESTS]>,
++    /// The pages that have to be the machine's own afterwards though nothing
++    /// was written into them.
++    taken: Vec<AtomicBool>,
++    arriving: &'a [Arriving],
++    /// Whether a layer may be given up meanwhile, which fails accesses.
++    fails: bool,
++    seen: &'a Seen,
++}
++
++impl Stretch<'_> {
++    fn value(&self, index: u64, guest: usize, count: u32) -> u64 {
++        let of = [self.machine, self.number, index, guest as u64];
++        (hashed(&of) << 16) | u64::from(count)
++    }
++
++    fn counts(of: &[[AtomicU32; GUESTS]], index: u64) -> [u32; GUESTS] {
++        std::array::from_fn(|guest| of[index as usize][guest].load(Ordering::SeqCst))
++    }
++
++    /// Whether `read` may be what page `index` held at a moment between when
++    /// the writes `done` were done and when only those `begun` were begun.
++    fn judge(
++        &self,
++        how: &str,
++        index: u64,
++        read: &Page,
++        done: [u32; GUESTS],
++        begun: [u32; GUESTS],
++    ) -> Outcome {
++        let start = &self.start[index as usize].page;
++        for word in (0..WORDS).filter(|&word| read[word] != start[word]) {
++            let Some(guest) = self.words.iter().position(|&at| at == word) else {
++                return Err(self.wrong(how, index, word, read[word], start));
++            };
++            if !self.may_hold(
++                index,
++                guest,
++                read[word],
++                done[guest],
++                begun[guest],
++                start[word],
++            ) {
++                return Err(self.wrong(how, index, word, read[word], start));
++            }
++        }
++        for (guest, &word) in self.words.iter().enumerate() {
++            if read[word] == start[word]
++                && !self.may_hold(
++                    index,
++                    guest,
++                    read[word],
++                    done[guest],
++                    begun[guest],
++                    start[word],
++                )
++            {
++                return Err(format!(
++                    "{how}: page {index} of machine {} lost write {} of thread {guest}",
++                    self.machine, done[guest]
++                ));
++            }
++        }
++        Ok(())
++    }
++
++    /// A word being written meanwhile may be read half old and half new,
++    /// where the kernel copies it byte by byte.
++    fn may_hold(
++        &self,
++        index: u64,
++        guest: usize,
++        read: u64,
++        done: u32,
++        begun: u32,
++        start: u64,
++    ) -> bool {
++        let could = |count: u32| match count {
++            0 => start,
++            _ => self.value(index, guest, count),
++        };
++        (0..8).all(|byte| {
++            (done..=begun)
++                .any(|count| (could(count) >> (byte * 8)) as u8 == (read >> (byte * 8)) as u8)
++        })
++    }
++
++    fn wrong(&self, how: &str, index: u64, word: usize, read: u64, start: &Page) -> String {
++        let of = self.start[index as usize]
++            .awaits
++            .map(|at| &self.arriving[at]);
++        format!(
++            "{how}: page {index} of machine {} has {read:#x} at word {word}, not {:#x}; {}",
++            self.machine,
++            start[word],
++            match of {
++                Some(layer) => format!(
++                    "it comes from {}, which {}",
++                    layer.name,
++                    if layer.is_here(index) {
++                        "has it by now"
++                    } else {
++                        "still waits for it"
++                    }
++                ),
++                None => "it waits for no layer".into(),
++            }
++        )
++    }
++
++    /// Does one access, watched for hanging and for being late, and again
++    /// for as long as it fails because a layer was given up.
++    fn access(
++        &self,
++        how: &str,
++        first: u64,
++        count: u64,
++        work: impl Fn() -> io::Result<()>,
++    ) -> Outcome {
++        let watch = Watched::begin(|| {
++            format!(
++                "{how} of page {first} and {count} in all of machine {}",
++                self.machine
++            )
++        });
++        let from = now();
++        let waits: Vec<_> = (first..first + count)
++            .filter_map(|index| {
++                let layer = &self.arriving[self.start[index as usize].awaits?];
++                (!layer.is_here(index)).then_some((layer, index))
++            })
++            .collect();
++        if !waits.is_empty() {
++            self.seen.waits.fetch_add(1, Ordering::Relaxed);
++        }
++        loop {
++            match work() {
++                Ok(()) => break,
++                Err(_)
++                    if self.fails
++                        && self
++                            .arriving
++                            .iter()
++                            .any(|layer| layer.given_up.load(Ordering::SeqCst)) =>
++                {
++                    self.seen.failed.fetch_add(1, Ordering::Relaxed);
++                    std::thread::sleep(Duration::from_micros(300));
++                }
++                Err(error) => {
++                    return Err(format!(
++                        "{how}: page {first} ({count} in all) of machine {}: {error}",
++                        self.machine
++                    ));
++                }
++            }
++        }
++        drop(watch);
++        let until = now();
++        // Of a page written to, it may be here through its machine's own.
++        let came = waits
++            .iter()
++            .map(|(layer, index)| layer.laid[*index as usize].load(Ordering::Acquire))
++            .max()
++            .unwrap_or(0);
++        if came != 0 && !self.fails && until.saturating_sub(came.max(from)) > LATE.as_nanos() as u64
++        {
++            self.seen.late.fetch_add(1, Ordering::Relaxed);
++        }
++        for (layer, index) in waits.iter().filter(|_| !self.fails) {
++            let laid = layer.laid[*index as usize].load(Ordering::Acquire);
++            let asked = layer.asked[*index as usize].load(Ordering::Acquire);
++            // Only of a page it waited for: one written meanwhile through its
++            // machine's own layer may come after the access ended.
++            if laid <= until
++                && laid > from + UNASKED.as_nanos() as u64
++                && (asked == 0 || asked > laid)
++            {
++                return Err(format!(
++                    "{how}: page {index} of machine {} came {:.1} s after it was waited for, from {}, which storage was never asked for until then",
++                    self.machine,
++                    (laid - from) as f64 / 1e9,
++                    layer.name
++                ));
++            }
++        }
++        Ok(())
++    }
++
++    fn read(&self, chance: &Chance, index: u64) -> Outcome {
++        // An access that fails must not be one that ends the test process.
++        let how = if self.fails {
++            "read by the kernel"
++        } else {
++            ["read", "read", "read by the kernel"][chance.below(3) as usize]
++        };
++        let mut page = [0; WORDS];
++        let into = std::ptr::from_mut(&mut page) as usize;
++        let done = Self::counts(&self.done, index);
++        self.access(how, index, 1, || match how {
++            "read" => {
++                DOING.set([1, self.machine, index]);
++                self.address.load(index, into as *mut u64);
++                Ok(())
++            }
++            _ => self
++                .address
++                .copied(index, 0, into as *mut u8, PAGE as usize, false),
++        })?;
++        self.judge(how, index, &page, done, Self::counts(&self.begun, index))
++    }
++
++    fn write(&self, chance: &Chance, guest: usize, index: u64) -> Outcome {
++        let count = self.begun[index as usize][guest].load(Ordering::Relaxed) + 1;
++        let value = self.value(index, guest, count);
++        let word = self.words[guest];
++        self.begun[index as usize][guest].store(count, Ordering::SeqCst);
++        if !self.fails && (chance.one_in(2) || without("kernel-writes")) {
++            self.access("write", index, 1, || {
++                DOING.set([2, self.machine, index]);
++                self.address.store(index, word, value);
++                Ok(())
++            })?;
++        } else {
++            let from = std::ptr::from_ref(&value) as usize;
++            self.access("write by the kernel", index, 1, || {
++                self.address
++                    .copied(index, word * 8, from as *mut u8, 8, true)
++            })?;
++        }
++        self.done[index as usize][guest].store(count, Ordering::SeqCst);
++        Ok(())
++    }
++
++    fn control_read(&self, control: &Control, first: u64, count: u64) -> Outcome {
++        let done: Vec<_> = (first..first + count)
++            .map(|at| Self::counts(&self.done, at))
++            .collect();
++        // Not zeros, so that a page neither copied nor named is seen.
++        let into = Mutex::new(vec![[0x5a5a_5a5a_5a5a_5a5a; WORDS]; count as usize]);
++        self.access("control's read", first, count, || {
++            let mut into = into.lock().unwrap_or_else(PoisonError::into_inner);
++            control_reads(control, &self.region.name, first, &mut into)
++        })?;
++        for ((index, page), done) in (first..)
++            .zip(into.into_inner().unwrap_or_else(PoisonError::into_inner))
++            .zip(done)
++        {
++            self.judge(
++                "control's read",
++                index,
++                &page,
++                done,
++                Self::counts(&self.begun, index),
++            )?;
++        }
++        Ok(())
++    }
++
++    /// What one thread of the machine does.
++    fn guest(&self, control: &Control, seed: u64, guest: usize, hot: &[u64]) -> Outcome {
++        let chance = Chance::of(&[seed, 3, self.machine, self.number, guest as u64]);
++        let pages = self.start.len() as u64;
++        for _ in 0..chance.between(12, 48) {
++            let index = match chance.one_in(3) {
++                true => chance.below(pages),
++                false => hot[chance.below(hot.len() as u64) as usize],
++            };
++            let near = chance.between(1, 24).min(pages - index);
++            let mut what = chance.below(16);
++            if (what == 11 && without("control-reads")) || (what >= 12 && without("advice")) {
++                what = 0;
++            }
++            match what {
++                0..6 => self.read(&chance, index)?,
++                6..11 => self.write(&chance, guest, index)?,
++                11 => self.control_read(control, index, near)?,
++                12 => self.access("populate", index, near, || {
++                    self.address.advise(index, near, libc::MADV_POPULATE_READ)
++                })?,
++                13 => {
++                    // Taken first: the pages may become its own even if it fails.
++                    self.access("populate for writing", index, 1, || {
++                        self.address.advise(index, 1, libc::MADV_POPULATE_WRITE)
++                    })?;
++                    self.taken[index as usize].store(true, Ordering::Release);
++                }
++                // Forgets the mapping alone: the next access faults again.
++                _ => self
++                    .address
++                    .advise(index, near, libc::MADV_DONTNEED)
++                    .map_err(|error| format!("unmaps: {error}"))?,
++            }
++            chance.dawdle();
++        }
++        Ok(())
++    }
++}
++
++impl Address {
++    fn at(&self, index: u64, offset: usize) -> *mut u8 {
++        // SAFETY: callers pass a page of the mapping and an offset inside it.
++        unsafe { self.0.add((index * PAGE) as usize + offset) }
++    }
++
++    fn load(&self, index: u64, into: *mut u64) {
++        let from = self.at(index, 0).cast::<u64>();
++        for word in 0..WORDS {
++            // SAFETY: a word of a live mapping's page, and one of the caller's page.
++            unsafe { into.add(word).write(from.add(word).read_volatile()) };
++        }
++    }
++
++    fn store(&self, index: u64, word: usize, value: u64) {
++        // SAFETY: a word of a live, writable mapping's page.
++        unsafe { self.at(index, word * 8).cast::<u64>().write_volatile(value) };
++    }
++
++    /// Has the kernel copy to or from the mapping, as it does for another
++    /// process: an access that fails is an error here and no signal.
++    fn copied(
++        &self,
++        index: u64,
++        offset: usize,
++        own: *mut u8,
++        size: usize,
++        to: bool,
++    ) -> io::Result<()> {
++        let [own, other] = [own, self.at(index, offset)].map(|base| libc::iovec {
++            iov_base: base.cast(),
++            iov_len: size,
++        });
++        // SAFETY: both ranges are the caller's and the live mapping's, and outlive the call.
++        let done = unsafe {
++            let pid = libc::getpid();
++            match to {
++                true => libc::process_vm_writev(pid, &raw const own, 1, &raw const other, 1, 0),
++                false => libc::process_vm_readv(pid, &raw const own, 1, &raw const other, 1, 0),
++            }
++        };
++        match done {
++            _ if done == size as isize => Ok(()),
++            -1 => Err(io::Error::last_os_error()),
++            _ => Err(io::Error::other(format!("{done} bytes of {size}"))),
++        }
++    }
++
++    fn advise(&self, index: u64, pages: u64, advice: libc::c_int) -> io::Result<()> {
++        // SAFETY: pages of the live mapping, whose content no advice given here changes.
++        match unsafe { libc::madvise(self.at(index, 0).cast(), (pages * PAGE) as usize, advice) } {
++            0 => Ok(()),
++            _ => Err(io::Error::last_os_error()),
++        }
++    }
++}
++
++// ---- What must not hang ----
++
++static WATCH: Mutex<Vec<(Instant, u64, String)>> = Mutex::new(Vec::new());
++static WATCHES: AtomicU64 = AtomicU64::new(0);
++
++/// An access on its way: one that does not end ends the test process, with
++/// what it was, since nothing else can.
++struct Watched(u64);
++
++thread_local! {
++    static SEED: Cell<u64> = const { Cell::new(0) };
++    /// The load or store a thread does: what, of which machine, and where.
++    static DOING: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
++}
++
++impl Watched {
++    fn begin(what: impl FnOnce() -> String) -> Self {
++        let id = WATCHES.fetch_add(1, Ordering::Relaxed);
++        let what = format!("seed {}: {}", SEED.get(), what());
++        WATCH
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .push((Instant::now(), id, what));
++        Self(id)
++    }
++
++    fn look() {
++        let watch = WATCH.lock().unwrap_or_else(PoisonError::into_inner);
++        let hanging: Vec<_> = watch
++            .iter()
++            .filter(|(since, ..)| since.elapsed() > HANGS)
++            .collect();
++        if hanging.is_empty() {
++            return;
++        }
++        for (since, _, what) in hanging {
++            eprintln!(
++                "virtax-try: schedules: {what} hangs for {} s",
++                since.elapsed().as_secs()
++            );
++        }
++        if let Ok(held) = Control::open().and_then(|control| control.held()) {
++            eprintln!(
++                "virtax-try: schedules: the module holds {} pages in memory and {} put away, with room for {}; storage found no room {} times",
++                held.in_memory.0 / PAGE,
++                held.put_away.0 / PAGE,
++                held.room.0 / PAGE,
++                NO_ROOM.load(Ordering::Relaxed)
++            );
++        }
++        // Where each thread of the test is, in the kernel.
++        for task in std::fs::read_dir("/proc/self/task")
++            .into_iter()
++            .flatten()
++            .flatten()
++        {
++            let read =
++                |what: &str| std::fs::read_to_string(task.path().join(what)).unwrap_or_default();
++            let state = read("stat")
++                .split_whitespace()
++                .nth(2)
++                .unwrap_or("?")
++                .to_owned();
++            eprintln!(
++                "virtax-try: schedules: thread {} {} {state} in {}:\n{}",
++                task.file_name().to_string_lossy(),
++                read("comm").trim(),
++                read("wchan"),
++                read("stack")
++            );
++        }
++        eprintln!("virtax-try: schedules: FAILED");
++        std::process::exit(1);
++    }
++}
++
++impl Drop for Watched {
++    fn drop(&mut self) {
++        WATCH
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .retain(|(_, id, _)| *id != self.0);
++    }
++}
++
++/// A load or store whose fault fails raises SIGBUS, which nothing returns
++/// from: says which seeds ran, and ends the process.
++extern "C" fn fault_failed(_: libc::c_int) {
++    let say = |text: &[u8]| {
++        // SAFETY: write takes any bytes, and may be called in a signal handler.
++        unsafe { libc::write(2, text.as_ptr().cast(), text.len()) };
++    };
++    let number = |mut left: u64| {
++        let (mut digits, mut at) = ([b' '; 21], 21);
++        loop {
++            at -= 1;
++            digits[at] = b'0' + (left % 10) as u8;
++            left /= 10;
++            if left == 0 {
++                break;
++            }
++        }
++        say(&digits[at - 1..]);
++    };
++    let [what, machine, index] = DOING.get();
++    say(b"\nvirtax-try: schedules: seed");
++    number(SEED.get());
++    say(match what {
++        1 => b": a read failed (SIGBUS), of machine",
++        2 => b": a write failed (SIGBUS), of machine",
++        3 => b": standing still, a read failed (SIGBUS), of machine",
++        _ => b": a visitor's read failed (SIGBUS), of machine",
++    });
++    number(machine);
++    say(b", page");
++    number(index);
++    say(b"\nvirtax-try: schedules: FAILED\n");
++    // SAFETY: ends the process, and may be called in a signal handler.
++    unsafe { libc::_exit(1) };
++}
++
++// ---- A schedule ----
++
++#[derive(Default)]
++struct Seen {
++    accesses: AtomicU64,
++    waits: AtomicU64,
++    late: AtomicU64,
++    failed: AtomicU64,
++    freezes: AtomicU64,
++    merges: AtomicU64,
++    forks: AtomicU64,
++    given_up: AtomicU64,
++}
++
++struct Schedule<'a> {
++    seed: u64,
++    chance: Chance,
++    control: &'a Control,
++    storage: &'a Storage,
++    arriving: Vec<Arriving>,
++    stack: Vec<(MemoryLayerName, Kind)>,
++    first: Vec<Below>,
++    machines: Vec<Machine>,
++    made: u64,
++    /// Every layer there is to forget at the end.
++    names: Mutex<Vec<MemoryLayerName>>,
++    files: Files,
++    stretches: u64,
++    seen: &'a Seen,
++}
++
++fn told<T, F: std::fmt::Display>(what: &str, answer: io::Result<Result<T, F>>) -> Outcome<T> {
++    match answer {
++        Ok(Ok(answer)) => Ok(answer),
++        Ok(Err(failure)) => Err(format!("{what}: {failure}")),
++        Err(error) => Err(format!("{what}: {error}")),
++    }
++}
++
++impl<'a> Schedule<'a> {
++    fn new(seed: u64, control: &'a Control, storage: &'a Storage, seen: &'a Seen) -> Outcome<Self> {
++        let chance = Chance::of(&[seed, 1]);
++        let pages = chance.between(32, 176);
++        let nothing = Arc::new([0; WORDS]);
++        let mut schedule = Self {
++            seed,
++            control,
++            storage,
++            arriving: Vec::new(),
++            stack: Vec::new(),
++            first: vec![
++                Below {
++                    page: nothing,
++                    awaits: None
++                };
++                pages as usize
++            ],
++            machines: Vec::new(),
++            made: 0,
++            names: Mutex::new(Vec::new()),
++            files: Files::default(),
++            stretches: 0,
++            seen,
++            chance,
++        };
++        let layers = schedule.chance.between(1, 4);
++        // At least one of them arrives, unless none may: to tell whether
++        // what goes wrong is of virtax's own module, without our patches' part.
++        let none = std::env::var("VIRTAX_TRY_ARRIVING").is_ok_and(|arriving| arriving == "0");
++        let sure = schedule.chance.below(layers);
++        for at in 0..layers {
++            let kind = match schedule.chance.below(4) {
++                _ if none => 2 + schedule.chance.below(2),
++                _ if at == sure => 0,
++                kind => kind,
++            };
++            schedule.add_layer(at, kind, pages)?;
++        }
++        if std::env::var_os("VIRTAX_TRY_TELL").is_some_and(|tell| !tell.is_empty()) {
++            let kinds: Vec<_> = schedule
++                .stack
++                .iter()
++                .map(|(name, kind)| match kind {
++                    Kind::File => format!("{name} (a file)"),
++                    Kind::Arriving(_) => format!("{name} (arriving)"),
++                    Kind::Plain => format!("{name} (whole)"),
++                })
++                .collect();
++            eprintln!(
++                "virtax-try: schedules: seed {seed}: {pages} pages over {}",
++                kinds.join(", ")
++            );
++        }
++        for _ in 0..schedule.chance.between(1, 2) {
++            let (under, below) = (schedule.stack.clone(), schedule.first.clone());
++            schedule.add_machine(under, below)?;
++        }
++        Ok(schedule)
++    }
++
++    fn name(&self, what: &str) -> MemoryLayerName {
++        let name = layer(&format!("{what}-{}-{}", self.seed, unique()));
++        self.forget_later(&name);
++        name
++    }
++
++    fn forget_later(&self, name: &MemoryLayerName) {
++        self.names
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .push(name.clone());
++    }
++
++    fn add_layer(&mut self, at: u64, kind: u64, pages: u64) -> Outcome {
++        // Some are smaller than the machine, and some larger.
++        let size = match self.chance.below(4) {
++            0 => self.chance.between(pages / 2, pages),
++            1 => pages + self.chance.below(16),
++            _ => pages,
++        };
++        let id = hashed(&[self.seed, 2, at]);
++        let mut has = scattered(&self.chance, size);
++        let (name, kind) = match kind {
++            0 | 1 => {
++                if !has.contains(&true) {
++                    has[self.chance.below(size) as usize] = true;
++                }
++                FILLING.fetch_add(
++                    has.iter().filter(|has| **has).count() as u64,
++                    Ordering::AcqRel,
++                );
++                let name = self.name("arriving");
++                told(
++                    "a layer to receive",
++                    self.control.receive(&name, Bytes(size * PAGE)),
++                )?;
++                let layer = Arriving {
++                    name: name.clone(),
++                    id,
++                    laid: has.iter().map(|_| AtomicU64::new(0)).collect(),
++                    asked: has.iter().map(|_| AtomicU64::new(0)).collect(),
++                    has: has.clone(),
++                    incoming: RwLock::new(None),
++                    given_up: AtomicBool::new(false),
++                    whole: AtomicBool::new(false),
++                    filling: AtomicBool::new(true),
++                };
++                layer.open(self.storage)?;
++                self.arriving.push(layer);
++                (name, Kind::Arriving(self.arriving.len() - 1))
++            }
++            2 => {
++                let filling = has.iter().filter(|has| **has).count() as u64;
++                FILLING.fetch_add(filling, Ordering::AcqRel);
++                let name = self.name("whole");
++                told(
++                    "a layer to receive",
++                    self.control.receive(&name, Bytes(size * PAGE)),
++                )?;
++                let incoming = told("storage opens it", self.storage.incoming(&name))?;
++                for index in (0..size).filter(|&index| has[index as usize]) {
++                    let until = Instant::now() + HANGS;
++                    while let Err(error) = incoming.write(index * PAGE, bytes(&held(id, index))) {
++                        if !no_room(&error) || Instant::now() > until {
++                            return Err(format!("a layer takes page {index}: {error}"));
++                        }
++                    }
++                }
++                incoming
++                    .finish()
++                    .map_err(|error| format!("a layer ends: {error}"))?;
++                FILLING.fetch_sub(filling, Ordering::AcqRel);
++                (name, Kind::Plain)
++            }
++            _ => {
++                let name = self.name("file");
++                let path = try_directory().join(format!(
++                    "virtax-schedule-{}-{at}-{}",
++                    self.seed,
++                    unique()
++                ));
++                let written = std::fs::File::create(&path).and_then(|file| {
++                    file.set_len(size * PAGE)?;
++                    // What is not written is a hole, a page the layer has not.
++                    (0..size)
++                        .filter(|&index| has[index as usize])
++                        .try_for_each(|index| {
++                            file.write_all_at(bytes(&held(id, index)), index * PAGE)
++                        })
++                });
++                self.files
++                    .0
++                    .lock()
++                    .unwrap_or_else(PoisonError::into_inner)
++                    .push(path.clone());
++                written.map_err(|error| format!("a layer's file: {error}"))?;
++                self.control
++                    .import(&name, &HostFile::from(path))
++                    .map_err(|error| format!("a layer's file: {error}"))?
++                    .map_err(|failure| failure.to_string())?;
++                (name, Kind::File)
++            }
++        };
++        self.stack.push((name, kind));
++        for (index, below) in (0..).zip(&mut self.first).take(size as usize) {
++            if has[index as usize] {
++                *below = Below {
++                    page: Arc::new(held(id, index)),
++                    awaits: match kind {
++                        Kind::Arriving(at) => Some(at),
++                        _ => None,
++                    },
++                };
++            }
++        }
++        Ok(())
++    }
++
++    fn add_machine(&mut self, under: Vec<(MemoryLayerName, Kind)>, below: Vec<Below>) -> Outcome {
++        self.made += 1;
++        let names: Vec<_> = under.iter().map(|(name, _)| name.clone()).collect();
++        let size = below.len();
++        let (region, mapping) = mapped(
++            self.control,
++            size as u64,
++            &names,
++            &format!("machine-{}-{}-{}", self.seed, self.made, unique()),
++        );
++        self.machines.push(Machine {
++            id: self.made,
++            region,
++            mapping,
++            under,
++            own: vec![None; size],
++            written: vec![false; size],
++            told: vec![false; size],
++            below,
++        });
++        Ok(())
++    }
++
++    /// Whether an access to the page would wait.
++    fn is_missing(&self, machine: &Machine, index: u64) -> bool {
++        machine
++            .awaits(index)
++            .is_some_and(|layer| !self.arriving[layer].is_here(index))
++    }
++
++    /// The machines run while pages come and layers change under them.
++    fn stretch(&mut self) -> Outcome {
++        self.stretches += 1;
++        let number = self.stretches;
++        let chance = Chance::of(&[self.seed, 4, number]);
++        let fails = chance.one_in(5)
++            && self
++                .arriving
++                .iter()
++                .any(|layer| !layer.missing().is_empty());
++        tell(|| {
++            format!(
++                "seed {}: stretch {number}{}",
++                self.seed,
++                if fails { ", which may fail" } else { "" }
++            )
++        });
++        // Pages many threads go for at once.
++        let hot: Vec<u64> = (0..chance.between(2, 10))
++            .map(|_| chance.below(self.first.len() as u64))
++            .collect();
++        let stretches: Vec<Stretch<'_>> = self
++            .machines
++            .iter()
++            .map(|machine| {
++                let first = chance.below(WORDS as u64) as usize;
++                Stretch {
++                    machine: machine.id,
++                    number: hashed(&[self.seed, number]),
++                    region: &machine.region,
++                    address: machine.mapping.address(),
++                    start: machine.view(),
++                    words: std::array::from_fn(|guest| (first + guest * 171) % WORDS),
++                    begun: machine.own.iter().map(|_| Default::default()).collect(),
++                    done: machine.own.iter().map(|_| Default::default()).collect(),
++                    taken: machine.own.iter().map(|_| AtomicBool::new(false)).collect(),
++                    arriving: &self.arriving,
++                    fails,
++                    seen: self.seen,
++                }
++            })
++            .collect();
++        let left = AtomicUsize::new(stretches.len() * GUESTS);
++        let failure: Mutex<Option<String>> = Mutex::new(None);
++        let seed = self.seed;
++        let ends = |outcome: Outcome| {
++            if let Err(why) = outcome {
++                // Said at once: the threads that wait for this one may hang.
++                eprintln!("virtax-try: schedules: seed {seed}: {why}");
++                failure
++                    .lock()
++                    .unwrap_or_else(PoisonError::into_inner)
++                    .get_or_insert(why);
++            }
++        };
++        let live = Live {
++            schedule: self,
++            number,
++            left: &left,
++            fails,
++        };
++        let mut froze = Vec::new();
++        let mut blurred = Vec::new();
++        std::thread::scope(|scope| {
++            for stretch in &stretches {
++                for guest in 0..GUESTS {
++                    let (hot, left, ends) = (&hot, &left, &ends);
++                    let (seed, control) = (self.seed, self.control);
++                    scope.spawn(move || {
++                        SEED.set(seed);
++                        ends(stretch.guest(control, seed, guest, hot));
++                        left.fetch_sub(1, Ordering::SeqCst);
++                    });
++                }
++            }
++            for at in 0..self.arriving.len() {
++                // Two hand it in at once, unless it is handed in anew.
++                let anew = fails || chance.one_in(3);
++                for bringer in 0..if anew { 1 } else { 2 } {
++                    let (live, ends) = (&live, &ends);
++                    scope.spawn(move || {
++                        SEED.set(live.schedule.seed);
++                        ends(live.bring(at, bringer, anew));
++                    });
++                }
++            }
++            if chance.one_in(3) && !without("visitor") {
++                let (live, ends) = (&live, &ends);
++                scope.spawn(move || {
++                    SEED.set(live.schedule.seed);
++                    ends(live.visit());
++                });
++            }
++            let changers: Vec<_> = (0..self.machines.len())
++                .map(|at| {
++                    let live = &live;
++                    scope.spawn(move || {
++                        SEED.set(live.schedule.seed);
++                        live.change(at)
++                    })
++                })
++                .collect();
++            for changer in changers {
++                match changer.join() {
++                    Ok(Ok(changed)) => froze.push(changed),
++                    Ok(Err(why)) => ends(Err(why)),
++                    Err(_) => ends(Err("a thread that changes a machine panicked".into())),
++                }
++            }
++        });
++        if let Some(why) = failure.into_inner().unwrap_or_else(PoisonError::into_inner) {
++            return Err(why);
++        }
++        let ended: Vec<_> = stretches
++            .iter()
++            .map(|stretch| {
++                (0..stretch.start.len() as u64)
++                    .map(|index| {
++                        let counts = Stretch::counts(&stretch.done, index);
++                        self.seen
++                            .accesses
++                            .fetch_add(u64::from(counts.iter().sum::<u32>()), Ordering::Relaxed);
++                        if counts == [0; GUESTS] {
++                            return stretch.taken[index as usize]
++                                .load(Ordering::Acquire)
++                                .then(|| (stretch.start[index as usize].page.clone(), false));
++                        }
++                        let mut page = *stretch.start[index as usize].page;
++                        for (guest, &count) in
++                            counts.iter().enumerate().filter(|(_, count)| **count != 0)
++                        {
++                            page[stretch.words[guest]] = stretch.value(index, guest, count);
++                        }
++                        Some((Arc::new(page), true))
++                    })
++                    .collect::<Vec<_>>()
++            })
++            .collect();
++        drop(stretches);
++        for ((machine, ended), changed) in self.machines.iter_mut().zip(ended).zip(froze) {
++            for (index, (page, wrote)) in ended
++                .into_iter()
++                .enumerate()
++                .filter_map(|(at, page)| Some((at, page?)))
++            {
++                machine.own[index] = Some(page);
++                machine.written[index] |= wrote;
++            }
++            for run in changed.told {
++                for index in run.from.0 / PAGE..(run.from.0 + run.size.0) / PAGE {
++                    machine.told[index as usize] = true;
++                }
++            }
++            machine.under = changed.under;
++            if let Some(region) = changed.region {
++                machine.region = region;
++                blurred.push(machine.id);
++            }
++        }
++        // Which write went into which of the layers frozen meanwhile is not
++        // known: frozen once more, all of them lie below, and it is.
++        for at in 0..self.machines.len() {
++            if blurred.contains(&self.machines[at].id) {
++                self.freeze(at)?;
++            }
++        }
++        self.come_back()
++    }
++
++    /// Every layer given up gets a page it missed, and is waited for again.
++    fn come_back(&self) -> Outcome {
++        for layer in self
++            .arriving
++            .iter()
++            .filter(|layer| layer.given_up.load(Ordering::SeqCst))
++        {
++            match layer.missing().first() {
++                Some(&index) => layer.lay(index, 1)?,
++                None => self.finish(layer)?,
++            }
++            layer.given_up.store(false, Ordering::SeqCst);
++        }
++        Ok(())
++    }
++
++    /// Storage says that the layer is whole, which is refused while it is not.
++    fn finish(&self, layer: &Arriving) -> Outcome {
++        if layer.whole.load(Ordering::Acquire) {
++            return Ok(());
++        }
++        let missing = layer.missing().len();
++        let answer = layer.with(Incoming::complete).unwrap_or(Ok(()));
++        match (missing, answer) {
++            (0, Ok(())) => {
++                layer.whole.store(true, Ordering::Release);
++                layer.settle();
++                *layer
++                    .incoming
++                    .write()
++                    .unwrap_or_else(PoisonError::into_inner) = None;
++                Ok(())
++            }
++            (0, Err(error)) => Err(format!(
++                "{} has every page and is not whole: {error}",
++                layer.name
++            )),
++            (_, Err(_)) => Ok(()),
++            (missing, Ok(())) => Err(format!(
++                "{} is whole, with {missing} pages missing",
++                layer.name
++            )),
++        }
++    }
++
++    fn freeze(&mut self, at: usize) -> Outcome {
++        let machine = &self.machines[at];
++        let view = machine.view();
++        let (region, name) = self.frozen(&machine.region.name)?;
++        let machine = &mut self.machines[at];
++        machine.region = region;
++        machine.under.push((name, Kind::Plain));
++        machine.below = view;
++        machine.own.fill(None);
++        Ok(())
++    }
++
++    /// Freezes a region: how it is then, and the name of the layer frozen.
++    fn frozen(&self, region: &RegionName) -> Outcome<(Region, MemoryLayerName)> {
++        let region = told("a freeze", self.control.freeze(region, &own()))?;
++        let frozen = frozen_layer(&region);
++        self.forget_later(&frozen);
++        self.seen.freezes.fetch_add(1, Ordering::Relaxed);
++        Ok((region, frozen))
++    }
++
++    /// Merges some of the layers of `under` that lie one on the other. Those
++    /// of a file or not whole are refused, and nothing changes.
++    fn merge(
++        &self,
++        chance: &Chance,
++        region: &RegionName,
++        under: &mut Vec<(MemoryLayerName, Kind)>,
++    ) -> Outcome {
++        let first = chance.below(under.len() as u64) as usize;
++        let count = chance.between(1, (under.len() - first) as u64) as usize;
++        let merged = first..first + count;
++        let names: Vec<_> = under[merged.clone()]
++            .iter()
++            .map(|(name, _)| name.clone())
++            .collect();
++        let can = under[merged.clone()].iter().all(|(_, kind)| match kind {
++            Kind::File => false,
++            Kind::Arriving(layer) => self.arriving[*layer].whole.load(Ordering::Acquire),
++            Kind::Plain => true,
++        });
++        let name = layer(&format!("merged-{}-{}", self.seed, unique()));
++        match (can, self.control.merge(region, &names, &name)) {
++            (true, Ok(Ok(_))) => {
++                self.forget_later(&name);
++                under.splice(merged, [(name, Kind::Plain)]);
++                self.seen.merges.fetch_add(1, Ordering::Relaxed);
++                Ok(())
++            }
++            (false, Err(error)) if error.raw_os_error() == Some(libc::EINVAL) => Ok(()),
++            (_, answer) => Err(format!(
++                "a merge of {count} layers that can{} be: {answer:?}",
++                if can { "" } else { "not" }
++            )),
++        }
++    }
++
++    /// Reads all of the machine that no layer still misses, with nobody
++    /// bringing anything: none of it waits, and all of it is right.
++    fn look_over(&self, machine: &Machine) -> Outcome {
++        let chance = Chance::of(&[self.seed, 5, self.stretches, machine.id]);
++        let address = machine.mapping.address();
++        let mut index = 0;
++        while index < machine.size() {
++            if self.is_missing(machine, index) {
++                index += 1;
++                continue;
++            }
++            let how = ["read", "read by the kernel", "control's read"][chance.below(3) as usize];
++            let _watch = Watched::begin(|| {
++                format!(
++                    "{how} of page {index} of machine {}, which is here,",
++                    machine.id
++                )
++            });
++            let count = match how {
++                "control's read" => (index..machine.size())
++                    .take(chance.between(1, 80) as usize)
++                    .take_while(|&at| !self.is_missing(machine, at))
++                    .count() as u64,
++                _ => 1,
++            };
++            let mut into = vec![[0x5a5a_5a5a_5a5a_5a5a; WORDS]; count as usize];
++            match how {
++                "read" => {
++                    DOING.set([3, machine.id, index]);
++                    address.load(index, into.as_mut_ptr().cast());
++                }
++                "read by the kernel" => address
++                    .copied(index, 0, into.as_mut_ptr().cast(), PAGE as usize, false)
++                    .map_err(|error| {
++                        format!("{how}: page {index} of machine {}: {error}", machine.id)
++                    })?,
++                _ => control_reads(self.control, &machine.region.name, index, &mut into).map_err(
++                    |error| {
++                        format!(
++                            "{how}: pages from {index} of machine {}: {error}",
++                            machine.id
++                        )
++                    },
++                )?,
++            }
++            for (at, page) in (index..).zip(&into) {
++                let right = machine.page(at);
++                if let Some(word) = (0..WORDS).find(|&word| page[word] != right[word]) {
++                    let wrong = (0..WORDS).filter(|&word| page[word] != right[word]).count();
++                    let below = &machine.below[at as usize].page;
++                    return Err(format!(
++                        "standing still, {how}: page {at} of machine {} has {:#x} at word {word}, not {:#x}, {}; {wrong} words are wrong, the page is {}; read again, {}",
++                        machine.id,
++                        page[word],
++                        right[word],
++                        match (&machine.own[at as usize], machine.below[at as usize].awaits) {
++                            (Some(_), _) => "its own",
++                            (None, Some(_)) => "from a layer that arrives",
++                            (None, None) => "from below",
++                        },
++                        if page == below.as_ref() {
++                            "what lies below"
++                        } else if page.iter().all(|word| *word == 0) {
++                            "zeros"
++                        } else {
++                            "neither zeros nor what lies below"
++                        },
++                        self.again(machine, at, right),
++                    ));
++                }
++            }
++            index += count;
++        }
++        Ok(())
++    }
++
++    /// What each way of reading says of a page found wrong.
++    fn again(&self, machine: &Machine, index: u64, right: &Page) -> String {
++        let address = machine.mapping.address();
++        let mut said = Vec::new();
++        for how in ["by the kernel", "by the control", "through the mapping"] {
++            let mut page = [0x5a5a_5a5a_5a5a_5a5a; WORDS];
++            let read = match how {
++                "by the kernel" => {
++                    address.copied(index, 0, page.as_mut_ptr().cast(), PAGE as usize, false)
++                }
++                "by the control" => control_reads(
++                    self.control,
++                    &machine.region.name,
++                    index,
++                    std::slice::from_mut(&mut page),
++                ),
++                _ => {
++                    DOING.set([3, machine.id, index]);
++                    address.load(index, page.as_mut_ptr());
++                    Ok(())
++                }
++            };
++            said.push(match read {
++                Ok(()) if page == *right => format!("{how} right"),
++                Ok(()) => format!("{how} wrong"),
++                Err(error) => format!("{how} {error}"),
++            });
++        }
++        said.join(", ")
++    }
++
++    /// Changes something while no machine runs.
++    fn change(&mut self) -> Outcome {
++        let at = self.chance.below(self.machines.len() as u64) as usize;
++        let many = self.machines.len();
++        let which = self.chance.below(7);
++        tell(|| {
++            format!(
++                "seed {}: change {which} of machine {}, of {many}",
++                self.seed, self.machines[at].id
++            )
++        });
++        match which {
++            0 => self.freeze(at),
++            // Another machine from there, as a fork makes one.
++            1 if many < 4 => {
++                self.freeze(at)?;
++                self.seen.forks.fetch_add(1, Ordering::Relaxed);
++                let (under, below) = (
++                    self.machines[at].under.clone(),
++                    self.machines[at].below.clone(),
++                );
++                self.add_machine(under, below)
++            }
++            2 if many > 1 => {
++                let machine = self.machines.remove(at);
++                removed(self.control, vec![(machine.region, machine.mapping)]);
++                Ok(())
++            }
++            3 if without("release") => Ok(()),
++            3 => {
++                let machine = &mut self.machines[at];
++                let first = self.chance.below(machine.size());
++                let count = self.chance.between(1, machine.size() - first);
++                tell(|| {
++                    format!(
++                        "seed {}: pages {first} to {} given back",
++                        self.seed,
++                        first + count - 1
++                    )
++                });
++                let released = machine
++                    .mapping
++                    .memory
++                    .release(first, count)
++                    .map_err(|error| format!("gives back: {error}"))?;
++                let mut right = 0;
++                for index in first as usize..(first + count) as usize {
++                    if machine.own[index].take().is_some() {
++                        machine.written[index] = true;
++                        right += 1;
++                    }
++                }
++                if released != right {
++                    return Err(format!(
++                        "machine {} gave back {released} pages of {count} from {first}, not {right}",
++                        machine.id
++                    ));
++                }
++                Ok(())
++            }
++            4 => {
++                let machine = &self.machines[at];
++                let (name, mut under) = (machine.region.name.clone(), machine.under.clone());
++                self.merge(&self.chance, &name, &mut under)?;
++                self.machines[at].under = under;
++                Ok(())
++            }
++            5 if !self.arriving.is_empty() => {
++                let layer = &self.arriving[self.chance.below(self.arriving.len() as u64) as usize];
++                self.finish(layer)
++            }
++            _ => {
++                let machine = &mut self.machines[at];
++                let size = Bytes(machine.size() * PAGE);
++                for run in told(
++                    "the pages written",
++                    self.control.written(&machine.region.name, size),
++                )? {
++                    for index in run.from.0 / PAGE..(run.from.0 + run.size.0) / PAGE {
++                        machine.told[index as usize] = true;
++                    }
++                }
++                if let Some(index) =
++                    (0..machine.written.len()).find(|&at| machine.written[at] && !machine.told[at])
++                {
++                    return Err(format!(
++                        "page {index} of machine {} was written, and nobody was told",
++                        machine.id
++                    ));
++                }
++                machine.written.fill(false);
++                machine.told.fill(false);
++                Ok(())
++            }
++        }
++    }
++
++    /// Everything arrives, and all there is is looked at once more.
++    fn end(&mut self) -> Outcome {
++        for layer in &self.arriving {
++            // Refused, unless nothing is missing.
++            self.finish(layer)?;
++            while let Some(&index) = layer.missing().first() {
++                layer.lay_from(index, self.chance.below(64))?;
++            }
++            self.finish(layer)?;
++            let held_there: Vec<_> = read_out(self.storage, &layer.name);
++            let right = (0..layer.has.len() as u64).filter(|&index| layer.has[index as usize]);
++            if !held_there.iter().map(|(index, _)| *index).eq(right) {
++                return Err(format!(
++                    "{} has other pages than it was told of",
++                    layer.name
++                ));
++            }
++            if let Some((index, _)) = held_there
++                .iter()
++                .find(|(index, page)| page != bytes(&held(layer.id, *index)))
++            {
++                return Err(format!(
++                    "page {index} of {} is not what was handed in",
++                    layer.name
++                ));
++            }
++        }
++        for machine in &self.machines {
++            self.look_over(machine)?;
++            if !is_whole(machine.mapping.memory.file()).map_err(|error| error.to_string())? {
++                return Err(format!("machine {} is not whole at the end", machine.id));
++            }
++        }
++        Ok(())
++    }
++
++    fn clear(self) -> Outcome {
++        removed(
++            self.control,
++            self.machines
++                .into_iter()
++                .map(|machine| (machine.region, machine.mapping))
++                .collect(),
++        );
++        drop(self.arriving);
++        for name in self
++            .names
++            .into_inner()
++            .unwrap_or_else(PoisonError::into_inner)
++        {
++            told("a layer is forgotten", self.control.forget(&name))?;
++        }
++        Ok(())
++    }
++
++    fn run(&mut self) -> Outcome {
++        for _ in 0..self.chance.between(2, 4) {
++            self.stretch()?;
++            for _ in 0..self.chance.between(0, 3) {
++                self.change()?;
++            }
++            for machine in &self.machines {
++                self.look_over(machine)?;
++            }
++        }
++        self.end()
++    }
++}
++
++/// The files of a schedule's layers, removed when it ends, however it does.
++#[derive(Default)]
++struct Files(Mutex<Vec<std::path::PathBuf>>);
++
++impl Drop for Files {
++    fn drop(&mut self) {
++        for file in self
++            .0
++            .get_mut()
++            .unwrap_or_else(PoisonError::into_inner)
++            .iter()
++        {
++            let _ = std::fs::remove_file(file);
++        }
++    }
++}
++
++// SAFETY: the threads that share a mapping touch only its live pages, as Address's do.
++unsafe impl Sync for Mapping {}
++
++/// A write to storage that found no room within the module's bound.
++fn no_room(error: &io::Error) -> bool {
++    let none = matches!(error.raw_os_error(), Some(libc::EFBIG | libc::ENOSPC));
++    if none {
++        NO_ROOM.fetch_add(1, Ordering::Relaxed);
++    }
++    none
++}
++
++static NO_ROOM: AtomicU64 = AtomicU64::new(0);
++
++/// Whether VIRTAX_TRY_WITHOUT, a list split by commas, leaves out a part of
++/// the schedules: to find which of them a failure needs.
++fn without(part: &str) -> bool {
++    std::env::var("VIRTAX_TRY_WITHOUT").is_ok_and(|parts| parts.split(',').any(|one| one == part))
++}
++
++/// Says what a schedule does, with VIRTAX_TRY_TELL.
++fn tell(what: impl FnOnce() -> String) {
++    if std::env::var_os("VIRTAX_TRY_TELL").is_some_and(|tell| !tell.is_empty()) {
++        eprintln!("virtax-try: schedules: {}", what());
++    }
++}
++
++fn unique() -> u64 {
++    static MADE: AtomicU64 = AtomicU64::new(0);
++    MADE.fetch_add(1, Ordering::Relaxed)
++}
++
++// ---- What goes on while the machines run ----
++
++struct Live<'a, 'b> {
++    schedule: &'a Schedule<'b>,
++    number: u64,
++    /// The machines' threads that still run.
++    left: &'a AtomicUsize,
++    fails: bool,
++}
++
++/// What became of a machine's layers while it ran.
++struct Changed {
++    under: Vec<(MemoryLayerName, Kind)>,
++    /// Set when it was frozen.
++    region: Option<Region>,
++    told: Vec<Pages>,
++}
++
++impl Live<'_, '_> {
++    fn is_over(&self) -> bool {
++        self.left.load(Ordering::SeqCst) == 0
++    }
++
++    /// Storage: the pages asked for, and others, in no order, until the
++    /// machines are done. Whole pages it brought are handed in again as
++    /// rubbish now and then, which must change nothing.
++    fn bring(&self, at: usize, bringer: u64, anew: bool) -> Outcome {
++        let layer = &self.schedule.arriving[at];
++        if layer.whole.load(Ordering::Acquire) {
++            return Ok(());
++        }
++        let chance = Chance::of(&[self.schedule.seed, 6, self.number, at as u64, bringer]);
++        // How soon the rest comes behind what is asked for.
++        let eager = chance.between(1, 12);
++        while !self.is_over() {
++            let wanted = layer
++                .with(|incoming| incoming.wanted(chance.between(1, 6) as usize))
++                .unwrap_or(Ok(Vec::new()))
++                .map_err(|error| format!("{}: what is asked for: {error}", layer.name))?;
++            for index in wanted.into_iter().map(|from| from / PAGE) {
++                if !layer.has.get(index as usize).is_some_and(|has| *has) {
++                    return Err(format!(
++                        "page {index} of {} is asked for, which it never has",
++                        layer.name
++                    ));
++                }
++                let _ = layer.asked[index as usize].compare_exchange(
++                    0,
++                    now(),
++                    Ordering::AcqRel,
++                    Ordering::Acquire,
++                );
++                chance.dawdle();
++                layer.lay_from(index, [0, 0, 3, 40][chance.below(4) as usize])?;
++            }
++            if self.fails || chance.one_in(eager) {
++                let missing = layer.missing();
++                if !missing.is_empty() {
++                    let index = missing[chance.below(missing.len() as u64) as usize];
++                    layer.lay_from(index, chance.below(12))?;
++                }
++            }
++            if chance.one_in(6) {
++                let index = chance.below(layer.has.len() as u64);
++                if layer.has[index as usize] && layer.is_here(index) {
++                    layer.write(index, &[[0xbad_0bad_0bad_0bad; WORDS]])?;
++                }
++            }
++            if anew && chance.one_in(8) {
++                *layer
++                    .incoming
++                    .write()
++                    .unwrap_or_else(PoisonError::into_inner) = None;
++                chance.dawdle();
++                layer.open(self.schedule.storage)?;
++            }
++            if self.fails && chance.one_in(6) && !layer.missing().is_empty() {
++                layer.given_up.store(true, Ordering::SeqCst);
++                told(
++                    "a layer is given up",
++                    self.schedule.control.give_up(&layer.name),
++                )?;
++                self.schedule.seen.given_up.fetch_add(1, Ordering::Relaxed);
++                std::thread::sleep(Duration::from_micros(chance.below(3000)));
++            }
++        }
++        Ok(())
++    }
++
++    /// Another machine over the layers the first ones began with: it looks at
++    /// a few pages and goes.
++    fn visit(&self) -> Outcome {
++        if self.fails {
++            return Ok(());
++        }
++        let schedule = self.schedule;
++        let chance = Chance::of(&[schedule.seed, 7, self.number]);
++        let names: Vec<_> = schedule
++            .stack
++            .iter()
++            .map(|(name, _)| name.clone())
++            .collect();
++        let size = schedule.first.len() as u64;
++        let (region, mapping) = mapped(
++            schedule.control,
++            size,
++            &names,
++            &format!("visit-{}-{}-{}", schedule.seed, self.number, unique()),
++        );
++        let mut wrong = Ok(());
++        while wrong.is_ok() && !self.is_over() && !chance.one_in(20) {
++            let index = chance.below(size);
++            let below = &schedule.first[index as usize];
++            // One that is missing comes only while the machines run.
++            if below
++                .awaits
++                .is_some_and(|layer| !schedule.arriving[layer].is_here(index))
++            {
++                continue;
++            }
++            let _watch =
++                Watched::begin(|| format!("a visitor's read of page {index}, which is here,"));
++            let mut page = [0; WORDS];
++            DOING.set([4, 0, index]);
++            mapping.address().load(index, page.as_mut_ptr());
++            if page != *below.page {
++                wrong = Err(format!("a visitor reads page {index} wrong"));
++            }
++            chance.dawdle();
++        }
++        removed(schedule.control, vec![(region, mapping)]);
++        wrong
++    }
++
++    /// Freezes and merges the machine's layers, and asks what it wrote.
++    fn change(&self, at: usize) -> Outcome<Changed> {
++        let machine = &self.schedule.machines[at];
++        if without("running-changes") {
++            return Ok(Changed {
++                under: machine.under.clone(),
++                region: None,
++                told: Vec::new(),
++            });
++        }
++        let chance = Chance::of(&[self.schedule.seed, 8, self.number, machine.id]);
++        let mut changed = Changed {
++            under: machine.under.clone(),
++            region: None,
++            told: Vec::new(),
++        };
++        let name = &machine.region.name;
++        for _ in 0..chance.below(5) {
++            std::thread::sleep(Duration::from_micros(chance.below(12_000)));
++            match chance.below(3) {
++                0 => {
++                    tell(|| {
++                        format!(
++                            "seed {}: machine {} frozen as it runs",
++                            self.schedule.seed, machine.id
++                        )
++                    });
++                    let (region, frozen) = self.schedule.frozen(name)?;
++                    changed.region = Some(region);
++                    changed.under.push((frozen, Kind::Plain));
++                }
++                1 => self.schedule.merge(&chance, name, &mut changed.under)?,
++                _ => changed.told.extend(told(
++                    "the pages written",
++                    self.schedule
++                        .control
++                        .written(name, Bytes(machine.size() * PAGE)),
++                )?),
++            }
++        }
++        Ok(changed)
++    }
++}
++
++/// Reads pages of a region into `into`, those told to be zeros as such.
++fn control_reads(
++    control: &Control,
++    region: &RegionName,
++    first: u64,
++    into: &mut [Page],
++) -> io::Result<()> {
++    let size = size_of_val(into);
++    // SAFETY: the pages' own bytes, lent for as long.
++    let whole = unsafe { std::slice::from_raw_parts_mut(into.as_mut_ptr().cast::<u8>(), size) };
++    let zeros = control
++        .read(region, run(first, size as u64 / PAGE), whole)?
++        .map_err(io::Error::other)?;
++    for run in zeros {
++        let from = (run.from.0 - first * PAGE) as usize;
++        whole[from..from + run.size.0 as usize].fill(0);
++    }
++    Ok(())
++}
++
++// ---- The test ----
++
++fn asked(variable: &str, without: u64) -> u64 {
++    std::env::var(variable)
++        .ok()
++        .and_then(|value| value.parse().ok())
++        .unwrap_or(without)
++}
++
++fn one(seed: u64, control: &Control, storage: &Storage, seen: &Seen) -> Outcome {
++    SEED.set(seed);
++    let mut schedule = Schedule::new(seed, control, storage, seen)?;
++    schedule.run()?;
++    schedule.clear()
++}
++
++/// Machines on layers that arrive, are frozen, merged, forked, given up,
++/// handed in anew and put away read at every moment what a plain copy of
++/// their memory holds; no access hangs, and one that waited goes on as soon
++/// as its page is here.
++#[test]
++#[ignore = "needs root and the host module loaded"]
++fn random_schedules_read_what_a_plain_copy_holds() {
++    let first = asked("VIRTAX_TRY_SEED", 1);
++    let (count, repeat) = (
++        asked("VIRTAX_TRY_SCHEDULES", 48),
++        asked("VIRTAX_TRY_REPEAT", 1),
++    );
++    // SAFETY: the handler makes only calls a signal handler may make.
++    let before = unsafe {
++        libc::signal(
++            libc::SIGBUS,
++            fault_failed as *const () as libc::sighandler_t,
++        )
++    };
++    let (seen, started) = (Seen::default(), Instant::now());
++    let failed: Mutex<Vec<String>> = Mutex::new(Vec::new());
++    // Not joined: it watches until the process ends, however it does.
++    std::thread::spawn(|| {
++        loop {
++            std::thread::sleep(Duration::from_millis(200));
++            Watched::look();
++        }
++    });
++    {
++        let mut at = first;
++        while at < first + count
++            && failed
++                .lock()
++                .unwrap_or_else(PoisonError::into_inner)
++                .is_empty()
++        {
++            // Seeds of one batch share whether pages are put away, and how
++            // many stay, since the module has one such order for all.
++            let batch = at / BATCH;
++            let end = ((batch + 1) * BATCH).min(first + count);
++            run_batch(batch, at..end, repeat, &seen, &failed);
++            at = end;
++        }
++    }
++    // SAFETY: puts back what was there.
++    unsafe { libc::signal(libc::SIGBUS, before) };
++    let of = |count: &AtomicU64| count.load(Ordering::Relaxed);
++    println!(
++        "virtax-try: schedules: {} from seed {first} in {:.0} s: {} writes, {} accesses that waited, {} late, {} freezes, {} merges, {} forks, {} given up, {} accesses failed for it",
++        count * repeat,
++        started.elapsed().as_secs_f64(),
++        of(&seen.accesses),
++        of(&seen.waits),
++        of(&seen.late),
++        of(&seen.freezes),
++        of(&seen.merges),
++        of(&seen.forks),
++        of(&seen.given_up),
++        of(&seen.failed),
++    );
++    let mut failed = failed.into_inner().unwrap_or_else(PoisonError::into_inner);
++    // One late access can be a thread that did not get a processor in time;
++    // many are faults that went on only when they looked again by themselves.
++    let (late, waits) = (of(&seen.late), of(&seen.waits));
++    if late > waits / 100 + 3 {
++        failed.push(format!(
++            "{late} of the {waits} accesses that waited went on only after {} ms or more from when their page came",
++            LATE.as_millis()
++        ));
++    }
++    assert!(failed.is_empty(), "{}", failed.join("; "));
++}
++
++fn run_batch(
++    batch: u64,
++    seeds: std::ops::Range<u64>,
++    repeat: u64,
++    seen: &Seen,
++    failed: &Mutex<Vec<String>>,
++) {
++    let control = crate::common::open().expect("the test machine can do this");
++    let storage = Storage::open().expect("the test machine can do this");
++    let chance = Chance::of(&[batch, 9]);
++    let file = (batch % 3 == 1 && !without("put-away")).then(|| File::made("schedules", 256 << 20));
++    // Kept: what is handed in, and a little more.
++    let more = chance.between(16, 600);
++    let putting = file
++        .as_ref()
++        .map(|file| put_away(&control, file, more * PAGE));
++    let next = AtomicU64::new(0);
++    let many = (seeds.end - seeds.start) * repeat;
++    let (opened, storage) = (&*control, &storage);
++    let (left, file) = (AtomicUsize::new(BESIDE), file.as_ref());
++    std::thread::scope(|scope| {
++        if let Some(file) = file {
++            let (left, host) = (&left, file.host());
++            scope.spawn(move || {
++                let mut kept = 0;
++                while left.load(Ordering::Acquire) != 0 {
++                    let keep = FILLING.load(Ordering::Acquire) + more;
++                    if keep != kept {
++                        opened
++                            .put_away(Some(&host), Some(Bytes(keep * PAGE)))
++                            .expect("the same file, ordered again, keeps another amount");
++                        kept = keep;
++                    }
++                    std::thread::sleep(Duration::from_millis(5));
++                }
++            });
++        }
++        for _ in 0..BESIDE {
++            let (next, seeds, left) = (&next, &seeds, &left);
++            scope.spawn(move || {
++                loop {
++                    let at = next.fetch_add(1, Ordering::Relaxed);
++                    if at >= many
++                        || !failed
++                            .lock()
++                            .unwrap_or_else(PoisonError::into_inner)
++                            .is_empty()
++                    {
++                        left.fetch_sub(1, Ordering::AcqRel);
++                        return;
++                    }
++                    let seed = seeds.start + at % (seeds.end - seeds.start);
++                    if let Err(why) = one(seed, opened, storage, seen) {
++                        eprintln!("virtax-try: schedules: seed {seed}: {why}");
++                        failed
++                            .lock()
++                            .unwrap_or_else(PoisonError::into_inner)
++                            .push(format!("seed {seed}: {why}"));
++                    }
++                }
++            });
++        }
++    });
++    drop(putting);
++    if !failed
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner)
++        .is_empty()
++    {
++        // What the schedule that failed made stays in the module.
++        eprintln!("virtax-try: schedules: FAILED");
++        std::process::exit(1);
++    }
++}
++
++/// Writes of the kernel into a machine's memory, as process_vm_writev makes
++/// them (and as a vmm's own reads into it from a disk may), while its pages
++/// are put away and brought back all the time, and the same writes as plain
++/// stores: afterwards every page holds the last word written to it.
++#[test]
++#[ignore = "needs root and the host module loaded"]
++fn writes_into_pages_being_put_away_are_kept() {
++    const SIZE: u64 = 512;
++    const WRITERS: u64 = 4;
++    let control = crate::common::open().expect("the test machine can do this");
++    let file = File::made("pinned", 64 << 20);
++    let putting = put_away(&control, &file, 8 * PAGE);
++    let mut lost = Vec::new();
++    for (round, by_the_kernel) in [(0, true), (1, false), (2, true), (3, false)] {
++        let (region, mapping) =
++            mapped(&control, SIZE, &[], &format!("pinned-{round}-{}", unique()));
++        let last: Vec<AtomicU64> = (0..SIZE).map(|_| AtomicU64::new(0)).collect();
++        let until = Instant::now() + Duration::from_secs(4);
++        std::thread::scope(|scope| {
++            for writer in 0..WRITERS {
++                let (address, last) = (mapping.address(), &last);
++                scope.spawn(move || {
++                    let chance = Chance::of(&[round, writer]);
++                    let mut count = 0;
++                    while Instant::now() < until {
++                        count += 1;
++                        // Each writer its own pages, so that the last word is known.
++                        let index = chance.below(SIZE / WRITERS) * WRITERS + writer;
++                        let value = (round << 56) | (writer << 48) | count;
++                        if by_the_kernel {
++                            let from = std::ptr::from_ref(&value) as *mut u8;
++                            address
++                                .copied(index, 0, from, 8, true)
++                                .expect("a write by the kernel");
++                        } else {
++                            address.store(index, 0, value);
++                        }
++                        last[index as usize].store(value, Ordering::SeqCst);
++                    }
++                });
++            }
++        });
++        let mut pages = vec![[0u64; WORDS]; SIZE as usize];
++        control_reads(&control, &region.name, 0, &mut pages).expect("the region is read");
++        let wrong = (0..SIZE as usize)
++            .filter(|&index| pages[index][0] != last[index].load(Ordering::SeqCst))
++            .count();
++        println!(
++            "virtax-try: schedules: writes {}: {wrong} of {SIZE} pages lost their last write",
++            if by_the_kernel {
++                "by the kernel"
++            } else {
++                "as stores"
++            }
++        );
++        if wrong != 0 {
++            lost.push(format!(
++                "{wrong} pages written {}",
++                if by_the_kernel {
++                    "by the kernel"
++                } else {
++                    "by stores"
++                }
++            ));
++        }
++        removed(&control, vec![(region, mapping)]);
++    }
++    drop(putting);
++    assert!(lost.is_empty(), "writes were lost: {}", lost.join(", "));
++}

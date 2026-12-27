@@ -60,6 +60,7 @@ Eight patches on virtax v0.1.21, in [`patches/`](patches/): about 6,700 new line
 | [6. Bring what a machine waits for at once, and leave it the processors](patches/0006-Bring-what-a-machine-waits-for-at-once-and-leave-it-.patch) | Module and storage engine |
 | [7. Read what a machine waits for once, and little ahead of it on a slow pool](patches/0007-Read-what-a-machine-waits-for-once-and-little-ahead-.patch) | Storage engine |
 | [8. Read of a piece of memory what a machine needs, not all of it](patches/0008-Read-of-a-piece-of-memory-what-a-machine-needs-not-a.patch) | Storage engine |
+| [9. Check machines on arriving layers against a plain copy, on random schedules](patches/0009-Check-machines-on-arriving-layers-against-a-plain-co.patch) | Kernel module's tests (Rust), only a test |
 
 What we did to break it, on a real server: 140 sleeps and wakes in a row, a program writing all the while; 9 copies made halfway; the storage server and the worker killed halfway, 12 times each; 15 wakes with the server nearly full. No byte was wrong. **virtax's own soak of sleeping and waking passes** on our build with a slowed disk: 160 random steps, 41 of them starting a machine before its memory was there. virtax's own tests for its module, storage and worker pass too. [All of it](docs/results.md).
 
