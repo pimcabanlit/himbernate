@@ -25,7 +25,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
  worker/kernel/Kbuild                   |   2 +-
  worker/kernel/c/abi.h                  |  10 +-
- worker/kernel/c/arriving.c             | 132 +++++++
+ worker/kernel/c/arriving.c             | 132 ++++++
  worker/kernel/c/heap.c                 |   5 +
  worker/kernel/c/storage.c              |  22 +-
  worker/kernel/c/store.c                |  16 +-
@@ -34,17 +34,17 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  worker/kernel/src/control.rs           |  18 +
  worker/kernel/src/lib.rs               |   5 +-
  worker/kernel/src/storage.rs           |  37 ++
- worker/kernel/tests/memory/arriving.rs | 505 +++++++++++++++++++++++++
+ worker/kernel/tests/memory/arriving.rs | 585 +++++++++++++++++++++++++
  worker/kernel/tests/memory/main.rs     |   1 +
- worker/kernel/zig/Chain.zig            |  16 +
+ worker/kernel/zig/Chain.zig            |  20 +
  worker/kernel/zig/Layer.zig            | 100 ++++-
  worker/kernel/zig/abi.zig              |  13 +-
  worker/kernel/zig/control.zig          |  14 +-
- worker/kernel/zig/fault.zig            |  45 ++-
+ worker/kernel/zig/fault.zig            |  73 ++-
  worker/kernel/zig/kernel.zig           |  31 +-
- worker/kernel/zig/read.zig             |  30 +-
- worker/kernel/zig/storage.zig          |  97 ++++-
- 21 files changed, 1101 insertions(+), 31 deletions(-)
+ worker/kernel/zig/read.zig             |  39 +-
+ worker/kernel/zig/storage.zig          |  97 +++-
+ 21 files changed, 1214 insertions(+), 39 deletions(-)
  create mode 100644 worker/kernel/c/arriving.c
  create mode 100644 worker/kernel/tests/memory/arriving.rs
 
@@ -519,10 +519,10 @@ index b3a65db82ae882b72355c418a966ab6eff207b34..4fdb049ff8f3533d65d5d317e8dc19de
          unsafe { abi::finish(self.file.as_raw_fd()) }?;
 diff --git a/worker/kernel/tests/memory/arriving.rs b/worker/kernel/tests/memory/arriving.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..17b29e570e5866148ffd67590f66151bad209061
+index 0000000000000000000000000000000000000000..fa07eaec301885d5761cd42e5f03bf5a44ff5949
 --- /dev/null
 +++ b/worker/kernel/tests/memory/arriving.rs
-@@ -0,0 +1,505 @@
+@@ -0,0 +1,585 @@
 +//! A region over a layer that is still arriving: a page not here yet is
 +//! waited for and asked for, never read as zeros or as what lies below, and
 +//! every wait ends, with the page or with an error.
@@ -534,9 +534,11 @@ index 0000000000000000000000000000000000000000..17b29e570e5866148ffd67590f66151b
 +use std::time::{Duration, Instant};
 +
 +use virtax_host_module::{Control, Incoming, MemoryLayerName, PAGE, Pages, Storage};
-+use virtax_machine::Bytes;
++use virtax_machine::{Bytes, HostFile};
 +
-+use crate::common::{Base, forgotten, freeze, layer, mapped, read_out, removed};
++use crate::common::{
++    Base, base_page, forgotten, freeze, layer, mapped, read_out, removed, try_directory,
++};
 +use crate::mapping::Address;
 +
 +const PARAMETER: &str = "/sys/module/virtax_host/parameters/arriving_seconds";
@@ -617,6 +619,25 @@ index 0000000000000000000000000000000000000000..17b29e570e5866148ffd67590f66151b
 +            Some(1) => Ok(into[0]),
 +            _ => Err(failed),
 +        }
++    }
++}
++
++/// Writes `byte` where [`Address::write`] does, as the kernel does for a system call, so
++/// that a fault that fails is an error here and not a signal.
++fn write_or_error(address: &Address, index: u64, byte: u8) -> io::Result<()> {
++    let (reading, mut writing) = io::pipe()?;
++    io::Write::write_all(&mut writing, &[byte])?;
++    // SAFETY: one byte, written to a mapping that outlives the call.
++    let read = unsafe {
++        libc::read(
++            reading.as_raw_fd(),
++            address.0.add((index * PAGE) as usize + 100).cast(),
++            1,
++        )
++    };
++    match read {
++        1 => Ok(()),
++        _ => Err(io::Error::last_os_error()),
 +    }
 +}
 +
@@ -716,6 +737,65 @@ index 0000000000000000000000000000000000000000..17b29e570e5866148ffd67590f66151b
 +    removed(&control, vec![(region, mapping)]);
 +    forgotten(&control, [&name]);
 +    base.forgotten(&control);
++}
++
++/// A file's layer over the one that arrives, with a hole where the page is
++/// that has not: nobody knows of the hole before the file is read. Who reads
++/// the page, writes to it or has the module read it waits all the same.
++#[test]
++#[ignore = "needs root and the host module loaded"]
++fn a_page_below_a_files_hole_is_waited_for() {
++    let control = crate::common::open().expect("the test machine can do this");
++    let storage = Storage::open().expect("the test machine can do this");
++    let (name, incoming) = expected(&control, &storage, "below-a-hole", 64, &[run(0, 64)]);
++    let path = try_directory().join(format!("virtax-holed-{}", std::process::id()));
++    let file = std::fs::File::create(&path).expect("the test machine can do this");
++    std::os::unix::fs::FileExt::write_all_at(&file, &base_page(9), 9 * PAGE)
++        .expect("the test machine can do this");
++    file.set_len(64 * PAGE)
++        .expect("the test machine can do this");
++    drop(file);
++    let holed = layer(&format!("holed-{}", std::process::id()));
++    control
++        .import(&holed, &HostFile::from(path.clone()))
++        .expect("the test machine can do this")
++        .expect("the test machine can do this");
++    let (region, mapping) = mapped(&control, 64, &[name.clone(), holed.clone()], "below-a-hole");
++    let address = mapping.address();
++    assert_eq!(address.read(9), base_page(9)[0], "the file's own page");
++
++    std::thread::scope(|scope| {
++        let (address, control, region) = (&address, &control, &region);
++        let (tell, told) = mpsc::channel();
++        let (reads, writes, copies) = (tell.clone(), tell.clone(), tell);
++        scope.spawn(move || reads.send((3, read_or_error(address, 3).ok())));
++        scope.spawn(move || {
++            let written = write_or_error(address, 5, 0x11);
++            writes.send((5, written.and_then(|()| read_or_error(address, 5)).ok()))
++        });
++        scope.spawn(move || {
++            let mut into = vec![0u8; 4 * PAGE as usize];
++            let read = control.read(&region.name, run(8, 4), &mut into);
++            let all = matches!(read, Ok(Ok(zeros)) if zeros.is_empty());
++            copies.send((10, all.then(|| into[2 * PAGE as usize])))
++        });
++        assert!(
++            told.recv_timeout(WATCHED).is_err(),
++            "a page below a hole was not waited for"
++        );
++        for index in 0..64 {
++            lay(&incoming, index);
++        }
++        for _ in 0..3 {
++            let (index, byte) = told.recv_timeout(SOON).expect("each goes on");
++            assert_eq!(byte, Some(arriving_byte(index)), "page {index}");
++        }
++    });
++    assert_eq!(mapping.page(5)[100], 0x11, "the guest's own byte");
++    incoming.finish().expect("every page is here");
++    removed(&control, vec![(region, mapping)]);
++    forgotten(&control, [&holed, &name]);
++    std::fs::remove_file(&path).expect("the test machine can do this");
 +}
 +
 +/// The layer keeps to what was told of it: no region is made over it before,
@@ -1041,25 +1121,29 @@ index a29672a629050537c18e5d7e307692675260b22d..606901fb6462e4405dd5340d6fd9298a
  mod bringing;
  mod common;
 diff --git a/worker/kernel/zig/Chain.zig b/worker/kernel/zig/Chain.zig
-index efa840e70b111dc5b2832a8fa23b7702554a61ab..41b72b3829da4304ab7541a2316efc5d0294d62c 100644
+index efa840e70b111dc5b2832a8fa23b7702554a61ab..9050667eef5f1b3c57e48da0087d706a7b293e13 100644
 --- a/worker/kernel/zig/Chain.zig
 +++ b/worker/kernel/zig/Chain.zig
-@@ -20,6 +20,22 @@ pub fn below(chain: *const Chain, index: u64, depth: u32) Layer.Error!?*kernel.P
+@@ -20,6 +20,26 @@ pub fn below(chain: *const Chain, index: u64, depth: u32) Layer.Error!?*kernel.P
      return null;
  }
  
 +/// The layer whose page a machine sees at `index` once it has arrived, when
-+/// it has not yet; null when that page is here, or there is none.
-+pub fn awaited(chain: *const Chain, index: u64) ?*Layer {
++/// it has not yet; null when that page is here, or there is none. A file's
++/// layer may turn out to have a hole there only once it is read: `holed` says
++/// that a look went down past every file (`error.Arriving`), so that one with
++/// no page kept there has none.
++pub fn awaited(chain: *const Chain, index: u64, holed: bool) ?*Layer {
 +    var level = chain.depth;
 +    while (level > 0) {
 +        level -= 1;
 +        const layer = chain.layers[level];
 +        if (layer.awaits(index)) return layer;
 +        if (index >= layer.pages) continue;
++        const known = kernel.store.has(layer.store, index);
 +        if (layer.origin == .file) {
-+            if (!kernel.store.isAbsent(layer.store, index)) return null;
-+        } else if (kernel.store.has(layer.store, index)) return null;
++            if (!kernel.store.isAbsent(layer.store, index) and (known or !holed)) return null;
++        } else if (known) return null;
 +    }
 +    return null;
 +}
@@ -1308,7 +1392,7 @@ index 0c58edd40e06a470391289c4f5dd10791d8bfce4..ba6f72b4470ca92335514eff00ee3a84
          else => -E.NOTTY,
      };
 diff --git a/worker/kernel/zig/fault.zig b/worker/kernel/zig/fault.zig
-index e0f745a03ef9ceb8916fe0940ee0be1cc1057092..c67096cabadea5e100e904b902def560ad719f08 100644
+index e0f745a03ef9ceb8916fe0940ee0be1cc1057092..484efdbe38fa3e5c5507f94e783178ba36a2564c 100644
 --- a/worker/kernel/zig/fault.zig
 +++ b/worker/kernel/zig/fault.zig
 @@ -73,6 +73,7 @@ fn resident(chain: *const Chain, index: u64) ?*kernel.Page {
@@ -1319,7 +1403,7 @@ index e0f745a03ef9ceb8916fe0940ee0be1cc1057092..c67096cabadea5e100e904b902def560
          var entry: u64 = 0;
          if (kernel.store.look(layer.store, index, &entry)) |page| return page;
          if (Away.slotOf(entry) != 0) return null;
-@@ -108,11 +109,52 @@ fn around(memory: *Memory, region: *Region, offset: u64, index: u64, fault: *ker
+@@ -108,11 +109,53 @@ fn around(memory: *Memory, region: *Region, offset: u64, index: u64, fault: *ker
      }
  }
  
@@ -1327,11 +1411,12 @@ index e0f745a03ef9ceb8916fe0940ee0be1cc1057092..c67096cabadea5e100e904b902def560
 +/// is here and the fault goes on, its bucket's lock held as when it came, or
 +/// the fault's answer, with that lock released. The page is asked for before
 +/// it is waited for, also by a fault that may not wait: whoever tries again
-+/// for it (KVM's asynchronous page fault) finds it on its way.
-+fn arrived(region: *Region, bucket: u32, index: u64, fault: *kernel.VmFault, mapped: bool) ?c_int {
++/// for it (KVM's asynchronous page fault) finds it on its way. `holed` is
++/// `Chain.awaited`'s.
++fn arrived(region: *Region, bucket: u32, index: u64, fault: *kernel.VmFault, mapped: bool, holed: bool) ?c_int {
 +    while (true) {
 +        const chain = @atomicLoad(*Chain, &region.chain, .acquire);
-+        const layer = chain.awaited(index) orelse return null;
++        const layer = chain.awaited(index, holed) orelse return null;
 +        if (layer.isGivenUp()) {
 +            kernel.lock.releaseBucket(region.table, bucket);
 +            return -E.IO;
@@ -1368,20 +1453,45 @@ index e0f745a03ef9ceb8916fe0940ee0be1cc1057092..c67096cabadea5e100e904b902def560
      const region = memory.locate(offset, &index) orelse return -E.FAULT;
      const bucket = Region.bucketOf(index);
      kernel.lock.holdBucket(region.table, bucket);
-+    if (arrived(region, bucket, index, fault, current != null)) |answer| return answer;
++    if (arrived(region, bucket, index, fault, current != null, false)) |answer| return answer;
      if (Away.limited()) {
          const need = needed(region, index, write);
          if (need != 0) {
-@@ -146,7 +188,8 @@ export fn virtax_fault(memory: *Memory, offset: u64, fault: *kernel.VmFault, wri
-     const brought = bringing(region, index);
-     const answer = served(region, index, fault, write, current) catch |failure| return switch (failure) {
-         error.OutOfMemory => -E.NOMEM,
+@@ -142,12 +185,26 @@ export fn virtax_fault(memory: *Memory, offset: u64, fault: *kernel.VmFault, wri
+             kernel.lock.holdBucket(region.table, bucket);
+         }
+     }
+-    defer kernel.lock.releaseBucket(region.table, bucket);
+-    const brought = bringing(region, index);
+-    const answer = served(region, index, fault, write, current) catch |failure| return switch (failure) {
+-        error.OutOfMemory => -E.NOMEM,
 -        error.Unreadable => -E.IO,
-+        // Waited for above, and a page that is here stays.
-+        error.Unreadable, error.Arriving => -E.IO,
-     };
-     if (brought) around(memory, region, offset, index, fault);
-     return @intCast(answer);
+-    };
+-    if (brought) around(memory, region, offset, index, fault);
+-    return @intCast(answer);
++    var holed = false;
++    while (true) {
++        const brought = bringing(region, index);
++        const answer = served(region, index, fault, write, current) catch |failure| {
++            // The look went past a file's hole not known of before, to a page
++            // still on its way: that one is waited for as well.
++            if (failure == error.Arriving and !holed) {
++                holed = true;
++                if (arrived(region, bucket, index, fault, current != null, holed)) |waited| return waited;
++                continue;
++            }
++            kernel.lock.releaseBucket(region.table, bucket);
++            return switch (failure) {
++                error.OutOfMemory => -E.NOMEM,
++                // Waited for above, and a page that is here stays.
++                error.Unreadable, error.Arriving => -E.IO,
++            };
++        };
++        if (brought) around(memory, region, offset, index, fault);
++        kernel.lock.releaseBucket(region.table, bucket);
++        return @intCast(answer);
++    }
+ }
 diff --git a/worker/kernel/zig/kernel.zig b/worker/kernel/zig/kernel.zig
 index 7c044904ead6113dc10a75a40042356833707f89..e8448fbfa77188ef296abf00faf4df4bf8019428 100644
 --- a/worker/kernel/zig/kernel.zig
@@ -1448,7 +1558,7 @@ index 7c044904ead6113dc10a75a40042356833707f89..e8448fbfa77188ef296abf00faf4df4b
      extern fn virtax_fault_waiting(fault: *VmFault) u32;
      extern fn virtax_fault_release(fault: *VmFault) void;
 diff --git a/worker/kernel/zig/read.zig b/worker/kernel/zig/read.zig
-index 84669d422ccedf99d3977612a2e712eca4c7bd5d..6f3053e83d841b41563be3891f8b47642122bf6f 100644
+index 84669d422ccedf99d3977612a2e712eca4c7bd5d..91dcff1511e43c24dde89f800249493774a28ab0 100644
 --- a/worker/kernel/zig/read.zig
 +++ b/worker/kernel/zig/read.zig
 @@ -10,7 +10,7 @@ const page_size = kernel.page_size;
@@ -1468,20 +1578,21 @@ index 84669d422ccedf99d3977612a2e712eca4c7bd5d..6f3053e83d841b41563be3891f8b4764
          var entry: u64 = 0;
          if (kernel.store.look(layer.store, index, &entry)) |page| {
              kernel.page.get(page);
-@@ -105,6 +106,27 @@ fn readAways(scratch: *Scratch, first: u64, looked: u64) Error!void {
+@@ -105,6 +106,28 @@ fn readAways(scratch: *Scratch, first: u64, looked: u64) Error!void {
      }
  }
  
 +/// Waits until every page of the region from `first` to `end` that its
-+/// machine sees is here; with no lock held and the region pinned.
-+fn arrive(region: *Region, first: u64, end: u64) c_int {
++/// machine sees is here, `holed` as [`Chain.awaited`] has it; with no lock
++/// held and the region pinned.
++fn arrive(region: *Region, first: u64, end: u64, holed: bool) c_int {
 +    const bucket = Region.bucketOf(first);
 +    var index = first;
 +    while (index < end) {
 +        kernel.lock.holdBucket(region.table, bucket);
 +        const chain = @atomicLoad(*Chain, &region.chain, .acquire);
 +        const awaited = while (index < end) : (index += 1) {
-+            if (chain.awaited(index)) |layer| break layer;
++            if (chain.awaited(index, holed)) |layer| break layer;
 +        } else null;
 +        if (awaited) |layer| layer.hold();
 +        kernel.lock.releaseBucket(region.table, bucket);
@@ -1496,25 +1607,36 @@ index 84669d422ccedf99d3977612a2e712eca4c7bd5d..6f3053e83d841b41563be3891f8b4764
  /// Copies the pages from `first` on, `count` of them, as the region's
  /// machine sees them, each to its place in `buffer`; the runs that are all
  /// zeros are only named, in `zeros`. Each 64 pages are looked up under their
-@@ -135,6 +157,8 @@ pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, zeros: u64, c
+@@ -131,18 +154,26 @@ pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, zeros: u64, c
+     var index = first;
+     const end = first + count;
+     var failed: c_int = 0;
++    // Whether a look for the page at `index` went past a file's hole, to a
++    // page still on its way.
++    var holed = false;
+     while (index < end and failed == 0) {
          const group_end = @min(end, (index | (group - 1)) + 1);
          const bucket = Region.bucketOf(index);
          var looked: u64 = 0;
-+        failed = arrive(region, index, group_end);
++        failed = arrive(region, index, if (holed) index + 1 else group_end, holed);
 +        if (failed != 0) break;
          kernel.lock.holdBucket(region.table, bucket);
          const chain = @atomicLoad(*Chain, &region.chain, .acquire);
++        holed = false;
          while (index + looked < group_end) : (looked += 1) {
-@@ -142,7 +166,7 @@ pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, zeros: u64, c
+             scratch.aways[looked] = null;
              held[looked] = seen(chain, index + looked, &bounces[looked], &scratch.aways[looked]) catch |failure| {
-                 failed = switch (failure) {
+-                failed = switch (failure) {
++                // What was looked at before it is copied out first.
++                holed = failure == error.Arriving;
++                failed = if (holed) 0 else switch (failure) {
                      error.OutOfMemory => -E.NOMEM,
 -                    error.Unreadable => -E.IO,
 +                    error.Unreadable, error.Arriving => -E.IO,
                  };
                  break;
              };
-@@ -150,7 +174,7 @@ pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, zeros: u64, c
+@@ -150,7 +181,7 @@ pub fn pages(region: *Region, first: u64, count: u64, buffer: u64, zeros: u64, c
          if (failed == 0) readAways(scratch, index, looked) catch |failure| {
              failed = switch (failure) {
                  error.OutOfMemory => -E.NOMEM,

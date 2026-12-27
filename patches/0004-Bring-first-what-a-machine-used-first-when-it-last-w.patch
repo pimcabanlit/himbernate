@@ -1446,17 +1446,17 @@ index 37c8d149e2dc6b0e12addfb463b6144d41f0f210..490e97c31205898716618e3821e6eeaf
      if (command == abi.control.regions) return listRegions(@ptrCast(@alignCast(argument)));
      if (command == abi.control.merge) return @call(.never_inline, mergeBroughtBack, .{argument});
 diff --git a/worker/kernel/zig/fault.zig b/worker/kernel/zig/fault.zig
-index c67096cabadea5e100e904b902def560ad719f08..09765c9f2bf3ac8c08aead8265de4e84ed35edb0 100644
+index 484efdbe38fa3e5c5507f94e783178ba36a2564c..cacf898e6105920f42052f6438e99d708b269408 100644
 --- a/worker/kernel/zig/fault.zig
 +++ b/worker/kernel/zig/fault.zig
-@@ -152,6 +152,7 @@ fn arrived(region: *Region, bucket: u32, index: u64, fault: *kernel.VmFault, map
+@@ -153,6 +153,7 @@ fn arrived(region: *Region, bucket: u32, index: u64, fault: *kernel.VmFault, map
  export fn virtax_fault(memory: *Memory, offset: u64, fault: *kernel.VmFault, write: bool, current: ?*kernel.Page) callconv(.c) c_int {
      var index: u64 = 0;
      const region = memory.locate(offset, &index) orelse return -E.FAULT;
 +    if (region.used) |used| used.tell(index);
      const bucket = Region.bucketOf(index);
      kernel.lock.holdBucket(region.table, bucket);
-     if (arrived(region, bucket, index, fault, current != null)) |answer| return answer;
+     if (arrived(region, bucket, index, fault, current != null, false)) |answer| return answer;
 diff --git a/worker/storage/proto/virtax/storage/storage.proto b/worker/storage/proto/virtax/storage/storage.proto
 index 3c7ce8c03f37cb2318d8588ad80d9bc7472444f6..c2bb67c827685b760f8e3e748716035c2af78934 100644
 --- a/worker/storage/proto/virtax/storage/storage.proto

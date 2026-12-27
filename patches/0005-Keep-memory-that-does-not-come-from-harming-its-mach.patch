@@ -1127,7 +1127,7 @@ index 6d50358231e3857073164092ab15fe5c4ebb953c..c4eb34e32bedef0b45d1d7a833dbc73c
  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
  pub enum Sealed {
 diff --git a/worker/kernel/tests/memory/arriving.rs b/worker/kernel/tests/memory/arriving.rs
-index 2f6b59bd08fc7132d68e45a7774443aea793e2b1..cf987a6c3b5824895ee31b34207e12724b927190 100644
+index fda24109782c5e8be2422c8355b582f3d9be26a5..9d43048e0abb27b1581863c2d44afd0ede14d4b0 100644
 --- a/worker/kernel/tests/memory/arriving.rs
 +++ b/worker/kernel/tests/memory/arriving.rs
 @@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1138,10 +1138,10 @@ index 2f6b59bd08fc7132d68e45a7774443aea793e2b1..cf987a6c3b5824895ee31b34207e1272
 +use virtax_host_module::{
 +    Control, Incoming, MemoryLayerName, PAGE, Pages, Standing, Storage, is_whole,
 +};
- use virtax_machine::Bytes;
+ use virtax_machine::{Bytes, HostFile};
  
- use crate::common::{Base, forgotten, freeze, layer, mapped, read_out, removed};
-@@ -287,9 +289,53 @@ fn a_layer_that_is_arriving_keeps_to_what_was_told_of_it() {
+ use crate::common::{
+@@ -367,9 +369,53 @@ fn a_layer_that_is_arriving_keeps_to_what_was_told_of_it() {
      forgotten(&control, [&name, &late]);
  }
  
@@ -1196,7 +1196,7 @@ index 2f6b59bd08fc7132d68e45a7774443aea793e2b1..cf987a6c3b5824895ee31b34207e1272
  #[test]
  #[ignore = "needs root and the host module loaded"]
  fn every_wait_for_a_layer_that_will_not_come_ends_with_an_error() {
-@@ -297,17 +343,19 @@ fn every_wait_for_a_layer_that_will_not_come_ends_with_an_error() {
+@@ -377,17 +423,19 @@ fn every_wait_for_a_layer_that_will_not_come_ends_with_an_error() {
      let storage = Storage::open().expect("the test machine can do this");
      let was = std::fs::read_to_string(PARAMETER).expect("the test machine can do this");
      std::fs::write(PARAMETER, "2").expect("the test machine can do this");
@@ -1218,7 +1218,7 @@ index 2f6b59bd08fc7132d68e45a7774443aea793e2b1..cf987a6c3b5824895ee31b34207e1272
          std::thread::scope(|scope| {
              let (address, control, region) = (&address, &control, &region);
              let faults: Vec<_> = (10..14)
-@@ -324,9 +372,15 @@ fn every_wait_for_a_layer_that_will_not_come_ends_with_an_error() {
+@@ -404,9 +452,15 @@ fn every_wait_for_a_layer_that_will_not_come_ends_with_an_error() {
                      .give_up(&name)
                      .expect("the test machine can do this")
                      .expect("the test machine can do this");
@@ -1236,7 +1236,7 @@ index 2f6b59bd08fc7132d68e45a7774443aea793e2b1..cf987a6c3b5824895ee31b34207e1272
              for fault in faults {
                  let answer = fault.join().expect("the test machine can do this");
                  assert_eq!(
-@@ -345,6 +399,9 @@ fn every_wait_for_a_layer_that_will_not_come_ends_with_an_error() {
+@@ -425,6 +479,9 @@ fn every_wait_for_a_layer_that_will_not_come_ends_with_an_error() {
              "a fault that comes later"
          );
          assert_eq!(address.read(1), arriving_byte(1), "a page that is here");

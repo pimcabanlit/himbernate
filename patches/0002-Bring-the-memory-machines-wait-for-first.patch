@@ -200,7 +200,7 @@ index 4fdb049ff8f3533d65d5d317e8dc19de9d988cc8..2c286f0187b82a1f3af8cbbac646b292
          unsafe { abi::finish(self.file.as_raw_fd()) }?;
          Ok(())
 diff --git a/worker/kernel/tests/memory/arriving.rs b/worker/kernel/tests/memory/arriving.rs
-index 17b29e570e5866148ffd67590f66151bad209061..2f6b59bd08fc7132d68e45a7774443aea793e2b1 100644
+index fa07eaec301885d5761cd42e5f03bf5a44ff5949..fda24109782c5e8be2422c8355b582f3d9be26a5 100644
 --- a/worker/kernel/tests/memory/arriving.rs
 +++ b/worker/kernel/tests/memory/arriving.rs
 @@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -209,10 +209,10 @@ index 17b29e570e5866148ffd67590f66151bad209061..2f6b59bd08fc7132d68e45a7774443ae
  
 -use virtax_host_module::{Control, Incoming, MemoryLayerName, PAGE, Pages, Storage};
 +use virtax_host_module::{Control, Incoming, MemoryLayerName, PAGE, Pages, Standing, Storage};
- use virtax_machine::Bytes;
+ use virtax_machine::{Bytes, HostFile};
  
- use crate::common::{Base, forgotten, freeze, layer, mapped, read_out, removed};
-@@ -203,6 +203,13 @@ fn a_layer_that_is_arriving_keeps_to_what_was_told_of_it() {
+ use crate::common::{
+@@ -283,6 +283,13 @@ fn a_layer_that_is_arriving_keeps_to_what_was_told_of_it() {
      let storage = Storage::open().expect("the test machine can do this");
      let refused = |answer: io::Result<()>| answer.map_err(|error| error.raw_os_error());
      let (name, incoming) = expected(&control, &storage, "told", 64, &[run(8, 8)]);
@@ -226,7 +226,7 @@ index 17b29e570e5866148ffd67590f66151bad209061..2f6b59bd08fc7132d68e45a7774443ae
      let page = vec![1u8; PAGE as usize];
      for (at, bytes, why) in [
          (8 * PAGE, &page[..100], "a part of a page"),
-@@ -240,6 +247,8 @@ fn a_layer_that_is_arriving_keeps_to_what_was_told_of_it() {
+@@ -320,6 +327,8 @@ fn a_layer_that_is_arriving_keeps_to_what_was_told_of_it() {
          "the pages laid first"
      );
  
@@ -235,7 +235,7 @@ index 17b29e570e5866148ffd67590f66151bad209061..2f6b59bd08fc7132d68e45a7774443ae
      let late = layer(&format!("told-late-{}", std::process::id()));
      control
          .receive(&late, Bytes(64 * PAGE))
-@@ -273,6 +282,7 @@ fn a_layer_that_is_arriving_keeps_to_what_was_told_of_it() {
+@@ -353,6 +362,7 @@ fn a_layer_that_is_arriving_keeps_to_what_was_told_of_it() {
          Err(Some(libc::EBUSY)),
          "a layer that has pages already"
      );

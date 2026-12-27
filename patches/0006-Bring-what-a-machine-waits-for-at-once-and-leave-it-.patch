@@ -190,10 +190,10 @@ index 1cc053f7b3dfcb503aee8c96d19b013a313a6239..0223fc2d172cf728bf34cf98b4c6ed9a
  void virtax_arrivals_ask(struct arrivals *arrivals, u64 index);
  bool virtax_arrivals_take(struct arrivals *arrivals, u64 *index);
 diff --git a/worker/kernel/tests/memory/arriving.rs b/worker/kernel/tests/memory/arriving.rs
-index cf987a6c3b5824895ee31b34207e12724b927190..5639b22e56d0ddd1961a4ccb0c0c2d820435178d 100644
+index 9d43048e0abb27b1581863c2d44afd0ede14d4b0..85363de090eaf1dafb7953edb2df053059b98214 100644
 --- a/worker/kernel/tests/memory/arriving.rs
 +++ b/worker/kernel/tests/memory/arriving.rs
-@@ -289,6 +289,121 @@ fn a_layer_that_is_arriving_keeps_to_what_was_told_of_it() {
+@@ -369,6 +369,121 @@ fn a_layer_that_is_arriving_keeps_to_what_was_told_of_it() {
      forgotten(&control, [&name, &late]);
  }
  
@@ -360,10 +360,10 @@ index 666a07009b271462344c9ed8273efd3f3dcf18e4..50955c283ed306fbfadd1109336fbc41
  }
  
 diff --git a/worker/kernel/zig/fault.zig b/worker/kernel/zig/fault.zig
-index 09765c9f2bf3ac8c08aead8265de4e84ed35edb0..1af31cbf442ec7c61c6bed636b1476814af766dd 100644
+index cacf898e6105920f42052f6438e99d708b269408..4240577406a5f6ae9420ccf7185a2b6485b5b0aa 100644
 --- a/worker/kernel/zig/fault.zig
 +++ b/worker/kernel/zig/fault.zig
-@@ -135,9 +135,11 @@ fn arrived(region: *Region, bucket: u32, index: u64, fault: *kernel.VmFault, map
+@@ -136,9 +136,11 @@ fn arrived(region: *Region, bucket: u32, index: u64, fault: *kernel.VmFault, map
              return @intCast(kernel.fault.nopage());
          }
          kernel.lock.releaseBucket(region.table, bucket);
