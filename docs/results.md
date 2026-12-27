@@ -171,12 +171,21 @@ A test of our own for the kernel module, `random_schedules_read_what_a_plain_cop
 
 Every schedule passed. Besides every byte, the test fails when a page that was waited for came more than 2 s later without storage ever having been asked for it, and when more than 1 in 100 of the accesses that waited are *late*: they ended more than 0.75 s after the last page they waited for was laid, which is a fault that went on only when it looked again by itself, after a second.
 
+**Long runs.** Then batches of 1,600 schedules, one after another, from seed 1001 in steps of 1,600, with no pages put away, on our module and on virtax v0.1.22 without our patches (no layer arriving), one after the other in the same container:
+
+| Run | Batches run | Passed | Writes in the batches that passed | Accesses that waited, in those | Late | Lost a write |
+|---|---:|---:|---:|---:|---:|---|
+| Our module, seeds 1001 to 29800, 2 hours | 18 | 16 | 3,490,250 | 445,429 | 0 | Seed 11339: page 3 of machine 2, read by the kernel. Seed 13159: page 114 of machine 3, read through the mapping. Each write 1 of thread 0 |
+| virtax v0.1.22, seeds 1001 to 45800, 1 h 55 min | 27 | 26 | 5,659,554 | none, no layer arrives | 0 | Seed 34997: page 100 of machine 1, write 1 of thread 1, the same through the mapping and the kernel |
+
+One batch of virtax's, from seed 20201, did not run: the emulated machine's own kernel panicked while it started its disk, before the module was loaded. Neither of our two failing seeds fails alone, 40 times each, on our module or on virtax's, so the lost write needs what the schedules before it left behind, or a timing. The sums are of the batches that passed, from each batch's own last line.
+
 **What it found.** Two things, neither of them caught by the tests before it:
 
 - *Ours, fixed.* Seed 7, on our patches before `e3ec331`: a write to a page below a file's hole, whose page was still on its way, failed (`EFAULT`, or `SIGBUS` through the mapping) instead of waiting for it. The fix is in patch 1, with a test of its own (`arriving::a_page_below_a_files_hole_is_waited_for`). Seed 7 passes since.
-- *virtax's own, not fixed.* While pages are put away, a machine now and then reads an older value of a page than the one it last wrote. It happens on virtax v0.1.22 without our patches too, with no layer arriving (`VIRTAX_TRY_ARRIVING=0`): seed 461 read page 13 of machine 3 with an older value at word 173, the same through the mapping, the kernel and the module's read; and seed 448, repeated with seeds 448 to 463 beside three other runs, lost a write to page 35 of machine 1 after 481 s. It is rare and was seen only in batches that put pages away. A test that writes into pages being put away and nothing else (`writes_into_pages_being_put_away_are_kept`) lost nothing, so what else it needs is still open. virtax's #2225 and #2228 are close to it and are marked fixed in v0.1.22. Not reported to virtax yet.
+- *virtax's own, not fixed.* While pages are put away, a machine now and then reads an older value of a page than the one it last wrote. It happens on virtax v0.1.22 without our patches too, with no layer arriving (`VIRTAX_TRY_ARRIVING=0`): seed 461 read page 13 of machine 3 with an older value at word 173, the same through the mapping, the kernel and the module's read; and seed 448, repeated with seeds 448 to 463 beside three other runs, lost a write to page 35 of machine 1 after 481 s. It is rare: first seen only in batches that put pages away, it came later without them too, on virtax's own module as on ours (the long runs above): 2 schedules in 28,800 on ours, 1 in 43,200 on virtax's. Too few to tell whether ours loses more. A test that writes into pages being put away and nothing else (`writes_into_pages_being_put_away_are_kept`) lost nothing, so what else it needs is still open. virtax's #2225 and #2228 are close to it and are marked fixed in v0.1.22. Not reported to virtax yet.
 
-**Mistakes planted on purpose.** `test/module/planted/run` puts each of nine mistakes into the module, runs the same 400 schedules on it with no pages put away (so that virtax's own lost write cannot pass for a catch), and takes it out again.
+**Mistakes planted on purpose.** `test/module/planted/run` puts each of nine mistakes into the module, runs the same 400 schedules on it with no pages put away (so that virtax's own lost write, seen without it only about once in 14,000 schedules or fewer, is unlikely to pass for a catch in 400), and takes it out again.
 
 | Mistake | Caught? | What the test said, and after how long (with the build) |
 |---|---|---|
