@@ -29,10 +29,10 @@ server starts again, the pool cannot be read, a bring hangs. Then:
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
- worker/bin/src/learned.rs                     | 194 +------------
- worker/bin/src/link.rs                        | 110 ++++++--
+ worker/bin/src/learned.rs                     | 194 +-----------
+ worker/bin/src/link.rs                        | 110 +++++--
  worker/bin/src/link/bring_again_tests.rs      |   7 +-
- worker/bin/src/work.rs                        | 172 ++++++++----
+ worker/bin/src/work.rs                        | 176 ++++++++---
  worker/bin/src/work/switch.rs                 |   2 +-
  worker/bin/src/work/tests.rs                  |   8 +
  worker/bin/src/work/tests/hibernation.rs      |  57 +++-
@@ -48,20 +48,20 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  worker/kernel/tests/memory/mapping.rs         |  11 +
  worker/kernel/tests/memory/used.rs            |   9 +-
  worker/kernel/zig/Layer.zig                   |  20 +-
- worker/kernel/zig/Memory.zig                  |  16 ++
+ worker/kernel/zig/Memory.zig                  |  16 +
  worker/kernel/zig/storage.zig                 |  15 +-
  .../proto/virtax/storage/storage.proto        |   4 +
- worker/storage/src/engine/memory.rs           |  32 ++-
+ worker/storage/src/engine/memory.rs           |  32 +-
  worker/storage/src/engine/state.rs            |   6 +-
- worker/storage/src/learned.rs                 | 204 ++++++++++++++
+ worker/storage/src/learned.rs                 | 204 +++++++++++++
  worker/storage/src/lib.rs                     |   1 +
  worker/storage/src/orders.rs                  |  14 +-
- worker/storage/src/vhost/lost.rs              | 107 ++++++++
- worker/storage/src/vhost/mapped.rs            | 128 ++++++++-
+ worker/storage/src/vhost/lost.rs              | 107 +++++++
+ worker/storage/src/vhost/mapped.rs            | 128 +++++++-
  worker/storage/src/vhost/mod.rs               |  13 +
- worker/storage/src/vhost/queue.rs             | 258 +++++++++++++++---
- worker/storage/src/vhost/queue_tests.rs       |  36 ++-
- worker/storage/src/vhost/request.rs           |  63 +++--
+ worker/storage/src/vhost/queue.rs             | 277 +++++++++++++++---
+ worker/storage/src/vhost/queue_tests.rs       |  62 +++-
+ worker/storage/src/vhost/request.rs           |  63 ++--
  .../storage/src/vhost/request/once_tests.rs   |  75 ++++-
  worker/storage/src/vhost/tests.rs             |   3 +
  worker/storage/src/wire.rs                    |  98 +++++--
@@ -69,7 +69,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  worker/storage/tests/engine/arriving.rs       |  40 ++-
  worker/storage/tests/server.rs                |   3 +
  worker/try/stand-in/src/link.rs               |   1 +
- 40 files changed, 1478 insertions(+), 415 deletions(-)
+ 40 files changed, 1514 insertions(+), 428 deletions(-)
  create mode 100644 worker/storage/src/learned.rs
  create mode 100644 worker/storage/src/vhost/lost.rs
 
@@ -467,7 +467,7 @@ index 8fcbcec81987eef922c0134487b18421b46b2e0c..a09d82f06a53f694b7867c681749be26
  
  async fn here(cluster: &Local, heard: &Hearing, layer: &str) {
 diff --git a/worker/bin/src/work.rs b/worker/bin/src/work.rs
-index 8b5030be5215edd7eab9803476376b4b6ff21607..813df02bc0cbddffe53122d186b295eb6b5c8086 100644
+index 8b5030be5215edd7eab9803476376b4b6ff21607..a6c5dd734a424682c45f987c7e6482ebffa90826 100644
 --- a/worker/bin/src/work.rs
 +++ b/worker/bin/src/work.rs
 @@ -378,7 +378,18 @@ enum Enough<'a> {
@@ -666,6 +666,17 @@ index 8b5030be5215edd7eab9803476376b4b6ff21607..813df02bc0cbddffe53122d186b295eb
          }
          Ok(lacking)
      }
+@@ -9162,8 +9223,8 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
+         else {
+             return Ok(());
+         };
+-        if run.iter().any(|layer| self.arrives(layer)) {
+-            tracing::debug!(%id, "layers of its memory are not merged while one of them is still on its way here");
++        if run.iter().any(|layer| self.misses(layer)) {
++            tracing::debug!(%id, "layers of its memory are not merged while something of one of them is not here");
+             return Ok(());
+         }
+         let merged = MemoryLayerName::from(fresh(&id.0));
 @@ -9794,31 +9855,25 @@ impl<C: Cluster, P: Processes> Hand<C, P> {
                  tracing::info!(%layer, "a layer of memory is being brought already; it is waited for, not ordered again");
                  continue;
@@ -2099,7 +2110,7 @@ index c55e0f25758b2423825f22bfd77f0f5d36ae5084..282c7aa850ec1728153ad55b1dab6dbb
          // memory says was answered, and what the region marks in flight is
          // taken again, in the order it was first taken.
 diff --git a/worker/storage/src/vhost/queue.rs b/worker/storage/src/vhost/queue.rs
-index a0e22cb8d9123940ed06f911dbce246d2e8abc1f..098f43f892b3a3661147163e2b3b094f1c570892 100644
+index a0e22cb8d9123940ed06f911dbce246d2e8abc1f..36ac13040282e4457abc2710928117cede55d31c 100644
 --- a/worker/storage/src/vhost/queue.rs
 +++ b/worker/storage/src/vhost/queue.rs
 @@ -2,6 +2,7 @@ use std::os::fd::AsRawFd;
@@ -2159,7 +2170,7 @@ index a0e22cb8d9123940ed06f911dbce246d2e8abc1f..098f43f892b3a3661147163e2b3b094f
  }
  
  /// A ring's start with the vmm's region: its part of it, the heads it marks
-@@ -49,36 +83,58 @@ pub struct Tracking {
+@@ -49,38 +83,57 @@ pub struct Tracking {
  
  /// The descriptors of the chain at `head` of a ring of `size` whose table is
  /// at `table`, an indirect table followed as the ring's own: for a request
@@ -2180,59 +2191,69 @@ index a0e22cb8d9123940ed06f911dbce246d2e8abc1f..098f43f892b3a3661147163e2b3b094f
 -        memory
 -            .read_obj(GuestAddress(table.checked_add(u64::from(index) * 16)?))
 -            .ok()
+-    };
+-    let first = read(table, head).filter(|_| head < size)?;
+-    // A chain in the ring is no longer than the ring, one through an
+-    // indirect table no longer than the device takes.
+-    let (table, entries, most, mut at) = match first.refers_to_indirect_table() {
+-        true => {
+-            let entries = u16::try_from(first.len() / 16).ok()?;
+-            (first.addr().0, entries, CHAIN_MOST, 0)
+-        }
+-        false => (table, size, usize::from(size), head),
 +        let at = table.checked_add(u64::from(index) * 16)?;
 +        memory.read_obj(GuestAddress(at)).ok()
-+    };
-+    let mut chain = Vec::new();
-+    if head >= size {
-+        return Chain::Cut(chain);
-+    }
-+    let Some(first) = read(table, head) else {
-+        return Chain::Cut(chain);
      };
--    let first = read(table, head).filter(|_| head < size)?;
-     // A chain in the ring is no longer than the ring, one through an
-     // indirect table no longer than the device takes.
-     let (table, entries, most, mut at) = match first.refers_to_indirect_table() {
-         true => {
--            let entries = u16::try_from(first.len() / 16).ok()?;
-+            let Ok(entries) = u16::try_from(first.len() / 16) else {
-+                return Chain::Cut(chain);
-+            };
-+            if !mapped.ready(memory, [(first.addr().0, u64::from(first.len()))]) {
-+                return Chain::Lost;
-+            }
-             (first.addr().0, entries, CHAIN_MOST, 0)
-         }
-         false => (table, size, usize::from(size), head),
-     };
--    let mut chain = Vec::new();
-     loop {
+     let mut chain = Vec::new();
+-    loop {
 -        let descriptor = read(table, at)?;
 -        if chain.len() >= most || descriptor.refers_to_indirect_table() {
 -            return None;
++    // A chain in the ring is no longer than the ring, one that goes on through
++    // an indirect table no longer than the device takes.
++    let (mut table, mut entries, mut most, mut at) = (table, size, usize::from(size), head);
++    let mut indirect = false;
++    while at < entries {
 +        if chain.len() >= most {
-+            return match first.refers_to_indirect_table() {
++            return match indirect {
 +                true => Chain::Long,
 +                false => Chain::Cut(chain),
 +            };
-         }
-+        let Some(descriptor) = read(table, at).filter(|read| !read.refers_to_indirect_table())
-+        else {
-+            return Chain::Cut(chain);
++        }
++        let Some(descriptor) = read(table, at) else {
++            break;
 +        };
-         let next = descriptor.has_next().then(|| descriptor.next());
++        if descriptor.refers_to_indirect_table() {
++            let Ok(within) = u16::try_from(descriptor.len() / 16) else {
++                break;
++            };
++            if indirect || descriptor.len() % 16 != 0 {
++                break;
++            }
++            let (start, length) = (descriptor.addr().0, u64::from(descriptor.len()));
++            if !mapped.ready(memory, [(start, length)]) {
++                return Chain::Lost;
++            }
++            (table, entries, most, at) = (start, within, CHAIN_MOST, 0);
++            indirect = true;
++            continue;
+         }
+-        let next = descriptor.has_next().then(|| descriptor.next());
          chain.push(descriptor);
-         match next {
-             Some(next) if next < entries => at = next,
+-        match next {
+-            Some(next) if next < entries => at = next,
 -            Some(_) => return None,
 -            None => return Some(chain),
-+            Some(_) => return Chain::Cut(chain),
-+            None => return Chain::Read(chain),
++        if !descriptor.has_next() {
++            return Chain::Read(chain);
          }
++        at = descriptor.next();
      }
++    Chain::Cut(chain)
  }
-@@ -119,18 +175,27 @@ type Taken = Vec<(u16, Vec<Descriptor>)>;
+ 
+ #[cfg(test)]
+@@ -119,18 +172,27 @@ type Taken = Vec<(u16, Vec<Descriptor>)>;
  /// more may wait. A pass
  /// that took a ring's worth says more wait with the guest's notifications
  /// still off, so that what it took is carried out before the next pass,
@@ -2263,7 +2284,7 @@ index a0e22cb8d9123940ed06f911dbce246d2e8abc1f..098f43f892b3a3661147163e2b3b094f
          let descriptors: Vec<Descriptor> = chain.take(CHAIN_MOST + 1).collect();
          if descriptors.len() > CHAIN_MOST {
              return Err(Broken::Chain {
-@@ -229,9 +294,13 @@ impl<B: Block> Shared<B> {
+@@ -229,9 +291,13 @@ impl<B: Block> Shared<B> {
              #[cfg(feature = "testing")]
              super::ending::reached(super::ending::Point::Written);
              drop(serving_for);
@@ -2280,7 +2301,7 @@ index a0e22cb8d9123940ed06f911dbce246d2e8abc1f..098f43f892b3a3661147163e2b3b094f
              }
              if let Some(done) = done {
                  done();
-@@ -241,30 +310,121 @@ impl<B: Block> Shared<B> {
+@@ -241,30 +307,121 @@ impl<B: Block> Shared<B> {
  
      fn take(self: &Arc<Self>) -> Result<bool, Broken> {
          let memory = self.serving.memory.as_ref();
@@ -2413,7 +2434,7 @@ index a0e22cb8d9123940ed06f911dbce246d2e8abc1f..098f43f892b3a3661147163e2b3b094f
                      tracing::error!(
                          queue = self.index,
                          head,
-@@ -273,14 +433,14 @@ impl<B: Block> Shared<B> {
+@@ -273,14 +430,14 @@ impl<B: Block> Shared<B> {
                  }
              }
          }
@@ -2430,7 +2451,7 @@ index a0e22cb8d9123940ed06f911dbce246d2e8abc1f..098f43f892b3a3661147163e2b3b094f
              match asked.order() {
                  Order::Goes => self.carry_out(head, descriptors, asked, None),
                  Order::Changes { flush } => {
-@@ -371,6 +531,8 @@ impl Running {
+@@ -371,6 +528,8 @@ impl Running {
              settled: Condvar::new(),
              tracked,
              counter: AtomicU64::new(counter),
@@ -2439,7 +2460,7 @@ index a0e22cb8d9123940ed06f911dbce246d2e8abc1f..098f43f892b3a3661147163e2b3b094f
          });
          let stopping = stop.try_clone()?;
          let thread = std::thread::Builder::new()
-@@ -400,7 +562,14 @@ impl Running {
+@@ -400,7 +559,14 @@ impl Running {
  fn run<B: Block>(shared: &Arc<Shared<B>>, kick: &EventFd, stop: &EventFd) -> u16 {
      let mut ready = true;
      let mut broken = false;
@@ -2454,7 +2475,7 @@ index a0e22cb8d9123940ed06f911dbce246d2e8abc1f..098f43f892b3a3661147163e2b3b094f
          while ready && !broken {
              match shared.take() {
                  Ok(more) => ready = more,
-@@ -421,9 +590,26 @@ fn run<B: Block>(shared: &Arc<Shared<B>>, kick: &EventFd, stop: &EventFd) -> u16
+@@ -421,9 +587,26 @@ fn run<B: Block>(shared: &Arc<Shared<B>>, kick: &EventFd, stop: &EventFd) -> u16
                  events: libc::POLLIN,
                  revents: 0,
              },
@@ -2484,10 +2505,13 @@ index a0e22cb8d9123940ed06f911dbce246d2e8abc1f..098f43f892b3a3661147163e2b3b094f
              if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                  continue;
 diff --git a/worker/storage/src/vhost/queue_tests.rs b/worker/storage/src/vhost/queue_tests.rs
-index 85cec492cccba3f47d801d1d5ea9bd7cff65af07..daec8b79b3b29d7a46c8d8aed371048a4caf1659 100644
+index 85cec492cccba3f47d801d1d5ea9bd7cff65af07..db05177f165b8b1b930d52ec586976896ae4dfdb 100644
 --- a/worker/storage/src/vhost/queue_tests.rs
 +++ b/worker/storage/src/vhost/queue_tests.rs
-@@ -3,7 +3,8 @@ use std::cell::RefCell;
+@@ -1,9 +1,11 @@
+ use std::cell::RefCell;
+ 
++use virtio_queue::desc::split::Descriptor;
  use virtio_queue::{Queue, QueueT};
  use vm_memory::{Bytes as _, GuestAddress, GuestMemoryMmap};
  
@@ -2497,7 +2521,7 @@ index 85cec492cccba3f47d801d1d5ea9bd7cff65af07..daec8b79b3b29d7a46c8d8aed371048a
  
  /// The ring the vmm gives a disk.
  const SIZE: u16 = 256;
-@@ -90,7 +91,7 @@ fn a_pass_takes_at_most_a_ring_s_worth_whatever_the_guest_goes_on_writing() {
+@@ -90,7 +92,7 @@ fn a_pass_takes_at_most_a_ring_s_worth_whatever_the_guest_goes_on_writing() {
              }
          }));
      });
@@ -2506,7 +2530,7 @@ index 85cec492cccba3f47d801d1d5ea9bd7cff65af07..daec8b79b3b29d7a46c8d8aed371048a
      POPPED.with(|popped| *popped.borrow_mut() = None);
      assert_eq!(taken.len(), usize::from(SIZE), "a ring's worth in a pass");
      assert!(more, "and more said to wait");
-@@ -127,14 +128,14 @@ fn a_chain_as_long_as_the_device_takes_is_taken_and_a_longer_one_breaks_the_queu
+@@ -127,14 +129,14 @@ fn a_chain_as_long_as_the_device_takes_is_taken_and_a_longer_one_breaks_the_queu
      indirect(&memory, most, most);
      offer(&memory, 0, 0);
      let mut queue = queue();
@@ -2523,7 +2547,7 @@ index 85cec492cccba3f47d801d1d5ea9bd7cff65af07..daec8b79b3b29d7a46c8d8aed371048a
          Err(Broken::Chain { head: 0, most }) if most == CHAIN_MOST => {}
          other => panic!(
              "the queue is broken: {:?}",
-@@ -151,14 +152,29 @@ fn a_chain_taken_again_is_held_to_what_the_device_takes() {
+@@ -151,14 +153,54 @@ fn a_chain_taken_again_is_held_to_what_the_device_takes() {
      let most = u16::try_from(CHAIN_MOST).expect("a u16");
      let memory = memory();
      indirect(&memory, most + 1, most + 1);
@@ -2543,6 +2567,31 @@ index 85cec492cccba3f47d801d1d5ea9bd7cff65af07..daec8b79b3b29d7a46c8d8aed371048a
 +        panic!("as long as the device takes, in a larger table");
 +    };
 +    assert_eq!(chain.len(), CHAIN_MOST);
++}
++
++/// A request may begin in the ring and go on in an indirect table: read by its
++/// head alone it is the same as read from the ring.
++#[test]
++fn a_chain_that_goes_on_in_an_indirect_table_is_read_whole() {
++    let memory = memory();
++    indirect(&memory, 3, 3);
++    let table = 48;
++    descriptor(&memory, TABLE, INDIRECT, table, REFERS, 0);
++    descriptor(&memory, TABLE + 2 * 16, BUFFERS, 16, NEXT, 3);
++    descriptor(&memory, TABLE + 3 * 16, INDIRECT, table, REFERS, 0);
++    offer(&memory, 0, 2);
++    let (taken, _) = pass(&mut queue(), &memory, None).expect("a pass");
++    let Chain::Read(chain) = chain_at(&memory, &Mapped::default(), TABLE, SIZE, 2) else {
++        panic!("the chain is one the ring could have given");
++    };
++    let told = |chain: &[Descriptor]| -> Vec<(u64, u32, bool)> {
++        chain
++            .iter()
++            .map(|part| (part.addr().0, part.len(), part.is_write_only()))
++            .collect()
++    };
++    assert_eq!(chain.len(), 4);
++    assert_eq!(told(&chain), told(&taken[0].1));
 +}
 +
 +/// Of a machine some of whose memory may be missing, a pass takes the heads

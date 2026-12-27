@@ -1410,10 +1410,10 @@ index d8ff3de3c771d2eacf3450cf79fd2b055bad8f7b..f5f425c1e39b5878068fa30004d7a06b
      }
  }
 diff --git a/worker/kernel/zig/control.zig b/worker/kernel/zig/control.zig
-index 37c8d149e2dc6b0e12addfb463b6144d41f0f210..490e97c31205898716618e3821e6eeaf17b5e461 100644
+index 4dd3cec9e594212661926535c85ddadfcb6469d9..46f15c5205e6a2822011c3addeea022dbc1b6261 100644
 --- a/worker/kernel/zig/control.zig
 +++ b/worker/kernel/zig/control.zig
-@@ -192,6 +192,23 @@ fn writtenPages(argument: *abi.Written) c_int {
+@@ -197,6 +197,23 @@ fn writtenPages(argument: *abi.Written) c_int {
      return done(argument);
  }
  
@@ -1437,7 +1437,7 @@ index 37c8d149e2dc6b0e12addfb463b6144d41f0f210..490e97c31205898716618e3821e6eeaf
  /// The most regions told in one call, so that the module's buffer for them
  /// stays small (about 1.5 MiB): a caller asks again from where it got to.
  const most_listed = 4096;
-@@ -344,6 +361,7 @@ export fn virtax_control_ioctl(command: u32, argument: [*]u8) callconv(.c) c_int
+@@ -349,6 +366,7 @@ export fn virtax_control_ioctl(command: u32, argument: [*]u8) callconv(.c) c_int
      if (command == abi.control.read) return readPages(@ptrCast(@alignCast(argument)));
      if (command == abi.control.write) return writePages(@ptrCast(@alignCast(argument)));
      if (command == abi.control.written) return writtenPages(@ptrCast(@alignCast(argument)));

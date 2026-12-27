@@ -322,10 +322,10 @@ index 4a25397b6662f460f4a031726d1b23b0fd7da4d9..d8ff3de3c771d2eacf3450cf79fd2b05
      }
  }
 diff --git a/worker/kernel/zig/control.zig b/worker/kernel/zig/control.zig
-index ba6f72b4470ca92335514eff00ee3a84def8a70d..37c8d149e2dc6b0e12addfb463b6144d41f0f210 100644
+index 823c9af0827e8f23b2c470d9032b9102a0c9b141..4dd3cec9e594212661926535c85ddadfcb6469d9 100644
 --- a/worker/kernel/zig/control.zig
 +++ b/worker/kernel/zig/control.zig
-@@ -282,6 +282,12 @@ fn giveUpLayer(argument: *abi.GiveUp) c_int {
+@@ -287,6 +287,12 @@ fn giveUpLayer(argument: *abi.GiveUp) c_int {
      return done(argument);
  }
  
@@ -338,7 +338,7 @@ index ba6f72b4470ca92335514eff00ee3a84def8a70d..37c8d149e2dc6b0e12addfb463b6144d
  /// Finds the region under the module's lock and pins it, so that it is not
  /// removed, then reads it without that lock: the pages are copied to the
  /// caller, which may fault on a region's mapping, and such a fault takes the
-@@ -369,6 +375,7 @@ fn locked(command: u32, argument: [*]u8) c_int {
+@@ -374,6 +380,7 @@ fn locked(command: u32, argument: [*]u8) c_int {
          abi.control.put_away => putAway(@ptrCast(@alignCast(argument))),
          abi.control.held => Away.held(@ptrCast(@alignCast(argument))),
          abi.control.give_up => giveUpLayer(@ptrCast(@alignCast(argument))),
