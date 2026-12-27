@@ -1,5 +1,5 @@
 #!/bin/bash
-# virtax's own soak of sleeping and waking (worker/try/hibernation-soak of v0.1.21, unchanged) on our one server. It
+# virtax's own soak of sleeping and waking (worker/try/hibernation-soak of v0.1.22, unchanged) on our one server. It
 # walks machines at random through sleeps, wakes, pauses, stops, points and starts from them, and after each step
 # checks every page of the memory it wrote, that the machine went on from where it was, its disk and its clock.
 # Run on the server as root, with vx set up and no machine on the cluster:
@@ -12,7 +12,7 @@ set -euo pipefail
 minutes=${1:-20} seed=${2:-1}
 at=$(mktemp -d /root/soak.XXXXXX)
 trap 'rm -rf "$at"' EXIT
-from=https://raw.githubusercontent.com/boxd-sh/virtax/v0.1.21/worker/try
+from=https://raw.githubusercontent.com/boxd-sh/virtax/v0.1.22/worker/try
 curl -fsS --retry 3 -o "$at/hibernation-soak" "$from/hibernation-soak"
 curl -fsS --retry 3 -o "$at/alone.sh" "$from/alone.sh"
 (cd "$at" && sha256sum -c --quiet) <<'SUMS'
