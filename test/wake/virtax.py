@@ -8,8 +8,12 @@ tag = f"waketest-{int(time.time())}"
 made_machines, made_disks = [], []
 
 
-def vx(*args, check=True):
-    done = subprocess.run(["vx", *args], text=True, capture_output=True)
+def vx(*args, check=True, timeout=600):
+    try:
+        done = subprocess.run(["vx", *args], text=True, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # A test that hangs says nothing; one that fails keeps the logs.
+        raise RuntimeError(f"vx {' '.join(args)}: no answer in {timeout} s")
     if check and done.returncode:
         raise RuntimeError(f"vx {' '.join(args)}: {done.stdout}{done.stderr}")
     return done

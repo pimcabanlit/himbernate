@@ -131,8 +131,24 @@ def killed(unit):
         subprocess.run(["systemctl", "kill", "--kill-whom=main", "-s", "KILL", unit], check=True)
         began = time.monotonic()
         answers(it)
-        turns = check(it, f"after {unit} was killed")
+        # Memory that has not arrived waits for the storage server, so a read of it waits as long as the server is
+        # down, and systemd starts it again later after each kill (virtax's unit: 2 s, growing to 60 s). A read
+        # that gets no answer is asked again; a wrong byte still ends the test.
+        until = began + 180
+        while True:
+            try:
+                turns = check(it, f"after {unit} was killed")
+                break
+            except RuntimeError as error:
+                if "does not answer" not in str(error) or time.monotonic() > until:
+                    raise
+                time.sleep(1)
         took = time.monotonic() - began
+        shown = subprocess.run(["systemctl", "show", unit, "-p", "ActiveEnterTimestampMonotonic", "-p", "NRestarts"],
+                               text=True, capture_output=True).stdout
+        values = dict(line.split("=", 1) for line in shown.split())
+        back = int(values.get("ActiveEnterTimestampMonotonic", "0")) / 1e6 - began
+        again = f"systemd started it again {back:.1f} s after the kill" if back > 0 else "read before systemd started it again"
         change(it, round)
         until = time.monotonic() + 60
         while check(it, "and on") <= turns:
@@ -140,7 +156,8 @@ def killed(unit):
                 raise SystemExit("  the program in the machine no longer goes on")
             time.sleep(0.5)
         print(f"  {unit} killed {'after its memory was whole' if whole else 'halfway'}: every byte is right, "
-              f"read {took:.1f} s later, and the machine goes on", flush=True)
+              f"read {took:.1f} s later, and the machine goes on ({again}, restart "
+              f"{values.get('NRestarts', '?')})", flush=True)
         time.sleep(5)
 
 
