@@ -349,7 +349,7 @@ function credits(t) {
   write('<theirs>virtax</theirs>, by its team at boxd', mix(960, 470, joined), 676, 46, { align: 'center', bold: true, alpha });
   if (joined > 0) {
     panel(mix(1000, 800, joined), 584, mix(300, 970, joined), 152, alpha * joined, 'rgb(74,52,22)', COLOR.ours);
-    write('<ours>New: both inside virtax’s kernel module,</ours>', 1285, 648, 36, { align: 'center', bold: true, alpha: alpha * ease((at - 5.5) / 0.4) });
+    write('<ours>Ours: both inside virtax’s kernel module,</ours>', 1285, 648, 36, { align: 'center', bold: true, alpha: alpha * ease((at - 5.5) / 0.4) });
     write('where machines and their copies share memory', 1285, 698, 36, { align: 'center', alpha: alpha * ease((at - 5.5) / 0.4) });
     for (const x of [530, 1390]) { draw.strokeStyle = COLOR.ours; draw.lineWidth = 5; draw.globalAlpha = alpha * joined; draw.beginPath(); draw.moveTo(x, 412); draw.bezierCurveTo(x, 500, 1285, 470, 1285, mix(420, 582, joined)); draw.stroke(); }
   }

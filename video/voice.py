@@ -54,7 +54,7 @@ LINES = [
     ("answers", 10.4, "Some web requests were slow: seven of forty five, after only twenty idle seconds. After seventy five seconds, none of thirty.", 18.7),
     ("answers", 19.2, "The script, and all the results, are in the repo.", 23.6),
     ("credits", 0.5, "Starting early is not our idea, and neither is learning what comes first.", 5.4),
-    ("credits", 5.2, "New is having both in virtax, with memory shared between copies.", 9.9),
+    ("credits", 5.2, "What we built is both, inside virtax, with memory shared between copies.", 9.9),
     ("end", 0.5, "A machine does not need all its memory to answer. Only what it uses first.", 5.4),
 ]
 # Names the tokenizer does not say right.
