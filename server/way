@@ -4,8 +4,11 @@
 #   server/way released              virtax as released
 #   server/way early DIRECTORY       our build (scripts/pack), without learning
 #   server/way learning DIRECTORY    our build as it is
+#   server/way sealed DIRECTORY      our build as it is, sealing memory in the pool with the key in /root/virtax/memory.key
 set -euo pipefail
 config=/etc/virtax/worker.toml
+storage=/etc/virtax/storage.toml
+key=/root/virtax/memory.key
 here=$(cd "$(dirname "$0")" && pwd)
 ours() {
     [[ $(modinfo -F version virtax_host) == *himbernate*.$(sed -nE 's/.*himbernate\.[0-9]+\.([0-9a-f]+)_all.*/\1/p' "$1/SHA256SUMS") ]] ||
@@ -13,6 +16,7 @@ ours() {
 }
 # Our settings are not known to virtax's release, so they go before it comes back.
 sed -i '/^start_early = /d; /^learn = /d' "$config"
+sed -i '/^memory_key = /d' "$storage"
 case ${1:-} in
 released) [[ $(modinfo -F version virtax_host) != *himbernate* ]] || "$here/swap" release ;;
 early)
@@ -21,6 +25,12 @@ early)
     grep -q '^learn = false$' "$config"
     ;;
 learning) ours "${2:?which directory?}" ;;
+sealed)
+    ours "${2:?which directory?}"
+    # Made here, once, and never shown: 32 bytes only root can read.
+    [ -s "$key" ] || (umask 077 && head -c 32 /dev/urandom >"$key.new" && mv "$key.new" "$key")
+    sed -i "1i memory_key = \"$key\"" "$storage"
+    ;;
 *) sed -n '2,6p' "$0"; exit 2 ;;
 esac
 # Started anew, systemd waits again from its shortest delay after a kill (the storage server's count of restarts
