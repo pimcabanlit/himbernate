@@ -83,7 +83,10 @@ A sleeping machine's memory lies in the pool as it was in the machine, guarded b
 - The machine's processor and device state, kept beside its memory, is sealed the same way as one piece, with a salt of its own; its header starts with `VXSE` instead of `VXSV`. A pin keeps it sealed on the worker's disk too, and opens it as it is read.
 - **Where the key comes from.** Every worker must hold the same key, or a machine that slept on one cannot wake on another. virtax's installer already gives every node the cluster's own key (`kek`, which virtax seals its secrets with). With `seal_memory = N` under `[cluster]`, the installer draws memory keys from it with virtax's own `kek::derive` (HKDF with SHA-256, purpose `himbernate memory key N`) and writes them into each worker's `storage.toml`, a root-only file that already holds bucket keys. No new secret travels, and a pool copied to another cluster does not open there.
 - **Changing the key.** A worker holds a list of keys, newest first: the newest seals, and a layer opens with the key its index names. Raising `seal_memory` adds a key and keeps the old ones, so nothing that slept before is lost; a key file works the same way, one key a line.
-- Without a key, layers are saved as before, and a worker with a key still brings layers saved open.
+- **No downgrade.** A worker with keys refuses a layer or a state saved open: otherwise whoever writes the pool could put an open index, with checksums anyone can work out, in a sealed one's place. `bring_open_memory` (installer: `seal_memory_brings_open`) lets it bring them, for as long as machines that slept before sealing are still asleep.
+- **No resume across a seal.** A sealed save writes a record that says nothing is done, before it seals a byte and at every flush, so a later try, sealed or not, starts again from the first piece and never takes ciphertext for memory.
+- **The state is bound to what is beside it.** A state is sealed with a key drawn for states alone (purpose `himbernate sealed state 1`), bound to its header: the point, its length, and the name, length, checksum and SHA-256 of the assets kept beside it. The assets are checked against that sum as they are read, after the state has opened.
+- Without a key, layers are saved as before.
 
 ## What could go wrong
 

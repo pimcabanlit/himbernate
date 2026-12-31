@@ -34,7 +34,7 @@ The ciphers are standard on purpose: AES-256-GCM and HKDF, as virtax already use
 - **Opened in the order it is needed.** Each 16 KiB has its own tag, matching the 16 KiB reads that wake a machine early. A page the machine waits for is opened alone, not the 1 MiB around it.
 - **Nothing can be moved or replayed.** Each 16 KiB is bound to its place, its layer and the layer's length. A save that was cut off starts again with a new salt, so a nonce is never used twice under one key.
 - **The key is already there.** `seal_memory = 1` draws one key for every worker from the cluster key virtax's installer already gives each node. No new secret is handed out, and raising the number changes the key without losing anything that slept before.
-- **The processor and device state is sealed too.**
+- **No way around it.** A worker with a key brings only what was sealed, so no one can put an unsealed copy in a sealed one's place. A save that was cut off is never continued without its key. The processor and device state is sealed too, bound to the files kept beside it.
 - **No silent mix-ups.** virtax as released finds no layer in a sealed index, and says so. It never reads sealed bytes as memory.
 
 ## What it does
@@ -110,7 +110,7 @@ server/swap ours /root/himbernate-build
 python3 test/wake/programs.py himbernate 5 redis
 ```
 
-`server/way sealed /root/himbernate-build` turns sealing on: it makes a key of 32 random bytes in `/root/virtax/memory.key` the first time, and names it as `memory_key` in `/etc/virtax/storage.toml` A cluster set up with virtax's installer needs no key file: `seal_memory = 1` under `[cluster]` gives every worker the same key, drawn from the cluster's own key that every node already holds, so no new secret is handed out, and another cluster's pool does not open. Raising it to 2 changes the key: what sleeps from then on is sealed with the new one, and what slept before still wakes. A key file can hold several keys the same way, one a line, newest first. `python3 test/seal/proof.py sealed` then plays the attacker, and `test/seal/tamper.py` is the attacker's tool. `server/swap release` puts virtax's own release back, and the same `programs.py` measures that. `[own] start_early = false` in `/etc/virtax/worker.toml` turns Himbernate off, `[own] learn = false` only the learning.
+`server/way sealed /root/himbernate-build` turns sealing on: it makes a key of 32 random bytes in `/root/virtax/memory.key` the first time, and names it as `memory_key` in `/etc/virtax/storage.toml` A cluster set up with virtax's installer needs no key file: `seal_memory = 1` under `[cluster]` gives every worker the same key, drawn from the cluster's own key that every node already holds, so no new secret is handed out, and another cluster's pool does not open. Raising it to 2 changes the key: what sleeps from then on is sealed with the new one, and what slept before still wakes. A key file can hold several keys the same way, one a line, newest first. A worker with a key refuses machines that slept unsealed: while some that slept before sealing was turned on are still asleep, `seal_memory_brings_open = true` (in a storage file, `bring_open_memory = true`) wakes them too. `python3 test/seal/proof.py sealed` then plays the attacker, and `test/seal/tamper.py` is the attacker's tool. `server/swap release` puts virtax's own release back, and the same `programs.py` measures that. `[own] start_early = false` in `/etc/virtax/worker.toml` turns Himbernate off, `[own] learn = false` only the learning.
 
 | To | Run |
 |---|---|
