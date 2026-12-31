@@ -149,7 +149,7 @@ def memory_layers(fd, segments):
 
 def main():
     pool, what, *rest = sys.argv[1:]
-    fd = os.open(pool, os.O_RDWR if what in ("change", "flip", "flip-sealed") else os.O_RDONLY)
+    fd = os.open(pool, os.O_RDWR if what in ("change", "flip", "flip-sealed", "break") else os.O_RDONLY)
     wanted = rest[0].encode() if what in ("find", "change") else None
     segments, found = scan(fd, wanted)
     layers = memory_layers(fd, segments)
@@ -183,7 +183,13 @@ def main():
             layer.write(stream, bytes([byte ^ 0x10]))
             layer.mend({layer.data_bytes // 2})
             print(f"flipped a bit of byte {layer.data_bytes // 2} of {name}'s data, and mended its checksums")
-    if what in ("change", "flip", "flip-sealed"):
+    elif what == "break":
+        # As a disk or a bucket might: a bit changed, and no checksum mended.
+        for name, layer in layers.items():
+            stream = layer.data_at + layer.data_bytes // 2
+            layer.write(stream, bytes([layer.read(stream, 1)[0] ^ 0x10]))
+            print(f"broke a bit of byte {layer.data_bytes // 2} of {name}'s data, checksums as they were")
+    if what in ("change", "flip", "flip-sealed", "break"):
         os.fsync(fd)
 
 

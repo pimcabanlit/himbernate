@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """What someone who can read or write the pool gets of a sleeping machine. On the server, as root, after server/way:
 
-    proof.py WAY
+    proof.py WAY [break]
+
+With `break`, a bit of the sleeping memory is changed and no checksum mended, as a failing disk might, whatever WAY is.
 
 A Redis machine is given a made-up value, held only in its memory, and sleeps. Then the pool is searched for the
 value. Where it is found, it is changed there, and every checksum virtax keeps of it is mended (tamper.py), and the
@@ -37,7 +39,9 @@ try:
     forget_files()
     found = int(re.search(r"found (\d+) times", pool_tool("find", value))[1])
     say(f"in the pool while it sleeps: {found}")
-    if found:
+    if sys.argv[2:] == ["break"]:
+        print(pool_tool("break").strip(), flush=True)
+    elif found:
         print(pool_tool("change", value, other).strip(), flush=True)
     else:
         print(pool_tool("flip-sealed").strip(), flush=True)
