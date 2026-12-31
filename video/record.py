@@ -49,18 +49,25 @@ def run(command, env=(), within=None):
         if within:
             os.execvp("vx", ["vx", "machine", "exec", within, "--", "sh", "-c", command])
         os.execvp("bash", ["bash", "-c", f"stty cols {COLUMNS} rows {ROWS}; {command}"])
-    wrote = b""
+    wrote, ended = b"", False
     while True:
         try:
             ready, _, _ = select.select([terminal], [], [], 60)
-            data = os.read(terminal, 65536) if ready else b""
+            # A command may say nothing for longer than a minute (a search of the whole pool): it is waited for.
+            if not ready:
+                ended = os.waitpid(child, os.WNOHANG)[0] == child
+                if ended:
+                    break
+                continue
+            data = os.read(terminal, 65536)
         except OSError:
             data = b""
         if not data:
             break
         wrote += data
         show(data.decode(errors="replace"))
-    os.waitpid(child, 0)
+    if not ended:
+        os.waitpid(child, 0)
     os.close(terminal)
     mark("over")
     return wrote.decode(errors="replace")

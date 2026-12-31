@@ -23,6 +23,10 @@ The first run of the search (`run/plain3`, our nine patches, no key) found the v
 
 The same tool against a pool file in the storage server's tests: on a layer saved open, the changed value comes back in the machine's memory; on a sealed one, it is not found, and a bit changed with its checksums mended is refused. The storage tests of patch 10 check the rest: a bit changed in a slice, two slices swapped, a worker without the key or with another, a sealed layer brought whole and brought while machines run on it, an open layer brought by a worker with a key, and a sealed processor and device state, fetched whole with the key and refused without it or changed.
 
+### A wake that fails leaves a layer in the module, on virtax as released too
+
+After the refused wake in `run/leak11` (eleventh build, sealed) and the machine removed, virtax's kernel module still held one layer of memory, 30 s later too, so `server/swap` could not change the module until the server restarted. To see whose that is, `run/leak12` broke one bit of each layer of memory in the pool with no checksum mended (`proof.py released break`, as a failing disk might) on virtax v0.1.22 as released: its wake was refused for *piece 69 does not match its checksum*, and after the machine was removed the module held one layer just the same. So it is virtax's, not ours: a layer received for a bring that never ends is not given up (the pass that gives layers up looks only at those the cluster lists here). Nothing is lost or wrong, and a restart clears it. We left virtax's behaviour as it is. The broken bits were in layers no machine had any more: the server listed no machines.
+
 ### What sealing costs a wake
 
 `run/sealtime`, on the tenth build (worker `57826e4e7c0a`), 31 December. `test/wake/compare` with `WAYS="learning sealed"`: the same build, with learning, without and with a memory key, 10 wakes each, in turns. *Big Redis* is 4 GiB in use from a pool read at 200 MB/s (`POOL_SPEED=200M`); *Redis* is 2 million keys from the pool file at the disk's own speed. Median (fewest to most).

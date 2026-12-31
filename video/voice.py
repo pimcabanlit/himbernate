@@ -18,7 +18,7 @@ RATE = 24000
 # still being said, and is said a little faster if it would not fit.
 LINES = [
     ("name", 0.3, "This is Himbernate.", 1.4),
-    ("name", 1.5, "Big machines sleep when idle, and can answer about a second after being asked.", 6.1),
+    ("name", 1.5, "Big machines sleep sealed, and answer about a second after being asked.", 6.1),
     ("request", 0.4, "These are real recordings from our server. A web server sleeps, on both.", 4.9),
     ("request", 5.0, "Someone asks for one.", 6.7),
     ("request", 7.0, "One point four seconds.", 8.8),
@@ -28,6 +28,9 @@ LINES = [
     ("kill", 8.9, "Storage comes back, and carries on.", 11.7),
     ("kill", 12.0, "Every page is checked before the machine sees it.", 15.4),
     ("kill", 15.8, "No byte is wrong.", 17.6),
+    ("sealed", 0.3, "Recorded too: someone who can read the storage, while Redis sleeps.", 4.0),
+    ("sealed", 4.2, "On virtax, they find its data, change it, and it wakes holding their change.", 8.6),
+    ("sealed", 8.8, "Himbernate seals it. Nothing is found, and one changed bit stops the wake.", 14.6),
     ("need", 0.4, "Himbernate works inside virtax, where machines share memory with their copies.", 5.2),
     ("need", 5.6, "Redis holds over two gigabytes here. One answer needs about four megabytes.", 11.3),
     ("race", 0.2, "Wake both.", 1.2),
@@ -52,7 +55,6 @@ LINES = [
     ("answers", 0.4, "First answers. A bigger Redis: twenty five times as soon. Postgres: six and a half.", 5.4),
     ("answers", 6.0, "On a fast disk, it is about three to six times.", 10.0),
     ("answers", 10.4, "A few web requests were still slow: one of forty four, and one of thirty after a longer idle time.", 18.7),
-    ("answers", 19.2, "The script, and all the results, are in the repo.", 23.6),
     ("credits", 0.5, "Starting early is not our idea, and neither is learning what comes first.", 5.4),
     ("credits", 5.2, "What we built is both, inside virtax, with memory shared between copies.", 9.9),
     ("end", 0.5, "A machine does not need all its memory to answer. Only what it uses first.", 5.4),
