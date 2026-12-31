@@ -1,5 +1,5 @@
 #!/bin/bash
-# Connects the server to this repo, so that a push to run/... runs server/job here, as root (docs/setup.md).
+# Connects the server to this repo, so that a push to run/... runs server/job here, as root.
 # Asks for the one-time token from https://github.com/pimcabanlit/himbernate/settings/actions/runners/new
 set -euo pipefail
 version=2.339.0

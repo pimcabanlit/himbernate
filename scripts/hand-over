@@ -4,7 +4,7 @@
 #   scripts/hand-over push DIRECTORY NAME     in the cloud
 #   scripts/hand-over fetch NAME DIRECTORY    in a job on the server (server/job)
 #
-# The branches go before the repo is public (docs/setup.md).
+# The branches go before the repo is public.
 set -euo pipefail
 case ${1:-} in
 push)

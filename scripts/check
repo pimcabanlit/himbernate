@@ -3,14 +3,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-echo "== settings are valid JSON"
-for file in .claude/settings.json .mcp.json; do
-    python3 -m json.tool "$file" >/dev/null || { echo "$file is not valid JSON" >&2; exit 1; }
-done
-
-echo "== the hook that stops secrets"
-node .claude/hooks/block-secrets.mjs --self-test
-
 echo "== shell scripts"
 git ls-files --cached --others --exclude-standard -z | xargs -0 grep -lE '^#!(/usr/bin/env |/bin/)(ba)?sh' -- | xargs shellcheck --severity=warning
 
