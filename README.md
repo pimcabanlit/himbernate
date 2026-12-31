@@ -8,6 +8,8 @@ When a machine wakes, it does not have to wait for gigabytes of memory to return
 
 The result: machines answer within about a second of waking, without giving up memory integrity or exposing their sleeping state to anyone who can access the storage pool.
 
+**Demo video:** VIDEO_LINK · **virtax with our ten patches on it:** [pimcabanlit/virtax](https://github.com/pimcabanlit/virtax), branch `himbernate` ([the ten commits](https://github.com/pimcabanlit/virtax/commits/himbernate))
+
 **[Sealed while it sleeps](#sealed-while-it-sleeps)** · **[Wake performance](#awake-before-its-memory-is-back)** · **[Why it is hard](#why-it-is-hard)** · **[How it works](#what-it-does)** · **[Implementation](#how-it-is-built)** · **[How to run it](#how-to-run-it)** · [What is new](#what-is-new-and-what-is-not-ours) · [Results](docs/results.md) · [Design](docs/design.md) · [Patches](patches/)
 
 ![virtax: v0.1.22 + 10 patches](docs/badges/virtax.svg) ![memory: sealed, AES-256-GCM](docs/badges/memory.svg) ![first answer: 2.7 to 31 times as soon](docs/badges/first-answer.svg) ![sealing costs: within 2% at 200 MB/s](docs/badges/sealing-costs.svg) ![attack on the pool: found 20 times, sealed 0](docs/badges/attack-on-the-pool.svg) ![wrong bytes: none, in every test](docs/badges/wrong-bytes.svg) ![virtax holiday hackathon: 2026](docs/badges/virtax-holiday-hackathon.svg)
@@ -296,3 +298,5 @@ Everything in this repository was made during the hackathon, by Pim and Claude.
 ## Licence
 
 Each patch keeps the licence of the code it changes: GPL-2.0-only for the kernel module, PolyForm Noncommercial 1.0.0 with virtax's Small Company Exception for its core, and Apache-2.0 for its SDKs, CLI and APIs. More in [`patches/README.md`](patches/README.md).
+
+Everything else we wrote, the scripts, tests, docs and video, is under the [Apache License 2.0](LICENSE), copyright 2026 team demidemi.
