@@ -23,7 +23,7 @@ A sleeping virtax machine leaves all of its memory in the pool (a file, a volume
 
 | A Redis machine holding a made-up value only in memory, asleep | virtax 0.1.22 | Himbernate, sealed |
 |---|---|---|
-| Search the storage for the value | **found 16 times**, as plain text | found 0 times |
+| Search the storage for the value | **found 20 times**, as plain text | found 0 times |
 | Change it there, and fix virtax's checksums as anyone could | **the machine wakes holding the changed value** | the wake is refused: *its index is not as it was sealed* |
 
 With a memory key, Himbernate seals each 16 KiB of a sleeping machine's memory with AES-256-GCM, under a key used for that sleep alone. Each 16 KiB carries a tag that only the key can make. It is checked as it comes back, the parts the machine is waiting for first, so a machine that wakes early still never sees a byte it didn't have. A guest can encrypt its own disks, but only the host can protect its memory while it sleeps. Sealing costs a wake little: from a pool read at 200 MB/s, a big Redis answers first in 932 ms sealed and 918 ms open. From the server's own disk, Redis answers 51 ms later sealed, and the last of its memory arrives 2.6 s later. [How this was measured](docs/results.md#sealed-memory-31-december-2026).
@@ -71,7 +71,7 @@ sequenceDiagram
 
 ## How it is built
 
-Ten patches on virtax v0.1.22, in [`patches/`](patches/): about 11,000 new lines, nearly half of them tests.
+Ten patches on virtax v0.1.22, in [`patches/`](patches/): about 11,000 new lines, nearly half of them tests. We built on 0.1.22 and did not move with each release; virtax is at 0.1.28 now, and in 0.1.28 a sleeping machine's memory still lies in the pool unsealed.
 
 | Patch | Where in virtax |
 |---|---|
