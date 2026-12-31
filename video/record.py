@@ -6,7 +6,7 @@
 It prints the recording as one line of base64 between two marks, for video/render to play at the speed it had. Nothing
 in it is acted: the commands run, and their output is what they said. Only the typing is.
 """
-import base64, json, os, pty, random, re, select, sys, time, zlib
+import base64, json, os, pty, random, re, secrets, select, sys, time, zlib
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../test/wake"))
 from kinds import Node
@@ -16,6 +16,7 @@ scene, way = sys.argv[1], sys.argv[2]
 TAKES = 7
 COLUMNS, ROWS = {"request": (54, 19)}.get(scene, (78, 18))
 events, began = [], time.monotonic()
+TAMPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../test/seal/tamper.py")
 
 
 def show(text):
@@ -48,18 +49,25 @@ def run(command, env=(), within=None):
         if within:
             os.execvp("vx", ["vx", "machine", "exec", within, "--", "sh", "-c", command])
         os.execvp("bash", ["bash", "-c", f"stty cols {COLUMNS} rows {ROWS}; {command}"])
-    wrote = b""
+    wrote, ended = b"", False
     while True:
         try:
             ready, _, _ = select.select([terminal], [], [], 60)
-            data = os.read(terminal, 65536) if ready else b""
+            # A command may say nothing for longer than a minute (a search of the whole pool): it is waited for.
+            if not ready:
+                ended = os.waitpid(child, os.WNOHANG)[0] == child
+                if ended:
+                    break
+                continue
+            data = os.read(terminal, 65536)
         except OSError:
             data = b""
         if not data:
             break
         wrote += data
         show(data.decode(errors="replace"))
-    os.waitpid(child, 0)
+    if not ended:
+        os.waitpid(child, 0)
     os.close(terminal)
     mark("over")
     return wrote.decode(errors="replace")
@@ -135,8 +143,40 @@ def killed():
     mark("end")
 
 
+def sealed():
+    """Someone who can reach the pool, against a Redis machine that sleeps: they search the pool for a value the
+    machine holds only in memory, change it there with virtax's checksums mended, and the machine is woken."""
+    it = machine("docker.io/library/redis:7", "redis-server", "--save", "", memory="1G")
+    value, other = ("HIMB-" + secrets.token_hex(6) for _ in range(2))
+    sh(it, "until redis-cli ping >/dev/null 2>&1; do sleep 0.2; done")
+    sh(it, f"redis-cli SET session:42 {value} >/dev/null")
+    vx("machine", "hibernate", it, "--wait")
+    time.sleep(3)
+    forget_files()
+    events.clear()
+    globals()["began"] = time.monotonic()
+    env = {"M": it, "V": value, "W": other, "T": f"python3 {TAMPER} /var/lib/virtax/pool.img"}
+    say("the machine sleeps; its value is held in its memory only")
+    run("$T find $V | tail -1", env)
+    time.sleep(1)
+    if way == "released":
+        run("$T change $V $W | tail -1", env)
+        time.sleep(0.5)
+        forget_files()
+        run("vx machine wake $M --wait && vx machine exec $M -- redis-cli GET session:42", env)
+    else:
+        run("$T flip-sealed | tail -1 | cut -c1-60", env)
+        time.sleep(0.5)
+        forget_files()
+        mark("wake")
+        run("timeout 15 vx machine wake $M --wait; journalctl -u virtax-worker --since -20s -o cat"
+            " | grep -o 'is not readable: .*sealed' | head -1", env)
+    time.sleep(2)
+    mark("end")
+
+
 try:
-    {"request": request, "killed": killed}[scene]()
+    {"request": request, "killed": killed, "sealed": sealed}[scene]()
 finally:
     done()
 recording = {"scene": scene, "way": way, "columns": COLUMNS, "rows": ROWS, "events": events}

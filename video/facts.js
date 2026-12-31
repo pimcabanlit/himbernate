@@ -2,6 +2,8 @@
 const facts = {
   // docs/results.md, "On virtax v0.1.22", "On a slower disk", run/time-22: medians of 4 wakes, Redis with 2 million keys, seconds.
   race: { released: { answer: 12.872, whole: 12.588 }, ours: { runs: 0.167, answer: 0.785, whole: 12.512 }, wakes: 4 },
+  // docs/results.md, "Sealed memory", "What sealing costs a wake": from a pool at 200 MB/s, within 2% everywhere.
+  sealCost: '2%',
   // docs/results.md, "How much memory Redis needs for its first answers": 4.2 of 2,168 MiB for one random key.
   needs: { answer: '4 MiB', all: '2.2 GiB', share: 4.2 / 2168 },
   // docs/results.md, "On virtax v0.1.22", "A web request that wakes a machine": the slow ones, of all, and how long

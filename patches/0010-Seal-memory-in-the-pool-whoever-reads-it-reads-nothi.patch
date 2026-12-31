@@ -1,0 +1,2388 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 30 Dec 2026 23:42:13 +0000
+Subject: [PATCH] Seal memory in the pool: whoever reads it reads nothing,
+ whoever writes it changes nothing
+
+A machine that sleeps leaves its whole memory in the pool, a file, a
+volume or a bucket, as it was in the machine: its keys, its sessions, its
+data. What guards it there is CRC-32C, which anyone who can write the pool
+can work out again, so a changed byte is woken with.
+
+With a memory key (`memory_key` in a worker's storage settings, a file of
+32 bytes), the storage server seals each 16 KiB slice of a layer of memory
+as it saves it: AES-256-GCM, with a key for the layer drawn from the
+worker's key and a salt the layer keeps (HKDF with SHA-256), the slice's
+place as its nonce, and the layer and that place bound to it. The slices'
+tags take the place of their checksums, and the index has a tag of its
+own over how the pages lie, the pieces' checksums and the salt. A sealed
+index starts with VXME: a build that knows no seals finds no layer there,
+and never hands a machine sealed bytes as its memory.
+
+As a layer comes back, each slice is opened as it is handed in, the ones
+a machine waits for first: a slice that does not open, one moved to
+another place or layer, or an index changed, fail the bring, and nothing
+of them reaches the machine. A worker without the key refuses the layer.
+A save starts again from its first piece, with a new salt, rather than
+go on from an earlier try's. A worker with a key still brings what was
+saved open.
+
+The machine's processor and device state, kept beside its memory, is
+sealed as one piece with a salt of its own (VXSE), and
+opened as it is fetched or read from a pin.
+
+A worker holds its keys newest first: the newest seals, and a layer
+opens with the key its index names, so a key is changed without losing
+what slept before (a key file holds one key a line). With virtax's
+installer, `seal_memory = N` under [cluster] draws the keys from the
+cluster's own key that every node holds already (kek::derive, purpose
+"himbernate memory key N"), and writes them in each worker's root-only
+storage.toml as `memory_keys`: every worker seals and opens alike, no
+new secret is handed out, and another cluster's pool does not open.
+
+A worker with keys brings only what was sealed: whoever writes the pool
+cannot put an open layer or state in a sealed one's place. While
+machines that slept before sealing are still asleep, bring_open_memory
+(seal_memory_brings_open in the installer) lets it bring them too. A
+sealed save writes a record of no progress, so no later try, with a key
+or without, goes on from what it sealed. A state is sealed with a key of
+its own (HKDF purpose "himbernate sealed state 1"), bound to its header:
+the point, its length, and the name, length, checksum and SHA-256 of the
+assets kept beside it, which are checked against that sum as they are
+read.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Cargo.lock                              |   2 +
+ installer/src/cluster_part.rs           |   3 +-
+ installer/src/cluster_part_tests.rs     |   5 +
+ installer/src/render.rs                 |  54 ++-
+ installer/src/spec.rs                   |  11 +
+ installer/src/tests.rs                  | 119 +++++++
+ worker/storage/Cargo.toml               |   2 +
+ worker/storage/src/config.rs            |  64 ++++
+ worker/storage/src/engine/engine.rs     |   7 +
+ worker/storage/src/engine/format.rs     | 219 +++++++++++-
+ worker/storage/src/engine/memory.rs     | 219 +++++++++++-
+ worker/storage/src/engine/mod.rs        |   1 +
+ worker/storage/src/engine/seal.rs       | 451 ++++++++++++++++++++++++
+ worker/storage/src/engine/shared.rs     |   5 +
+ worker/storage/src/engine/state.rs      | 109 +++++-
+ worker/storage/src/lib.rs               |  14 +
+ worker/storage/tests/engine.rs          |  75 ++++
+ worker/storage/tests/engine/arriving.rs | 316 +++++++++++++++++
+ worker/storage/tests/engine/pin.rs      |  50 +++
+ 19 files changed, 1694 insertions(+), 32 deletions(-)
+ create mode 100644 worker/storage/src/engine/seal.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index a93b83d61d9a3d77096cabf9fda4b90238d40d23..7bd0750b3c66dbe3d1948e086af00f582de800ba 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -6126,9 +6126,11 @@ dependencies = [
+ name = "virtax-storage"
+ version = "0.0.0"
+ dependencies = [
++ "aes-gcm 0.10.3",
+  "bytes",
+  "crc32c",
+  "getrandom 0.4.3",
++ "hkdf",
+  "libc",
+  "nix 0.32.0",
+  "opentelemetry",
+diff --git a/installer/src/cluster_part.rs b/installer/src/cluster_part.rs
+index e42e9d18b8fd4aec2e52b5358a54f1e98c12b3ba..82e9015bc8f8efeee8965bcc49a50c2825af4283 100644
+--- a/installer/src/cluster_part.rs
++++ b/installer/src/cluster_part.rs
+@@ -13,12 +13,13 @@ const EVERY_NODE: [&str; 3] = ["ssh", "at", "listen"];
+ const EVERY_WORKER: [&str; 4] = ["outside", "overcommit", "put_away", "storage"];
+ 
+ /// Of a worker's storage, what `[cluster.worker.storage]` may say.
+-const EVERY_STORAGE: [&str; 5] = [
++const EVERY_STORAGE: [&str; 6] = [
+     "local",
+     "push_before_stop",
+     "push_before_stop_seconds",
+     "target",
+     "pools",
++    "memory_key",
+ ];
+ 
+ /// Of the storage target, what every worker shares: never a host id, which is each worker's own.
+diff --git a/installer/src/cluster_part_tests.rs b/installer/src/cluster_part_tests.rs
+index 534887de733e418b3904ccbca3ece18591b5bb69..40c90873702d809fc8ebc9c8150974c85d22165a 100644
+--- a/installer/src/cluster_part_tests.rs
++++ b/installer/src/cluster_part_tests.rs
+@@ -268,6 +268,7 @@ outside = "eth1"
+ 
+ [worker.storage]
+ push_before_stop_seconds = 30
++memory_key = "/etc/virtax/memory.key"
+ 
+ [worker.storage.target]
+ host_nqn = "nqn.2014-08.example:w"
+@@ -287,6 +288,10 @@ nguid = "00000000-0000-4000-8000-0000000000cc"
+     assert_eq!(worker.outside.as_deref(), Some("eth1"));
+     assert_eq!(worker.storage.local, "/srv/storage");
+     assert_eq!(worker.storage.push_before_stop_seconds, Some(30));
++    assert_eq!(
++        worker.storage.memory_key.as_deref(),
++        Some("/etc/virtax/memory.key")
++    );
+     let target = worker.storage.target.as_ref().expect("a target");
+     assert_eq!(target.paths.len(), 1);
+     assert_eq!(target.subsystem, "nqn.2024-08.example:block");
+diff --git a/installer/src/render.rs b/installer/src/render.rs
+index f19c58a6ae89b4670914509d680196ca2b966459..1f0143b54db57b05f53ec19d1f2d2c66f8cab9fd 100644
+--- a/installer/src/render.rs
++++ b/installer/src/render.rs
+@@ -70,6 +70,7 @@ pub fn render_all(spec: &ClusterSpec, state: &ClusterState) -> Result<RenderedCl
+         });
+     }
+ 
++    let memory_keys = memory_keys(spec.cluster.seal_memory, &state.kek)?;
+     let mut workers = Vec::with_capacity(spec.worker.len());
+     for node in &spec.worker {
+         let mut own = own_for_worker(node)?;
+@@ -83,7 +84,12 @@ pub fn render_all(spec: &ClusterSpec, state: &ClusterState) -> Result<RenderedCl
+         let worker_toml = render_node_toml(&common, own)?;
+         validate_virtax_config(&node.name, &worker_toml)?;
+         validate_worker_endpoint(&node.name, &worker_toml)?;
+-        let storage_toml = render_storage_toml(node, spec.cluster.telemetry.as_ref())?;
++        let storage_toml = render_storage_toml(
++            node,
++            spec.cluster.telemetry.as_ref(),
++            &memory_keys,
++            spec.cluster.seal_memory_brings_open.unwrap_or(false),
++        )?;
+         let worker_env = render_worker_env(node)?;
+         workers.push(RenderedWorker {
+             worker_toml,
+@@ -658,6 +664,12 @@ struct StorageToml<'a> {
+     #[serde(skip_serializing_if = "Option::is_none")]
+     push_before_stop_seconds: Option<u64>,
+     #[serde(skip_serializing_if = "Option::is_none")]
++    memory_key: Option<&'a str>,
++    #[serde(skip_serializing_if = "<[_]>::is_empty")]
++    memory_keys: &'a [String],
++    #[serde(skip_serializing_if = "std::ops::Not::not")]
++    bring_open_memory: bool,
++    #[serde(skip_serializing_if = "Option::is_none")]
+     telemetry: Option<&'a TelemetrySpec>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     target: Option<&'a NvmeTargetSpec>,
+@@ -705,7 +717,41 @@ fn rendered_gcs<'a>(bucket: &'a str, prefix: &'a str, size: u64) -> RenderedStor
+     })
+ }
+ 
+-fn render_storage_toml(node: &WorkerNode, telemetry: Option<&TelemetrySpec>) -> Result<String> {
++/// Prefix of what a memory key of the cluster is drawn for, from the cluster's own key; its generation follows.
++const MEMORY_KEY: &str = "himbernate memory key ";
++
++/// The keys every worker seals memory with in the pool, newest first, when the cluster says `seal_memory`: each
++/// drawn from the cluster's own key, which every node holds already, so no key is handed out but that one, and
++/// another cluster's pool does not open here.
++fn memory_keys(generation: Option<std::num::NonZeroU32>, kek: &str) -> Result<Vec<String>> {
++    let Some(generation) = generation else {
++        return Ok(Vec::new());
++    };
++    let kek: virtax_cluster::configuration::SecretKey = toml::Value::String(kek.to_owned())
++        .try_into()
++        .context("the cluster's own key")?;
++    Ok((1..=generation.get())
++        .rev()
++        .map(|nth| {
++            virtax_cluster::kek::derive(&kek, &format!("{MEMORY_KEY}{nth}"))
++                .expose()
++                .to_owned()
++        })
++        .collect())
++}
++
++fn render_storage_toml(
++    node: &WorkerNode,
++    telemetry: Option<&TelemetrySpec>,
++    memory_keys: &[String],
++    bring_open_memory: bool,
++) -> Result<String> {
++    if node.storage.memory_key.is_some() && !memory_keys.is_empty() {
++        bail!(
++            "worker '{}' names a memory_key of its own, and the cluster says seal_memory: say one of them",
++            node.name
++        );
++    }
+     let pools = node
+         .storage
+         .pools
+@@ -750,6 +796,10 @@ fn render_storage_toml(node: &WorkerNode, telemetry: Option<&TelemetrySpec>) ->
+         chunk: node.storage.chunk,
+         queues: node.storage.queues.map(std::num::NonZero::get),
+         push_before_stop_seconds: node.storage.push_before_stop_seconds,
++        memory_key: node.storage.memory_key.as_deref(),
++        memory_keys,
++        bring_open_memory: bring_open_memory
++            && (!memory_keys.is_empty() || node.storage.memory_key.is_some()),
+         telemetry,
+         target: node.storage.target.as_ref(),
+         pools,
+diff --git a/installer/src/spec.rs b/installer/src/spec.rs
+index 8f9a3edc549cbdb95027abdedb721de0f9f9b2e4..cdd5b1dfbc7ac2ed693bc58b78fdce05c78250ac 100644
+--- a/installer/src/spec.rs
++++ b/installer/src/spec.rs
+@@ -100,6 +100,13 @@ pub struct ClusterConfig {
+     pub guest_services: Vec<toml::Value>,
+     /// Optional OpenTelemetry configuration (`[cluster.telemetry]`)
+     pub telemetry: Option<TelemetrySpec>,
++    /// Seal every sleeping machine's memory in the pool with a key drawn from the cluster's own (Himbernate): the
++    /// generation of that key, from 1. Raised, what sleeps from then on is sealed with the new key, and what slept
++    /// before still opens with the old ones, which every worker keeps.
++    pub seal_memory: Option<std::num::NonZeroU32>,
++    /// With `seal_memory`, wake machines that slept open as well, before sealing was turned on (defaults to false:
++    /// only what was sealed is brought, so no one who writes the pool can put an open layer in a sealed one's place)
++    pub seal_memory_brings_open: Option<bool>,
+     /// Whether the cluster sends boxd its usage reports (`usage_reports = false` turns them off
+     /// while a license allows it); written into every node's configuration as given
+     pub usage_reports: Option<bool>,
+@@ -423,6 +430,10 @@ pub struct WorkerStorageSpec {
+     /// Seconds the storage server keeps pushing unpushed writes to the pool on shutdown (defaults to 100)
+     #[serde(alias = "push_before_stop")]
+     pub push_before_stop_seconds: Option<u64>,
++    /// The file of the key the worker seals machines' memory with in the pool
++    /// (32 bytes, or 64 hexadecimal digits); every worker that wakes a machine
++    /// needs the key it was sealed with. Without one, memory is saved open.
++    pub memory_key: Option<String>,
+     /// Shared NVMe-oF TCP target (required when any pool uses `nguid`)
+     pub target: Option<NvmeTargetSpec>,
+     pub pools: BTreeMap<String, StoragePoolSpec>,
+diff --git a/installer/src/tests.rs b/installer/src/tests.rs
+index 45acec7f83345deff34719105d9b6f97ef4b0f36..fb955b22048c72007abfadf7e6465c3bb25e3660 100644
+--- a/installer/src/tests.rs
++++ b/installer/src/tests.rs
+@@ -501,6 +501,7 @@ local = "/mnt/nvme/storage"
+ chunk = 8388608
+ queues = 8
+ push_before_stop_seconds = 60
++memory_key = "/etc/virtax/memory.key"
+ 
+ [worker.storage.target]
+ paths = ["10.0.0.10:4420"]
+@@ -571,6 +572,11 @@ nguid = "00000000-0000-4000-8000-0000000000aa"
+             .storage_toml
+             .contains("push_before_stop_seconds = 60")
+     );
++    assert!(
++        rendered.workers[0]
++            .storage_toml
++            .contains("memory_key = \"/etc/virtax/memory.key\"")
++    );
+     assert!(rendered.workers[0].storage_toml.contains("connections = 8"));
+     assert!(
+         rendered.workers[0]
+@@ -1404,3 +1410,116 @@ at = "10.0.0.1"
+     assert_eq!(from_crlf, from_lf, "the same bytes for every host");
+     assert!(from_crlf.iter().all(|file| !file.contains('\r')));
+ }
++
++/// With `seal_memory`, every worker is given the same memory keys, drawn from the cluster's own key, newest first;
++/// another cluster's are not these, and a worker with a key file of its own is refused.
++#[test]
++fn seal_memory_gives_every_worker_the_cluster_s_memory_keys() {
++    let workers = |extra: &str| {
++        format!(
++            r#"
++[cluster]
++seal_memory = 2
++
++[[control]]
++name = "ctl-0"
++ssh = "ubuntu@10.0.0.1"
++at = "10.0.0.1"
++
++[[worker]]
++name = "worker-0"
++ssh = "ubuntu@10.0.0.2"
++at = "10.0.0.2"
++
++[worker.storage]
++local = "/mnt/nvme/storage"
++{extra}
++
++[worker.storage.target]
++paths = ["10.0.0.10:4420"]
++subsystem = "nqn.2024-08.example:block"
++host_nqn = "nqn.2014-08.example:worker-0"
++host_id = "00000000-0000-4000-8000-000000000001"
++
++[worker.storage.pools.storage-1]
++nguid = "00000000-0000-4000-8000-0000000000aa"
++
++[[worker]]
++name = "worker-1"
++ssh = "ubuntu@10.0.0.3"
++at = "10.0.0.3"
++
++[worker.storage]
++local = "/mnt/nvme/storage"
++
++[worker.storage.target]
++paths = ["10.0.0.10:4420"]
++subsystem = "nqn.2024-08.example:block"
++host_nqn = "nqn.2014-08.example:worker-1"
++host_id = "00000000-0000-4000-8000-000000000002"
++
++[worker.storage.pools.storage-1]
++nguid = "00000000-0000-4000-8000-0000000000aa"
++"#
++        )
++    };
++    let keys_of = |storage_toml: &str| -> Vec<String> {
++        let table: toml::Table = toml::from_str(storage_toml).expect("valid storage.toml");
++        table["memory_keys"]
++            .as_array()
++            .expect("memory_keys")
++            .iter()
++            .map(|key| key.as_str().expect("a key").to_owned())
++            .collect()
++    };
++    let spec = ClusterSpec::parse(&workers("")).expect("valid config");
++    let temp = TempDir::new().expect("temp dir");
++    let state = ClusterState::load_or_init(temp.path(), true).expect("init state");
++    let rendered = render_all(&spec, &state).expect("render cluster");
++    let keys = keys_of(&rendered.workers[0].storage_toml);
++    assert_eq!(keys.len(), 2);
++    assert_ne!(keys[0], keys[1]);
++    assert!(keys.iter().all(|key| key.len() == 64));
++    assert!(keys.iter().all(|key| !key.contains(&state.kek)));
++    assert_eq!(keys_of(&rendered.workers[1].storage_toml), keys);
++
++    let once = ClusterSpec::parse(&workers("").replace("seal_memory = 2", "seal_memory = 1"))
++        .expect("valid config");
++    let first = render_all(&once, &state).expect("render cluster");
++    assert_eq!(keys_of(&first.workers[0].storage_toml), keys[1..]);
++
++    let other = TempDir::new().expect("temp dir");
++    let other = ClusterState::load_or_init(other.path(), true).expect("init state");
++    let elsewhere = render_all(&spec, &other).expect("render cluster");
++    assert!(
++        keys_of(&elsewhere.workers[0].storage_toml)
++            .iter()
++            .all(|key| !keys.contains(key))
++    );
++
++    assert!(
++        !rendered.workers[0]
++            .storage_toml
++            .contains("bring_open_memory")
++    );
++    let migrating = ClusterSpec::parse(&workers("").replace(
++        "seal_memory = 2",
++        "seal_memory = 2\nseal_memory_brings_open = true",
++    ))
++    .expect("valid config");
++    let migrating = render_all(&migrating, &state).expect("render cluster");
++    assert!(
++        migrating.workers[1]
++            .storage_toml
++            .contains("bring_open_memory = true")
++    );
++
++    let without =
++        ClusterSpec::parse(&workers("").replace("seal_memory = 2", "")).expect("valid config");
++    let open = render_all(&without, &state).expect("render cluster");
++    assert!(!open.workers[0].storage_toml.contains("memory_keys"));
++
++    let both = ClusterSpec::parse(&workers("memory_key = \"/etc/virtax/memory.key\""))
++        .expect("valid config");
++    assert!(render_all(&both, &state).is_err());
++}
+diff --git a/worker/storage/Cargo.toml b/worker/storage/Cargo.toml
+index 625f23d31c3eef0af5d95a8b86f12534834bc4dc..d407c59e44d964f1b9b00704e590efec2c4d37cf 100644
+--- a/worker/storage/Cargo.toml
++++ b/worker/storage/Cargo.toml
+@@ -8,6 +8,8 @@ publish.workspace = true
+ [dependencies]
+ bytes.workspace = true
+ crc32c.workspace = true
++aes-gcm.workspace = true
++hkdf.workspace = true
+ libc.workspace = true
+ nix = { workspace = true, features = ["socket", "uio"] }
+ prost.workspace = true
+diff --git a/worker/storage/src/config.rs b/worker/storage/src/config.rs
+index 48520a4b0cd89b733b30cb59da04e9901c1a4091..b62506a3645e6ef506ff4a7716dd276d8c5f42ab 100644
+--- a/worker/storage/src/config.rs
++++ b/worker/storage/src/config.rs
+@@ -40,6 +40,8 @@ pub enum ConfigError {
+         unit = UNIT_STOPS_AT_MOST.as_secs()
+     )]
+     PushBeforeStop(u64),
++    #[error("memory keys are said either in a file (memory_key) or here (memory_keys), not both")]
++    MemoryKeys,
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -114,6 +116,34 @@ pub struct Config {
+     /// written into the pool before it stops; under the time its unit is
+     /// given to stop.
+     pub push_before_stop: Duration,
++    /// The file of the keys layers of memory are sealed with in the pool;
++    /// without one, or keys given in [`Config::memory_keys`], they are saved
++    /// as virtax saves them.
++    pub memory_key: Option<PathBuf>,
++    /// The keys layers of memory are sealed with, said here as the installer
++    /// says them, drawn from the cluster's own key: newest first.
++    pub memory_keys: GivenKeys,
++    /// With memory keys, bring layers and states saved open too, as for
++    /// machines that slept before sealing was turned on. Without it, a worker
++    /// with keys brings only what was sealed.
++    pub bring_open_memory: bool,
++}
++
++/// Keys of 64 hexadecimal digits, newest first, never shown.
++#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
++#[serde(transparent)]
++pub struct GivenKeys(Vec<String>);
++
++impl GivenKeys {
++    pub fn expose(&self) -> &[String] {
++        &self.0
++    }
++}
++
++impl std::fmt::Debug for GivenKeys {
++    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        write!(formatter, "GivenKeys({} keys)", self.0.len())
++    }
+ }
+ 
+ #[derive(Deserialize)]
+@@ -128,6 +158,11 @@ struct Written {
+     pools: BTreeMap<String, WrittenPool>,
+     telemetry: Option<virtax_program::telemetry::TelemetryConfig>,
+     push_before_stop_seconds: Option<u64>,
++    memory_key: Option<PathBuf>,
++    #[serde(default)]
++    memory_keys: GivenKeys,
++    #[serde(default)]
++    bring_open_memory: bool,
+ }
+ 
+ #[derive(Deserialize)]
+@@ -353,6 +388,9 @@ impl Config {
+                 .push_before_stop_seconds
+                 .unwrap_or(PUSH_BEFORE_STOP_SECONDS),
+         );
++        if written.memory_key.is_some() && !written.memory_keys.0.is_empty() {
++            return Err(ConfigError::MemoryKeys.into());
++        }
+         if push_before_stop > PUSH_BEFORE_STOP_MOST {
+             return Err(ConfigError::PushBeforeStop(push_before_stop.as_secs()).into());
+         }
+@@ -366,6 +404,9 @@ impl Config {
+             pools,
+             telemetry: written.telemetry,
+             push_before_stop,
++            memory_key: written.memory_key,
++            memory_keys: written.memory_keys,
++            bring_open_memory: written.bring_open_memory,
+         })
+     }
+ 
+@@ -403,6 +444,29 @@ impl From<ConfigError> for Parsed {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn memory_keys_are_said_in_a_file_or_in_the_configuration_and_never_shown() {
++        let keys = format!(
++            "memory_keys = [\"{}\", \"{}\"]",
++            "22".repeat(32),
++            "11".repeat(32)
++        );
++        let local = "node = \"worker-0\"\nlocal = \"/var/lib/virtax/storage\"\n";
++        let config = Config::parse(&format!("{keys}\n{local}"))
++            .unwrap_or_else(|_| panic!("the configuration is valid"));
++        assert_eq!(config.memory_keys.expose().len(), 2);
++        assert!(config.memory_key.is_none());
++        assert!(!format!("{config:?}").contains("2222"));
++        let file = "memory_key = \"/etc/virtax/memory.key\"";
++        assert!(matches!(
++            Config::parse(&format!("{file}\n{keys}\n{local}")),
++            Err(Parsed::Config(ConfigError::MemoryKeys))
++        ));
++        let config = Config::parse(&format!("{file}\n{local}"))
++            .unwrap_or_else(|_| panic!("the configuration is valid"));
++        assert!(config.memory_keys.expose().is_empty());
++    }
++
+     #[test]
+     fn a_configuration_names_the_target_once_and_each_pool_volume() {
+         let config = Config::parse(
+diff --git a/worker/storage/src/engine/engine.rs b/worker/storage/src/engine/engine.rs
+index 8410cf24b6ed4a8e1d0a08a11ea70f896dea11da..c668bc4434cd65e1096418a3cdaa7468538a36b6 100644
+--- a/worker/storage/src/engine/engine.rs
++++ b/worker/storage/src/engine/engine.rs
+@@ -566,6 +566,13 @@ impl Engine {
+         let _ = self.shared.identity.set(identity);
+     }
+ 
++    /// Seals every layer of memory saved from now on with the newest of
++    /// `keys`, and opens those sealed with any of them. Set once, before any
++    /// is saved.
++    pub fn seal_memory_with(&self, keys: impl Into<super::seal::MemoryKeys>) {
++        let _ = self.shared.memory_key.set(Arc::new(keys.into()));
++    }
++
+     /// A worker ordered the store named `id` known, with the volumes the
+     /// record has open on it: while the store is new, each that is not open
+     /// here and whose live layer is not in the store is not
+diff --git a/worker/storage/src/engine/format.rs b/worker/storage/src/engine/format.rs
+index be213924cedb7849d9883bfca0a0fb6bbe9f2225..83162f996e07b0334e8374f5c1da1c22bf2e9431 100644
+--- a/worker/storage/src/engine/format.rs
++++ b/worker/storage/src/engine/format.rs
+@@ -345,10 +345,22 @@ pub fn data_crc(data: &[u8]) -> u32 {
+ pub struct StateHeader {
+     pub tag: u64,
+     pub len: u64,
++    /// Of the state as it lies in the pool: sealed, if it is.
+     pub crc: u32,
+     pub assets: Option<AssetsPart>,
++    /// Of a state sealed as a layer of memory is (see [`Seal`]): its header
++    /// starts with `VXSE`, so a build without seals finds no state there.
++    pub seal: Option<Seal>,
++    /// Of a sealed state with assets beside it: SHA-256 of the assets as
++    /// they lie in the pool, bound to the state's seal with the rest of this
++    /// header ([`StateHeader::bound`]). Zeros otherwise.
++    pub assets_sum: [u8; 32],
+ }
+ 
++const STATE_SEAL_AT: usize = 120;
++const ASSETS_SUM_AT: usize =
++    STATE_SEAL_AT + super::seal::KEY_ID + super::seal::SALT + super::seal::TAG;
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct AssetsPart {
+     pub name: [u8; 64],
+@@ -360,7 +372,14 @@ impl StateHeader {
+     pub fn encode(&self) -> Vec<u8> {
+         let mut block = vec![0; BLOCK];
+         let mut put = Put { bytes: &mut block };
+-        put.bytes(0, b"VXSV");
++        put.bytes(
++            0,
++            if self.seal.is_some() {
++                b"VXSE"
++            } else {
++                b"VXSV"
++            },
++        );
+         put.u16(4, VERSION);
+         put.u64(8, self.tag);
+         put.u64(16, self.len);
+@@ -370,13 +389,55 @@ impl StateHeader {
+             put.u32(40, assets.crc);
+             put.bytes(48, &assets.name);
+         }
++        if let Some(seal) = &self.seal {
++            put.bytes(STATE_SEAL_AT, &seal.key);
++            put.bytes(STATE_SEAL_AT + super::seal::KEY_ID, &seal.salt);
++            put.bytes(
++                STATE_SEAL_AT + super::seal::KEY_ID + super::seal::SALT,
++                &seal.tag,
++            );
++            put.bytes(ASSETS_SUM_AT, &self.assets_sum);
++        }
+         sealed_block(&mut block);
+         block
+     }
+ 
++    /// What a sealed state is bound to: the point's tag, the state's length,
++    /// and all that names the assets beside it, their SHA-256 too. Whoever
++    /// changes any of it, or the assets, makes the state not open.
++    pub fn bound(&self) -> Vec<u8> {
++        let mut bound = Vec::with_capacity(8 + 8 + 8 + 4 + 64 + 32);
++        bound.extend_from_slice(&self.tag.to_le_bytes());
++        bound.extend_from_slice(&self.len.to_le_bytes());
++        let assets = self.assets.unwrap_or(AssetsPart {
++            name: [0; 64],
++            len: 0,
++            crc: 0,
++        });
++        bound.extend_from_slice(&assets.len.to_le_bytes());
++        bound.extend_from_slice(&assets.crc.to_le_bytes());
++        bound.extend_from_slice(&assets.name);
++        bound.extend_from_slice(&self.assets_sum);
++        bound
++    }
++
+     pub fn decode(block: &[u8]) -> Result<Self, FormatError> {
+-        opened_block(block, b"VXSV")?;
++        let sealed = match opened_block(block, b"VXSV") {
++            Err(FormatError::Magic) => {
++                opened_block(block, b"VXSE")?;
++                true
++            }
++            opened => opened.map(|()| false)?,
++        };
+         let get = Get { bytes: block };
++        let seal = match sealed {
++            true => Some(Seal {
++                key: get.array(STATE_SEAL_AT)?,
++                salt: get.array(STATE_SEAL_AT + super::seal::KEY_ID)?,
++                tag: get.array(STATE_SEAL_AT + super::seal::KEY_ID + super::seal::SALT)?,
++            }),
++            false => None,
++        };
+         let len = get.u64(32)?;
+         let assets = if len == 0 {
+             None
+@@ -392,6 +453,11 @@ impl StateHeader {
+             len: get.u64(16)?,
+             crc: get.u32(24)?,
+             assets,
++            seal,
++            assets_sum: match sealed {
++                true => get.array(ASSETS_SUM_AT)?,
++                false => [0; 32],
++            },
+         })
+     }
+ }
+@@ -510,8 +576,27 @@ pub struct MemoryIndex {
+     pub pages: Vec<Pages>,
+     pub crcs: Vec<u32>,
+     pub slices: Option<Slices>,
++    /// Of a layer whose slices are sealed (see `super::seal`): its slices
++    /// hold their tags, not their checksums, and its pieces' checksums are of
++    /// what was sealed.
++    pub seal: Option<Seal>,
++}
++
++/// How a sealed layer was sealed. Its index starts with `VXME`, not `VXMM`,
++/// so a build that knows no seals finds no layer there, and never hands a
++/// machine what was sealed as if it were its memory.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Seal {
++    /// Which key: see `super::seal::MemoryKey::id`.
++    pub key: [u8; super::seal::KEY_ID],
++    pub salt: [u8; super::seal::SALT],
++    /// Of the index (see [`MemoryIndex::authenticated`]).
++    pub tag: [u8; super::seal::TAG],
+ }
+ 
++const SEAL_AT: usize = 80;
++const SEAL_TAG_AT: usize = SEAL_AT + super::seal::KEY_ID + super::seal::SALT;
++
+ /// The checksum of each [`SLICE`] of a layer's data, which lie behind the
+ /// data. The index has all that a build before them reads, and where they are
+ /// in bytes that build does not look at: it reads the layer as it always did.
+@@ -528,6 +613,22 @@ impl Slices {
+         data_bytes.div_ceil(SLICE) * 4
+     }
+ 
++    /// How many bytes the tags of `data_bytes` take, sealed.
++    pub fn tag_bytes(data_bytes: u64) -> u64 {
++        data_bytes.div_ceil(SLICE) * super::seal::TAG as u64
++    }
++
++    pub fn encode_tags(tags: &[[u8; super::seal::TAG]]) -> Vec<u8> {
++        tags.concat()
++    }
++
++    pub fn decode_tags(self, body: &[u8]) -> Result<Vec<[u8; super::seal::TAG]>, FormatError> {
++        if crc(body) != self.crc {
++            return Err(FormatError::Checksum);
++        }
++        Ok(body.as_chunks().0.to_vec())
++    }
++
+     pub fn encode(sums: &[u32]) -> Vec<u8> {
+         sums.iter().flat_map(|sum| sum.to_le_bytes()).collect()
+     }
+@@ -561,6 +662,20 @@ impl MemoryIndex {
+     }
+ 
+     pub fn encode(&self) -> Vec<u8> {
++        let (mut block, body) = self.parts();
++        block.extend_from_slice(&body);
++        block.resize(Self::data_at(&self.pages) as usize, 0);
++        block
++    }
++
++    /// What the tag of a sealed index covers: its header but for that tag and
++    /// its checksum, and its body.
++    pub fn authenticated(&self) -> Vec<u8> {
++        let (block, body) = self.parts();
++        [&block[..SEAL_TAG_AT], &body].concat()
++    }
++
++    fn parts(&self) -> (Vec<u8>, Vec<u8>) {
+         let mut body = Vec::new();
+         for run in &self.pages {
+             body.extend_from_slice(&run.from.0.to_le_bytes());
+@@ -571,7 +686,14 @@ impl MemoryIndex {
+         }
+         let mut block = vec![0; BLOCK];
+         let mut put = Put { bytes: &mut block };
+-        put.bytes(0, b"VXMM");
++        put.bytes(
++            0,
++            if self.seal.is_some() {
++                b"VXME"
++            } else {
++                b"VXMM"
++            },
++        );
+         put.u16(4, VERSION);
+         put.u64(8, self.tag);
+         put.u64(16, self.pages.len() as u64);
+@@ -584,14 +706,23 @@ impl MemoryIndex {
+             put.u64(64, slices.at);
+             put.u32(72, slices.crc);
+         }
++        if let Some(seal) = self.seal {
++            put.bytes(SEAL_AT, &seal.key);
++            put.bytes(SEAL_AT + super::seal::KEY_ID, &seal.salt);
++            put.bytes(SEAL_TAG_AT, &seal.tag);
++        }
+         sealed_block(&mut block);
+-        block.extend_from_slice(&body);
+-        block.resize(Self::data_at(&self.pages) as usize, 0);
+-        block
++        (block, body)
+     }
+ 
+     pub fn decode_header(block: &[u8]) -> Result<MemoryHeader, FormatError> {
+-        opened_block(block, b"VXMM")?;
++        let sealed = match opened_block(block, b"VXMM") {
++            Err(FormatError::Magic) => {
++                opened_block(block, b"VXME")?;
++                true
++            }
++            opened => opened.map(|()| false)?,
++        };
+         let get = Get { bytes: block };
+         let header = MemoryHeader {
+             tag: get.u64(8)?,
+@@ -606,7 +737,18 @@ impl MemoryIndex {
+                 }),
+                 _ => None,
+             },
++            seal: match sealed {
++                true => Some(Seal {
++                    key: get.array(SEAL_AT)?,
++                    salt: get.array(SEAL_AT + super::seal::KEY_ID)?,
++                    tag: get.array(SEAL_TAG_AT)?,
++                }),
++                false => None,
++            },
+         };
++        if header.seal.is_some() && header.slices.is_none() {
++            return Err(FormatError::Invalid("a sealed memory layer has no tags"));
++        }
+         if get.u64(32)? != PIECE {
+             return Err(FormatError::Invalid(
+                 "a memory layer's pieces are not 1 MiB",
+@@ -649,6 +791,7 @@ impl MemoryIndex {
+             pages,
+             crcs,
+             slices: header.slices,
++            seal: header.seal,
+         })
+     }
+ }
+@@ -661,6 +804,7 @@ pub struct MemoryHeader {
+     pub data_at: u64,
+     pub crc: u32,
+     pub slices: Option<Slices>,
++    pub seal: Option<Seal>,
+ }
+ 
+ impl MemoryHeader {
+@@ -1112,6 +1256,7 @@ mod tests {
+             crcs: vec![1, 2, 3, 4],
+             slices: None,
+             pages: pages.clone(),
++            seal: None,
+         };
+         let stream = index.encode();
+         assert_eq!(stream.len() as u64, MemoryIndex::data_at(&pages));
+@@ -1123,6 +1268,66 @@ mod tests {
+         });
+     }
+ 
++    #[test]
++    fn a_sealed_memory_index_round_trips_and_a_build_without_seals_finds_none() {
++        let pages = vec![Pages {
++            from: Bytes(0),
++            size: Bytes(3 << 20),
++        }];
++        let index = MemoryIndex {
++            tag: tag("m"),
++            crcs: vec![1, 2, 3],
++            slices: Some(Slices {
++                at: 7 << 20,
++                crc: 9,
++            }),
++            pages: pages.clone(),
++            seal: Some(Seal {
++                key: [1; super::super::seal::KEY_ID],
++                salt: [2; super::super::seal::SALT],
++                tag: [3; super::super::seal::TAG],
++            }),
++        };
++        let stream = index.encode();
++        assert_eq!(&stream[..4], b"VXME");
++        let header = MemoryIndex::decode_header(&stream[..BLOCK]).expect("decodes");
++        assert_eq!(header.seal, index.seal);
++        assert_eq!(
++            MemoryIndex::decode(&header, &stream[BLOCK..]),
++            Ok(index.clone())
++        );
++        flips_are_caught(&stream, BLOCK, |bad| {
++            MemoryIndex::decode_header(bad).is_ok()
++        });
++        // What virtax as released reads: a header of another kind.
++        assert_eq!(
++            opened_block(&stream[..BLOCK], b"VXMM"),
++            Err(FormatError::Magic)
++        );
++        // The tag covers the header but for itself, and the body.
++        let covered = index.authenticated();
++        assert_eq!(covered.len(), SEAL_TAG_AT + 16 + 3 * 4);
++        let other = MemoryIndex {
++            crcs: vec![1, 2, 4],
++            ..index.clone()
++        };
++        assert_ne!(other.authenticated(), covered);
++        let retagged = MemoryIndex {
++            seal: index.seal.map(|seal| Seal {
++                tag: [4; 16],
++                ..seal
++            }),
++            ..index.clone()
++        };
++        assert_eq!(retagged.authenticated(), covered);
++        // A sealed index with no tags is no index.
++        let tagless = MemoryIndex {
++            slices: None,
++            ..index
++        };
++        assert!(MemoryIndex::decode_header(&tagless.encode()[..BLOCK]).is_err());
++    }
++
+     #[test]
+     fn small_records_round_trip_and_catch_flips() {
+         assert_eq!(decode_have(&encode_have(12)), Some(12));
+diff --git a/worker/storage/src/engine/memory.rs b/worker/storage/src/engine/memory.rs
+index 34e6c392cb4c92b38585efde215d0eb900a60c03..bcdb9e71edaa70ff572f93aa1ce807a1880df6ae 100644
+--- a/worker/storage/src/engine/memory.rs
++++ b/worker/storage/src/engine/memory.rs
+@@ -11,13 +11,14 @@ use virtax_host_module::Pages;
+ use super::cluster::{AnyLayer, Asking, MemoryLayerName, PoolName, Segment, Told};
+ use super::engine::{Engine, InUse};
+ use super::format::{
+-    BLOCK, BLOCK_U64, MemoryHeader, MemoryIndex, PIECE, SLICE, Saving, SavingPlace, SegmentKind,
+-    Slices, data_crc, slice_crcs, tag,
++    BLOCK, BLOCK_U64, MemoryHeader, MemoryIndex, PIECE, SLICE, Saving, SavingPlace, Seal,
++    SegmentKind, Slices, data_crc, slice_crcs, tag,
+ };
+ use super::pace::Pace;
+ use super::pin::Said;
+ use super::place::{PoolPlace, Stream, flush_all};
+ use super::pool::{Aside, FilePool, PoolIo};
++use super::seal::{LayerSeal, MemoryKey, TAG};
+ use super::store::escaped;
+ use super::turns::{Asked, Data, Held, Lanes, Read, Reads, STRETCH, Turn, Turns, Window};
+ use super::{EngineError, PageSink, PageSource};
+@@ -524,13 +525,36 @@ impl Engine {
+             segment: self.shared.segment,
+         };
+         let any = AnyLayer::Memory(layer.clone());
++        // With a memory key, each save seals the layer with a salt of its
++        // own: what an earlier try wrote with another is written again.
++        let sealing = match self.shared.memory_key.get().map(|keys| keys.sealing()) {
++            Some(key) => {
++                let salt = MemoryKey::salt().map_err(|error| {
++                    EngineError::Invalid(format!("no salt to seal {layer} with: {error}"))
++                })?;
++                Some((
++                    key.id(),
++                    salt,
++                    key.layer(&salt, tag(layer.as_str()), runs.total),
++                ))
++            }
++            None => None,
++        };
++        let sealed = sealing.is_some();
++        let table_bytes = match sealed {
++            true => Slices::tag_bytes(runs.total),
++            false => Slices::bytes(runs.total),
++        };
+         let resumed = self.saving(layer, sum);
+         let knows_all = resumed.is_none() && begun.is_empty();
+         let (mut done, mut places) = resumed.unwrap_or_else(|| (0, begun.clone()));
++        if sealed {
++            done = 0;
++        }
+         done = done.min(runs.total) / PIECE * PIECE;
+         let needed = layout.segments_for(slices_at);
+         let mut sliced = true;
+-        for ordinal in 0..layout.segments_for(slices_at + Slices::bytes(runs.total)) {
++        for ordinal in 0..layout.segments_for(slices_at + table_bytes) {
+             if let std::collections::btree_map::Entry::Vacant(vacant) = places.entry(ordinal) {
+                 let place = match strays.pop() {
+                     Some(stray) => {
+@@ -552,7 +576,7 @@ impl Engine {
+                             Ok(segment) => segment,
+                             // The layer is whole without the checksums of its
+                             // slices: a machine sleeps where virtax's own does.
+-                            Err(error) if ordinal >= needed => {
++                            Err(error) if ordinal >= needed && !sealed => {
+                                 tracing::info!(%layer, %error, "a layer of memory is saved without the checksums of its slices: the pool gives no room for them");
+                                 sliced = false;
+                                 break;
+@@ -576,9 +600,18 @@ impl Engine {
+                 self.save_saving(layer, sum, done, &places)?;
+             }
+         }
++        if sealed {
++            // Before a byte is sealed over what an earlier try wrote: a try
++            // after this one, with no key, starts again from the first piece.
++            self.save_saving(layer, sum, 0, &places)?;
++        }
+         let pieces = runs.total.div_ceil(PIECE);
+         let mut crcs = vec![0u32; pieces as usize];
+         let mut slices = Vec::with_capacity(runs.total.div_ceil(SLICE) as usize);
++        let mut tags: Vec<[u8; TAG]> = match sealed {
++            true => Vec::with_capacity(runs.total.div_ceil(SLICE) as usize),
++            false => Vec::new(),
++        };
+         let resumed = done / PIECE;
+         let pieces_held = &self.shared.pieces;
+         let stopped = || self.shared.is_stopped();
+@@ -650,8 +683,16 @@ impl Engine {
+                     pieces_held.give(data);
+                     return Err(error);
+                 }
++                match &sealing {
++                    Some((_, _, seal)) => {
++                        let first = piece * PIECE / SLICE;
++                        for (nth, slice) in data.chunks_mut(SLICE as usize).enumerate() {
++                            tags.push(seal.seal(first + nth as u64, slice));
++                        }
++                    }
++                    None => slices.extend(slice_crcs(&data)),
++                }
+                 crcs[piece as usize] = data_crc(&data);
+-                slices.extend(slice_crcs(&data));
+                 let data = bytes::Bytes::from(data);
+                 let mut offset = 0usize;
+                 let mut issued = Ok(());
+@@ -696,7 +737,11 @@ impl Engine {
+                     pool += waited.elapsed();
+                     mark = self.shared.pools.mark();
+                     since_flush = 0;
+-                    self.save_saving(layer, sum, (piece + 1) * PIECE, &places)?;
++                    // A sealed save is never gone on with: its record says
++                    // nothing is done, so no later try, sealed or not, takes
++                    // what it wrote for its own.
++                    let kept = if sealed { 0 } else { (piece + 1) * PIECE };
++                    self.save_saving(layer, sum, kept, &places)?;
+                 }
+                 if self.shared.is_stopped() {
+                     return Err(EngineError::Stopped);
+@@ -715,28 +760,49 @@ impl Engine {
+             return Err(error);
+         }
+         let mark = self.shared.pools.mark();
+-        let mut sums = Slices::encode(&slices);
++        let mut sums = match sealed {
++            true => Slices::encode_tags(&tags),
++            false => Slices::encode(&slices),
++        };
+         let slices = Slices {
+             at: slices_at,
+             crc: data_crc(&sums),
+         };
+         // They tell by themselves whether they are whole, so nothing waits
+-        // for them to be safe, and the layer is whole without them.
++        // for them to be safe, and the layer is whole without them; a sealed
++        // layer is nothing without its tags.
+         sums.resize(sums.len().next_multiple_of(BLOCK), 0);
+-        let slices = sliced.then_some(slices).filter(|_| {
+-            let written = layout.write(&places, slices_at, &sums, SegmentKind::Memory);
+-            written
+-                .inspect_err(|error| {
+-                    tracing::warn!(%layer, %error, "the checksums of a layer of memory's slices were not written: it is saved without them");
+-                })
+-                .is_ok()
+-        });
+-        let index = MemoryIndex {
++        let slices = match sealed {
++            true => {
++                layout.write(&places, slices_at, &sums, SegmentKind::Memory)?;
++                Some(slices)
++            }
++            false => sliced.then_some(slices).filter(|_| {
++                let written = layout.write(&places, slices_at, &sums, SegmentKind::Memory);
++                written
++                    .inspect_err(|error| {
++                        tracing::warn!(%layer, %error, "the checksums of a layer of memory's slices were not written: it is saved without them");
++                    })
++                    .is_ok()
++            }),
++        };
++        let mut index = MemoryIndex {
+             tag: tag(layer.as_str()),
+             pages: runs.pages.clone(),
+             crcs,
+             slices,
++            seal: sealing.as_ref().map(|(key, salt, _)| Seal {
++                key: *key,
++                salt: *salt,
++                tag: [0; TAG],
++            }),
+         };
++        if let Some((_, _, seal)) = &sealing {
++            let tag = seal.index_tag(&index.authenticated());
++            if let Some(kept) = index.seal.as_mut() {
++                kept.tag = tag;
++            }
++        }
+         layout.write(&places, 0, &index.encode(), SegmentKind::Memory)?;
+         flush_all(&places.values().collect::<Vec<_>>(), mark)?;
+         if let Err(error) = fs::remove_file(self.saving_path(layer)) {
+@@ -748,6 +814,7 @@ impl Engine {
+             runs = runs.pages.len(),
+             resumed_at = resumed * PIECE,
+             took = ?started.elapsed(),
++            sealed,
+             module_read_ms = ms(module),
+             pool_wait_ms = ms(pool),
+             buffers_wait_ms = ms(buffers),
+@@ -853,6 +920,24 @@ impl Engine {
+         let layout = Stream {
+             segment: self.shared.segment,
+         };
++        // A sealed layer opens with this worker's key or not at all, and
++        // every slice of it is checked against its tag as it is handed in.
++        let opening = match index.seal {
++            Some(seal) => Some(self.sealed_opening(layer, places, &header, &index, seal)?),
++            None if self
++                .shared
++                .memory_key
++                .get()
++                .is_some_and(|keys| !keys.brings_open()) =>
++            {
++                return Err(EngineError::Corrupt(
++                    AnyLayer::Memory(layer.clone()),
++                    "it was saved open, and this worker brings only sealed memory".to_owned(),
++                ));
++            }
++            None => None,
++        };
++        let opening = opening.as_ref();
+         let runs = Runs::new(index.pages);
+         let crcs = &index.crcs;
+         let runs = &runs;
+@@ -893,11 +978,20 @@ impl Engine {
+             false => Vec::new(),
+         };
+         let learned = first.len();
+-        let slices = match behind {
++        let slices = match behind && opening.is_none() {
+             true => self.slices_of(layer, places, &header),
+             false => None,
+         };
+-        let turns = Mutex::new(Turns::new(runs.total, first, slices.is_some()));
++        let in_parts = match opening {
++            Some(_) => {
++                behind
++                    && places
++                        .values()
++                        .all(|place| place.pool.reads_small_parts_well())
++            }
++            None => slices.is_some(),
++        };
++        let turns = Mutex::new(Turns::new(runs.total, first, in_parts));
+         let turns = || turns.lock().unwrap_or_else(PoisonError::into_inner);
+         // From which byte of its piece on `turn` reads, and how many.
+         let reach = |turn: &Turn| {
+@@ -921,6 +1015,10 @@ impl Engine {
+             if data.len() as u64 == runs.piece_len(piece) {
+                 return data_crc(data) == crcs[piece as usize];
+             }
++            // Each slice is checked as it is opened.
++            if opening.is_some() {
++                return true;
++            }
+             let first = ((piece * PIECE + at) / SLICE) as usize;
+             let saved = slices.as_ref().and_then(|slices| slices.get(first..));
+             saved.is_some_and(|saved| {
+@@ -943,6 +1041,14 @@ impl Engine {
+                     format!("its piece {piece} does not match its checksum"),
+                 ));
+             }
++            let opened;
++            let data = match opening {
++                Some((seal, tags)) => {
++                    opened = open_slices(any, seal, tags, piece * PIECE + at, data)?;
++                    &opened[..]
++                }
++                None => data,
++            };
+             // The rest in small steps: the kernel lets a machine have the
+             // processor at the end of a call, seldom within one.
+             let step = match behind && !turn.ahead {
+@@ -1403,6 +1509,49 @@ impl Engine {
+     /// read without the rest: none if it was saved without them, if where it
+     /// lies does not read small parts well, or if they do not read right, as
+     /// all of its pieces can be read without.
++    /// What opens the slices of `layer`, sealed as `seal` says, and their
++    /// tags, once this worker holds the key it was sealed with and its index
++    /// is as it was sealed.
++    fn sealed_opening(
++        &self,
++        layer: &MemoryLayerName,
++        places: &BTreeMap<u32, PoolPlace>,
++        header: &MemoryHeader,
++        index: &MemoryIndex,
++        seal: Seal,
++    ) -> Result<(LayerSeal, Vec<[u8; TAG]>), EngineError> {
++        let any = AnyLayer::Memory(layer.clone());
++        let refused = |why: &str| EngineError::Corrupt(any.clone(), why.to_owned());
++        let key = self
++            .shared
++            .memory_key
++            .get()
++            .ok_or_else(|| refused("it is sealed, and this worker holds no memory key"))?
++            .opening(seal.key)
++            .ok_or_else(|| refused("it is sealed with a memory key this worker does not hold"))?;
++        let data_bytes = Runs::new(index.pages.clone()).total;
++        let opens = key.layer(&seal.salt, index.tag, data_bytes);
++        if opens.index_tag(&index.authenticated()) != seal.tag {
++            return Err(refused("its index is not as it was sealed"));
++        }
++        let slices = header
++            .slices
++            .ok_or_else(|| refused("it is sealed, and has no tags"))?;
++        let layout = Stream {
++            segment: self.shared.segment,
++        };
++        let len = Slices::tag_bytes(data_bytes) as usize;
++        let mut body = vec![0; len.next_multiple_of(BLOCK)];
++        layout.read(places, slices.at, &mut body)?;
++        let tags = slices
++            .decode_tags(&body[..len])
++            .map_err(|error| refused(&format!("its tags do not read right: {error}")))?;
++        if tags.len() as u64 != data_bytes.div_ceil(SLICE) {
++            return Err(refused("it has not one tag for each slice"));
++        }
++        Ok((opens, tags))
++    }
++
+     fn slices_of(
+         &self,
+         layer: &MemoryLayerName,
+@@ -1432,6 +1581,38 @@ impl Engine {
+     }
+ }
+ 
++/// What a sealed layer's bytes from `from` of its data on, `data`, held when
++/// they were sealed: every slice they lie in opens, or none of them is used.
++fn open_slices(
++    any: &AnyLayer,
++    seal: &LayerSeal,
++    tags: &[[u8; TAG]],
++    from: u64,
++    data: &[u8],
++) -> Result<Vec<u8>, EngineError> {
++    if !from.is_multiple_of(SLICE) {
++        return Err(EngineError::Invalid(format!(
++            "{} bytes at {from} of {any} are handed in, which is not where a slice starts",
++            data.len()
++        )));
++    }
++    let mut opened = data.to_vec();
++    let first = from / SLICE;
++    for (nth, slice) in opened.chunks_mut(SLICE as usize).enumerate() {
++        let index = first + nth as u64;
++        let opens = tags
++            .get(index as usize)
++            .is_some_and(|tag| seal.open(index, slice, tag));
++        if !opens {
++            return Err(EngineError::Corrupt(
++                any.clone(),
++                format!("its slice {index} is not what was sealed there"),
++            ));
++        }
++    }
++    Ok(opened)
++}
++
+ /// How much of a pinned layer of memory is read from the pool at once.
+ const COPIED_AT_ONCE: u64 = 16 << 20;
+ 
+diff --git a/worker/storage/src/engine/mod.rs b/worker/storage/src/engine/mod.rs
+index 261c9d4c37692ada9ec2617be5b42d3021c3582d..0a3ae3c6f8763d2ee995cc6ceb5d2828f7b4193e 100644
+--- a/worker/storage/src/engine/mod.rs
++++ b/worker/storage/src/engine/mod.rs
+@@ -16,6 +16,7 @@ mod pin;
+ mod place;
+ mod pool;
+ mod room;
++pub mod seal;
+ pub mod serving;
+ mod shared;
+ mod state;
+diff --git a/worker/storage/src/engine/seal.rs b/worker/storage/src/engine/seal.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..39bd38f24cf00888182b8c88937a173781bed3ed
+--- /dev/null
++++ b/worker/storage/src/engine/seal.rs
+@@ -0,0 +1,451 @@
++//! Memory sealed in the pool: each slice of a layer of memory is encrypted,
++//! and carries a tag no one without the worker's key can make, so whoever
++//! reads the pool reads nothing of a machine's memory, and whoever writes it
++//! cannot change a byte of it unseen.
++//!
++//! Every layer is sealed with a key of its own, drawn from the worker's
++//! memory key and a salt the layer keeps, drawn anew at each save (HKDF with
++//! SHA-256). A slice's nonce is its place in the layer, and what it is bound
++//! to (the layer's tag, its length and the slice's place) is authenticated
++//! with it: a slice moved to another place, or into another layer, does not
++//! open. AES-256-GCM, as virtax seals its own secrets with (`cluster/src/kek.rs`).
++
++use std::path::Path;
++
++use aes_gcm::aead::{AeadInPlace, KeyInit};
++use aes_gcm::{Aes256Gcm, Nonce, Tag};
++use sha2::{Digest, Sha256};
++
++/// The bytes of a slice's tag.
++pub const TAG: usize = 16;
++/// The bytes of a layer's salt.
++pub const SALT: usize = 16;
++/// The bytes that name a memory key without telling it.
++pub const KEY_ID: usize = 8;
++
++const KEY_BYTES: usize = 32;
++const LAYER_KEY: &[u8] = b"himbernate sealed memory 1";
++const STATE_KEY: &[u8] = b"himbernate sealed state 1";
++const NAMED: &[u8] = b"himbernate memory key name 1";
++/// The first bytes of the nonce of a slice, and of the index's own tag: no
++/// slice has the index's.
++const OF_SLICE: [u8; 4] = [0; 4];
++const OF_INDEX: [u8; 4] = [0xff; 4];
++
++/// The keys a worker holds: the newest seals what is saved from now on, and
++/// each opens what was sealed with it, so a key is changed without a layer
++/// saved before it being lost. Newest first; never none.
++#[derive(Clone)]
++pub struct MemoryKeys {
++    keys: Vec<MemoryKey>,
++    open: bool,
++}
++
++impl std::fmt::Debug for MemoryKeys {
++    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        let ids: Vec<String> = self.keys.iter().map(|key| hex(&key.id)).collect();
++        write!(
++            formatter,
++            "MemoryKeys({}{})",
++            ids.join(", "),
++            if self.open { ", brings open" } else { "" }
++        )
++    }
++}
++
++impl From<MemoryKey> for MemoryKeys {
++    fn from(key: MemoryKey) -> Self {
++        Self {
++            keys: vec![key],
++            open: false,
++        }
++    }
++}
++
++impl From<std::sync::Arc<MemoryKey>> for MemoryKeys {
++    fn from(key: std::sync::Arc<MemoryKey>) -> Self {
++        std::sync::Arc::unwrap_or_clone(key).into()
++    }
++}
++
++impl MemoryKeys {
++    /// The keys in the file at `path`: 32 bytes, or one key a line as 64
++    /// hexadecimal digits, newest first; a line empty or starting with `#`
++    /// says nothing.
++    pub fn load(path: &Path) -> Result<Self, String> {
++        let read = std::fs::read(path).map_err(|error| {
++            format!("the memory key {} cannot be read: {error}", path.display())
++        })?;
++        if let Ok(key) = <[u8; KEY_BYTES]>::try_from(&read[..]) {
++            return Ok(MemoryKey::new(key).into());
++        }
++        let text = std::str::from_utf8(&read).map_err(|_| {
++            format!(
++                "the memory key {} is not 32 bytes, nor keys of 64 hexadecimal digits",
++                path.display()
++            )
++        })?;
++        let lines: Vec<&str> = text
++            .lines()
++            .map(str::trim)
++            .filter(|line| !line.is_empty() && !line.starts_with('#'))
++            .collect();
++        Self::from_hex(&lines).map_err(|why| format!("the memory key {}: {why}", path.display()))
++    }
++
++    /// Keys of 64 hexadecimal digits each, newest first.
++    pub fn from_hex<T: AsRef<str>>(written: &[T]) -> Result<Self, String> {
++        let keys = written
++            .iter()
++            .enumerate()
++            .map(|(nth, text)| {
++                MemoryKey::from_hex(text.as_ref())
++                    .ok_or_else(|| format!("key {} is not 64 hexadecimal digits", nth + 1))
++            })
++            .collect::<Result<Vec<_>, _>>()?;
++        if keys.is_empty() {
++            return Err("there is no key".to_owned());
++        }
++        for (nth, key) in keys.iter().enumerate() {
++            if keys[..nth].iter().any(|before| before.id == key.id) {
++                return Err(format!("key {} is said twice", nth + 1));
++            }
++        }
++        Ok(Self { keys, open: false })
++    }
++
++    /// Brings layers and states saved open as well: for as long as machines
++    /// that slept before sealing was turned on are still asleep. Without it,
++    /// only what was sealed is brought, and whoever writes the pool cannot
++    /// put an open layer in a sealed one's place.
++    pub fn bringing_open(mut self, open: bool) -> Self {
++        self.open = open;
++        self
++    }
++
++    /// Whether what was saved open is brought.
++    pub fn brings_open(&self) -> bool {
++        self.open
++    }
++
++    /// What seals what is saved from now on.
++    pub fn sealing(&self) -> &MemoryKey {
++        &self.keys[0]
++    }
++
++    /// What opens what was sealed with the key named `id`, if this worker
++    /// holds it.
++    pub fn opening(&self, id: [u8; KEY_ID]) -> Option<&MemoryKey> {
++        self.keys.iter().find(|key| key.id == id)
++    }
++}
++
++/// A key memory is sealed with: 32 bytes, named in what it seals by the
++/// first bytes of a hash of it, which tell nothing of it.
++#[derive(Clone)]
++pub struct MemoryKey {
++    key: [u8; KEY_BYTES],
++    id: [u8; KEY_ID],
++}
++
++impl std::fmt::Debug for MemoryKey {
++    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        write!(formatter, "MemoryKey({})", hex(&self.id))
++    }
++}
++
++impl MemoryKey {
++    pub fn load(path: &Path) -> Result<Self, String> {
++        let read = std::fs::read(path).map_err(|error| {
++            format!("the memory key {} cannot be read: {error}", path.display())
++        })?;
++        Self::from_file(&read).ok_or_else(|| {
++            format!(
++                "the memory key {} is not 32 bytes, nor 64 hexadecimal digits",
++                path.display()
++            )
++        })
++    }
++
++    fn from_file(read: &[u8]) -> Option<Self> {
++        if let Ok(key) = <[u8; KEY_BYTES]>::try_from(read) {
++            return Some(Self::new(key));
++        }
++        Self::from_hex(std::str::from_utf8(read).ok()?)
++    }
++
++    fn from_hex(text: &str) -> Option<Self> {
++        let text = text.trim();
++        if text.len() != KEY_BYTES * 2 {
++            return None;
++        }
++        let mut key = [0; KEY_BYTES];
++        for (nth, byte) in key.iter_mut().enumerate() {
++            *byte = u8::from_str_radix(text.get(nth * 2..nth * 2 + 2)?, 16).ok()?;
++        }
++        Some(Self::new(key))
++    }
++
++    pub fn new(key: [u8; KEY_BYTES]) -> Self {
++        let mut named = Sha256::new();
++        named.update(NAMED);
++        named.update(key);
++        let id = named.finalize()[..KEY_ID].try_into().unwrap_or_default();
++        Self { key, id }
++    }
++
++    /// What names this key in a layer it sealed.
++    pub fn id(&self) -> [u8; KEY_ID] {
++        self.id
++    }
++
++    /// A salt for a layer about to be saved.
++    pub fn salt() -> Result<[u8; SALT], getrandom::Error> {
++        let mut salt = [0; SALT];
++        getrandom::fill(&mut salt)?;
++        Ok(salt)
++    }
++
++    /// What seals and opens a point's state saved with `salt`: a key of its
++    /// own, drawn for states alone, so no state opens as a slice of memory.
++    pub fn state(&self, salt: &[u8; SALT]) -> StateSeal {
++        let mut key = [0; KEY_BYTES];
++        hkdf::Hkdf::<Sha256>::new(Some(salt), &self.key)
++            .expand(STATE_KEY, &mut key)
++            .expect("32 bytes are within what HKDF with SHA-256 gives");
++        StateSeal {
++            cipher: Aes256Gcm::new_from_slice(&key).expect("an AES-256 key is 32 bytes"),
++        }
++    }
++
++    /// What seals and opens the slices of the layer of memory with tag
++    /// `layer` and `data_bytes` bytes of data, saved with `salt`.
++    pub fn layer(&self, salt: &[u8; SALT], layer: u64, data_bytes: u64) -> LayerSeal {
++        let mut key = [0; KEY_BYTES];
++        hkdf::Hkdf::<Sha256>::new(Some(salt), &self.key)
++            .expand(LAYER_KEY, &mut key)
++            .expect("32 bytes are within what HKDF with SHA-256 gives");
++        let cipher = Aes256Gcm::new_from_slice(&key).expect("an AES-256 key is 32 bytes");
++        LayerSeal {
++            cipher,
++            layer,
++            data_bytes,
++        }
++    }
++}
++
++/// What seals and opens a point's state: the processors' and devices', with
++/// what names the assets kept beside it bound to it.
++pub struct StateSeal {
++    cipher: Aes256Gcm,
++}
++
++impl StateSeal {
++    const NONCE: [u8; 12] = [0xfe; 12];
++
++    /// Encrypts `state` in place, bound to `bound`, and gives its tag.
++    pub fn seal(&self, bound: &[u8], state: &mut [u8]) -> [u8; TAG] {
++        self.cipher
++            .encrypt_in_place_detached(&Self::NONCE.into(), bound, state)
++            .expect("a state is far shorter than what AES-GCM can seal")
++            .into()
++    }
++
++    /// Decrypts `state` in place if `tag` is its tag, bound to `bound`.
++    pub fn open(&self, bound: &[u8], state: &mut [u8], tag: &[u8; TAG]) -> bool {
++        self.cipher
++            .decrypt_in_place_detached(&Self::NONCE.into(), bound, state, Tag::from_slice(tag))
++            .is_ok()
++    }
++}
++
++pub struct LayerSeal {
++    cipher: Aes256Gcm,
++    layer: u64,
++    data_bytes: u64,
++}
++
++impl LayerSeal {
++    fn nonce(of: [u8; 4], index: u64) -> Nonce<aes_gcm::aead::consts::U12> {
++        let mut nonce = [0; 12];
++        nonce[..4].copy_from_slice(&of);
++        nonce[4..].copy_from_slice(&index.to_le_bytes());
++        nonce.into()
++    }
++
++    fn bound(&self, index: u64) -> [u8; 24] {
++        let mut bound = [0; 24];
++        bound[..8].copy_from_slice(&self.layer.to_le_bytes());
++        bound[8..16].copy_from_slice(&self.data_bytes.to_le_bytes());
++        bound[16..].copy_from_slice(&index.to_le_bytes());
++        bound
++    }
++
++    /// Encrypts slice `index` of the layer, `data`, in place, and gives its
++    /// tag.
++    pub fn seal(&self, index: u64, data: &mut [u8]) -> [u8; TAG] {
++        let tag = self
++            .cipher
++            .encrypt_in_place_detached(&Self::nonce(OF_SLICE, index), &self.bound(index), data)
++            .expect("a slice is far shorter than what AES-GCM can seal");
++        tag.into()
++    }
++
++    /// Decrypts slice `index`, `data`, in place, if `tag` is its tag: if it is
++    /// not, `data` is as it was, and nothing of it is to be used.
++    pub fn open(&self, index: u64, data: &mut [u8], tag: &[u8; TAG]) -> bool {
++        self.cipher
++            .decrypt_in_place_detached(
++                &Self::nonce(OF_SLICE, index),
++                &self.bound(index),
++                data,
++                Tag::from_slice(tag),
++            )
++            .is_ok()
++    }
++
++    /// The tag of a layer's index, `index`: who changes how its pages lie, or
++    /// which tags its slices have, makes the layer not open.
++    pub fn index_tag(&self, index: &[u8]) -> [u8; TAG] {
++        let mut nothing = [0u8; 0];
++        let tag = self
++            .cipher
++            .encrypt_in_place_detached(&Self::nonce(OF_INDEX, 0), index, &mut nothing)
++            .expect("an index is far shorter than what AES-GCM can authenticate");
++        tag.into()
++    }
++}
++
++fn hex(bytes: &[u8]) -> String {
++    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn key(byte: u8) -> MemoryKey {
++        MemoryKey::new([byte; KEY_BYTES])
++    }
++
++    #[test]
++    fn the_newest_key_seals_and_each_opens_its_own() {
++        let one = "11".repeat(32);
++        let two = "22".repeat(32);
++        let keys = MemoryKeys::from_hex(&[&two, &one]).expect("two keys");
++        assert_eq!(keys.sealing().id(), key(0x22).id());
++        assert!(keys.opening(key(0x11).id()).is_some());
++        assert!(keys.opening(key(0x33).id()).is_none());
++        assert!(MemoryKeys::from_hex::<&str>(&[]).is_err());
++        assert!(MemoryKeys::from_hex(&[&one, &one]).is_err());
++        assert!(MemoryKeys::from_hex(&["12"]).is_err());
++        let dir = tempfile::tempdir().expect("a dir");
++        let path = dir.path().join("memory.key");
++        std::fs::write(&path, format!("# newest first\n{two}\n\n{one}\n")).expect("written");
++        let loaded = MemoryKeys::load(&path).expect("loaded");
++        assert_eq!(loaded.sealing().id(), key(0x22).id());
++        assert!(loaded.opening(key(0x11).id()).is_some());
++        std::fs::write(&path, [0x33; 32]).expect("written");
++        assert_eq!(
++            MemoryKeys::load(&path).expect("loaded").sealing().id(),
++            key(0x33).id()
++        );
++        let shown = format!("{loaded:?}");
++        assert!(!shown.contains(&two) && !shown.contains("2222"));
++    }
++
++    #[test]
++    fn a_slice_opens_where_it_was_sealed_and_nowhere_else() {
++        let salt = [7; SALT];
++        let seal = key(1).layer(&salt, 42, 1 << 20);
++        let plain: Vec<u8> = (0..16384u32).map(|at| at as u8).collect();
++        let mut data = plain.clone();
++        let tag = seal.seal(3, &mut data);
++        assert_ne!(data, plain);
++        let mut opened = data.clone();
++        assert!(seal.open(3, &mut opened, &tag));
++        assert_eq!(opened, plain);
++        // At another place of the layer.
++        assert!(!seal.open(4, &mut data.clone(), &tag));
++        // In another layer, or a layer of another length.
++        assert!(
++            !key(1)
++                .layer(&salt, 43, 1 << 20)
++                .open(3, &mut data.clone(), &tag)
++        );
++        assert!(
++            !key(1)
++                .layer(&salt, 42, 2 << 20)
++                .open(3, &mut data.clone(), &tag)
++        );
++        // Saved with another salt, or another key.
++        assert!(
++            !key(1)
++                .layer(&[8; SALT], 42, 1 << 20)
++                .open(3, &mut data.clone(), &tag)
++        );
++        assert!(
++            !key(2)
++                .layer(&salt, 42, 1 << 20)
++                .open(3, &mut data.clone(), &tag)
++        );
++    }
++
++    #[test]
++    fn one_changed_bit_of_a_slice_or_its_tag_does_not_open() {
++        let seal = key(1).layer(&[7; SALT], 42, 1 << 20);
++        let mut data = vec![0u8; 16384];
++        let tag = seal.seal(0, &mut data);
++        for bit in [0usize, 8 * 1000 + 3, 16384 * 8 - 1] {
++            let mut changed = data.clone();
++            changed[bit / 8] ^= 1 << (bit % 8);
++            let before = changed.clone();
++            assert!(!seal.open(0, &mut changed, &tag));
++            assert_eq!(
++                changed, before,
++                "a slice that does not open is left as it was"
++            );
++        }
++        let mut wrong = tag;
++        wrong[15] ^= 0x80;
++        assert!(!seal.open(0, &mut data.clone(), &wrong));
++    }
++
++    #[test]
++    fn two_layers_with_the_same_memory_look_unlike() {
++        let plain = vec![0u8; 16384];
++        let (mut one, mut two) = (plain.clone(), plain.clone());
++        key(1).layer(&[1; SALT], 42, 1 << 20).seal(0, &mut one);
++        key(1).layer(&[2; SALT], 42, 1 << 20).seal(0, &mut two);
++        assert_ne!(one, two);
++    }
++
++    #[test]
++    fn the_index_tag_covers_every_byte_of_the_index() {
++        let seal = key(1).layer(&[7; SALT], 42, 1 << 20);
++        let index = b"runs, piece checksums and slice tags".to_vec();
++        let tag = seal.index_tag(&index);
++        let mut changed = index.clone();
++        changed[0] ^= 1;
++        assert_ne!(seal.index_tag(&changed), tag);
++        assert_eq!(seal.index_tag(&index), tag);
++    }
++
++    #[test]
++    fn a_key_is_read_as_bytes_or_hexadecimal_and_nothing_else() {
++        let bytes = [0xabu8; KEY_BYTES];
++        let text = "ab".repeat(KEY_BYTES) + "\n";
++        assert_eq!(
++            MemoryKey::from_file(&bytes).map(|key| key.id()),
++            Some(key(0xab).id())
++        );
++        assert_eq!(
++            MemoryKey::from_file(text.as_bytes()).map(|key| key.id()),
++            Some(key(0xab).id())
++        );
++        assert!(MemoryKey::from_file(&bytes[..31]).is_none());
++        assert!(MemoryKey::from_file("zz".repeat(KEY_BYTES).as_bytes()).is_none());
++        assert_ne!(key(1).id(), key(2).id());
++        assert!(!format!("{:?}", key(0xab)).contains(&"ab".repeat(KEY_BYTES)));
++    }
++}
+diff --git a/worker/storage/src/engine/shared.rs b/worker/storage/src/engine/shared.rs
+index 7769c3fd05d036062212c0ef96d899034b02d528..d7b3c1d19029fda70da2c180bc74880a98e44a54 100644
+--- a/worker/storage/src/engine/shared.rs
++++ b/worker/storage/src/engine/shared.rs
+@@ -106,6 +106,10 @@ pub struct Shared {
+     /// The identity of the local store, once the server has it: an engine
+     /// made without one refuses nothing for its store.
+     pub identity: std::sync::OnceLock<Arc<crate::identity::Identity>>,
++    /// The key layers of memory are sealed with as they are saved, once the
++    /// server has one: without it they are saved as virtax saves them, and a
++    /// sealed layer is not brought.
++    pub memory_key: std::sync::OnceLock<Arc<super::seal::MemoryKeys>>,
+     /// What runs between an order's first look at the store's marks and its
+     /// second, for a test that has a KnownStore come between them.
+     #[cfg(feature = "testing")]
+@@ -168,6 +172,7 @@ impl Shared {
+             room_asks_held: AtomicBool::new(false),
+             droppable: writer.droppable,
+             identity: std::sync::OnceLock::new(),
++            memory_key: std::sync::OnceLock::new(),
+             given_back_later: Mutex::new(Vec::new()),
+             kept_waits_most_ms: AtomicU64::new(KEPT_WAITS_MOST.as_millis() as u64),
+             #[cfg(feature = "testing")]
+diff --git a/worker/storage/src/engine/state.rs b/worker/storage/src/engine/state.rs
+index 0ccb8272440b5182e87f989633b0eafc31fff82f..03aa68affbefdb80c0588524bc719471ef8ac045 100644
+--- a/worker/storage/src/engine/state.rs
++++ b/worker/storage/src/engine/state.rs
+@@ -7,11 +7,13 @@ use std::sync::PoisonError;
+ use super::EngineError;
+ use super::cluster::{AnyLayer, PointId, SeenFile, Told};
+ use super::engine::Engine;
+-use super::format::{AssetsPart, BLOCK, BLOCK_U64, SegmentKind, StateHeader, data_crc, tag};
++use super::format::{AssetsPart, BLOCK, BLOCK_U64, Seal, SegmentKind, StateHeader, data_crc, tag};
+ use super::pin::Said;
+ use super::place::{PoolPlace, Stream, flush_all};
++use super::seal::MemoryKey;
+ use super::store::escaped;
+ use crate::learned::split;
++use sha2::{Digest, Sha256};
+ 
+ const MAX_STATE: u64 = 1 << 30;
+ const TRIES: u32 = 3;
+@@ -68,6 +70,44 @@ impl Engine {
+             };
+         }
+         let assets = seen.map(packed).transpose()?;
++        // With a memory key, the state is sealed as a layer of memory is:
++        // what the processors and devices held is no one else's to read.
++        // The assets beside it are bound to it by their SHA-256, in the
++        // header the seal covers.
++        let mut sealed_state;
++        let mut assets_sum = [0; 32];
++        let (state, seal) = match self.shared.memory_key.get().map(|keys| keys.sealing()) {
++            Some(key) => {
++                let salt = MemoryKey::salt().map_err(|error| {
++                    EngineError::Invalid(format!(
++                        "no salt to seal point {point}'s state with: {error}"
++                    ))
++                })?;
++                if let Some((_, bytes)) = &assets {
++                    assets_sum = Sha256::digest(bytes).into();
++                }
++                let bound = StateHeader {
++                    tag: tag(point.as_str()),
++                    len,
++                    crc: 0,
++                    assets: assets.as_ref().map(|(part, _)| *part),
++                    seal: None,
++                    assets_sum,
++                }
++                .bound();
++                sealed_state = state.to_vec();
++                let sealed = key.state(&salt).seal(&bound, &mut sealed_state);
++                (
++                    &sealed_state[..],
++                    Some(Seal {
++                        key: key.id(),
++                        salt,
++                        tag: sealed,
++                    }),
++                )
++            }
++            None => (state, None),
++        };
+         let state_bytes = len.next_multiple_of(BLOCK_U64);
+         let assets_bytes = assets.as_ref().map_or(0, |(_, bytes)| bytes.len() as u64);
+         let layout = self.state_layout();
+@@ -111,6 +151,8 @@ impl Engine {
+             len,
+             crc: data_crc(state),
+             assets: assets.as_ref().map(|(part, _)| *part),
++            seal,
++            assets_sum,
+         }
+         .encode();
+         stream.extend_from_slice(state);
+@@ -230,6 +272,14 @@ impl Engine {
+                 "the assets beside it do not match their checksum".to_owned(),
+             ));
+         }
++        // The header of a sealed state was opened with it before this: the
++        // sum it names is the one sealed.
++        if header.seal.is_some() && <[u8; 32]>::from(Sha256::digest(&bytes)) != header.assets_sum {
++            return Err(EngineError::Corrupt(
++                any,
++                "the assets beside it are not the ones it was sealed with".to_owned(),
++            ));
++        }
+         let written = unpacked(&bytes, &directory, &file);
+         written.map_err(|source| EngineError::Io {
+             what: format!("writing the assets {name} into {}", directory.display()),
+@@ -286,7 +336,46 @@ impl Engine {
+             return None;
+         }
+         let state = bytes.get(BLOCK..BLOCK + usize::try_from(header.len).ok()?)?;
+-        (data_crc(state) == header.crc).then(|| (state.to_vec(), header))
++        if data_crc(state) != header.crc {
++            return None;
++        }
++        let state = self.opened_state(point, &header, state.to_vec()).ok()?;
++        Some((state, header))
++    }
++
++    /// `point`'s state as it was kept, from `state` as it lies in the pool:
++    /// opened with this worker's memory key if it was sealed, and refused if
++    /// it does not open.
++    fn opened_state(
++        &self,
++        point: &PointId,
++        header: &StateHeader,
++        mut state: Vec<u8>,
++    ) -> Result<Vec<u8>, EngineError> {
++        let refused =
++            |why: &str| EngineError::Corrupt(AnyLayer::State(point.clone()), why.to_owned());
++        let Some(seal) = header.seal else {
++            return match self.shared.memory_key.get() {
++                Some(keys) if !keys.brings_open() => Err(refused(
++                    "it was saved open, and this worker brings only what is sealed",
++                )),
++                _ => Ok(state),
++            };
++        };
++        let key = self
++            .shared
++            .memory_key
++            .get()
++            .ok_or_else(|| refused("it is sealed, and this worker holds no memory key"))?
++            .opening(seal.key)
++            .ok_or_else(|| refused("it is sealed with a memory key this worker does not hold"))?;
++        if !key
++            .state(&seal.salt)
++            .open(&header.bound(), &mut state, &seal.tag)
++        {
++            return Err(refused("it is not what was sealed"));
++        }
++        Ok(state)
+     }
+ 
+     /// Whether pinned `point`'s state is whole here: itself, and the assets
+@@ -333,7 +422,11 @@ impl Engine {
+                 lacks: need,
+             });
+         }
+-        let (state, header) = virtax_pool::in_background(|| self.read_state_with(point, &places))?;
++        let (state, header) =
++            virtax_pool::in_background(|| self.read_state_as_kept(point, &places))?;
++        // Kept sealed here, and opened as it is read; opened once now, so that
++        // the assets are read only against a header that is as it was sealed.
++        self.opened_state(point, &header, state.clone())?;
+         if let Some(part) = header.assets
+             && self.assets_here(point, &part)?.is_none()
+         {
+@@ -405,6 +498,16 @@ impl Engine {
+         &self,
+         point: &PointId,
+         places: &BTreeMap<u32, PoolPlace>,
++    ) -> Result<(Vec<u8>, StateHeader), EngineError> {
++        let (state, header) = self.read_state_as_kept(point, places)?;
++        Ok((self.opened_state(point, &header, state)?, header))
++    }
++
++    /// `point`'s state as it lies in the pool, sealed if it is.
++    fn read_state_as_kept(
++        &self,
++        point: &PointId,
++        places: &BTreeMap<u32, PoolPlace>,
+     ) -> Result<(Vec<u8>, StateHeader), EngineError> {
+         let any = AnyLayer::State(point.clone());
+         let not_whole = || EngineError::NotWhole(any.clone());
+diff --git a/worker/storage/src/lib.rs b/worker/storage/src/lib.rs
+index 286adc94621c8bfa9ca8f00ba3e56dbd240eb7c1..aa1e6a129676aaa5c3b244694b75bc92fbfd24c4 100644
+--- a/worker/storage/src/lib.rs
++++ b/worker/storage/src/lib.rs
+@@ -88,6 +88,8 @@ pub enum Error {
+     Room(#[source] std::io::Error),
+     #[error("cannot read or name the local store: {0}")]
+     Store(#[source] std::io::Error),
++    #[error("{0}")]
++    MemoryKey(String),
+ }
+ 
+ type Pools = std::collections::HashMap<engine::PoolName, Arc<dyn engine::PoolIo>>;
+@@ -371,6 +373,18 @@ pub async fn serve(
+         pieces: engine::PIECES,
+     })?;
+     engine.keep_identity(identity);
++    let keys = match &config.memory_key {
++        Some(path) => Some(engine::seal::MemoryKeys::load(path).map_err(Error::MemoryKey)?),
++        None if config.memory_keys.expose().is_empty() => None,
++        None => Some(
++            engine::seal::MemoryKeys::from_hex(config.memory_keys.expose())
++                .map_err(|why| Error::MemoryKey(format!("memory_keys: {why}")))?,
++        ),
++    };
++    if let Some(keys) = keys.map(|keys| keys.bringing_open(config.bring_open_memory)) {
++        tracing::info!(?keys, "layers of memory are sealed in the pool");
++        engine.seal_memory_with(keys);
++    }
+     let watcher = vhost::Watcher::start(
+         Arc::new(vhost::FileSystem(config.local.clone())),
+         vhost::BUDGET,
+diff --git a/worker/storage/tests/engine.rs b/worker/storage/tests/engine.rs
+index e86dd3589a48a0c2e3b7d4d39f24247e6ee58b52..fae173d5cb6b269a0f025effb0cd5929cb4d9a4f 100644
+--- a/worker/storage/tests/engine.rs
++++ b/worker/storage/tests/engine.rs
+@@ -2931,6 +2931,81 @@ fn a_kept_state_is_fetched_whole_on_another_worker_and_kept_only_once() {
+     ));
+ }
+ 
++/// A state sealed with a memory key: no part of it lies open in the pool, it
++/// comes back whole with the key, and not at all without it or changed.
++#[test]
++fn a_sealed_state_is_fetched_whole_with_its_key_and_refused_without_it() {
++    use virtax_storage::engine::seal::MemoryKey;
++    let place = Place::small();
++    let point = PointId::from("p-sealed");
++    let state = pattern(62, MIB as usize + 77);
++    let key = |byte: u8| Arc::new(MemoryKey::new([byte; 32]));
++    let engine = place.worker("worker-0");
++    engine.seal_memory_with(key(1));
++    engine.keep_state(&point, &state).expect("keep");
++    engine
++        .keep_state(&point, &state)
++        .expect("keep the same again");
++    assert!(matches!(
++        engine.keep_state(&point, b"another"),
++        Err(EngineError::Invalid(_))
++    ));
++    let path = place.dir.path().join("pool");
++    let pool = std::fs::read(&path).expect("the pool");
++    assert!(
++        !pool.windows(64).any(|lying| lying == &state[4096..4160]),
++        "nothing of it lies open in the pool"
++    );
++    let other = place.worker("worker-1");
++    other.seal_memory_with(key(1));
++    assert_eq!(other.fetch_state(&point).expect("fetch"), state);
++    for refusing in [place.worker("worker-2"), {
++        let wrong = place.worker("worker-3");
++        wrong.seal_memory_with(key(2));
++        wrong
++    }] {
++        assert!(matches!(
++            refusing.fetch_state(&point),
++            Err(EngineError::Corrupt(..))
++        ));
++    }
++    // A changed byte, with the checksum virtax keeps of the state mended.
++    let mut pool = pool;
++    let header = (0..pool.len())
++        .step_by(4096)
++        .find(|at| &pool[*at..at + 4] == b"VXSE")
++        .expect("a sealed state");
++    pool[header + 4096 + 1000] ^= 1;
++    let len =
++        u64::from_le_bytes(pool[header + 16..header + 24].try_into().expect("8 bytes")) as usize;
++    let crc = crc32c::crc32c(&pool[header + 4096..header + 4096 + len]);
++    pool[header + 24..header + 28].copy_from_slice(&crc.to_le_bytes());
++    let block = crc32c::crc32c(&pool[header..header + 4092]);
++    pool[header + 4092..header + 4096].copy_from_slice(&block.to_le_bytes());
++    std::fs::write(&path, &pool).expect("changed");
++    assert!(matches!(
++        other.fetch_state(&point),
++        Err(EngineError::Corrupt(..))
++    ));
++
++    // A state kept open is refused by a worker with a key, unless told to
++    // bring what was saved open.
++    let open = PointId::from("p-open");
++    place
++        .worker("worker-4")
++        .keep_state(&open, &state)
++        .expect("keep open");
++    assert!(matches!(
++        other.fetch_state(&open),
++        Err(EngineError::Corrupt(..))
++    ));
++    let told = place.worker("worker-5");
++    told.seal_memory_with(
++        virtax_storage::engine::seal::MemoryKeys::from(MemoryKey::new([1; 32])).bringing_open(true),
++    );
++    assert_eq!(told.fetch_state(&open).expect("fetch"), state);
++}
++
+ struct Source {
+     pages: Vec<Pages>,
+     memory: Vec<u8>,
+diff --git a/worker/storage/tests/engine/arriving.rs b/worker/storage/tests/engine/arriving.rs
+index d7877d21f5e9f14ba0b1963a74653e3fc9958c6b..b3b6e74f742eb7ee98082c0e09603bd736194a6b 100644
+--- a/worker/storage/tests/engine/arriving.rs
++++ b/worker/storage/tests/engine/arriving.rs
+@@ -607,3 +607,319 @@ fn a_layer_no_machine_is_to_run_on_yet_is_brought_as_it_always_was() {
+         .expect("bring");
+     assert!(*sink.0.lock().expect("sink") == memory);
+ }
++
++/// Layers of memory sealed in the pool: whoever reads the pool reads nothing
++/// of what machines held, and whoever writes it changes nothing a machine
++/// gets.
++mod sealed {
++    use super::*;
++    use virtax_storage::engine::seal::{LayerSeal, MemoryKey};
++
++    fn key(byte: u8) -> Arc<MemoryKey> {
++        Arc::new(MemoryKey::new([byte; 32]))
++    }
++
++    fn worker(
++        place: &Place,
++        node: &str,
++        key: Option<Arc<MemoryKey>>,
++    ) -> Arc<virtax_storage::engine::Engine> {
++        let worker = place.worker_with(node, place.base() as Arc<dyn PoolIo>, 32);
++        if let Some(key) = key {
++            worker.seal_memory_with(key);
++        }
++        worker
++    }
++
++    fn saved(place: &Place, name: &str, pages: &[Pages], memory: &[u8]) -> MemoryLayerName {
++        let layer = MemoryLayerName::try_from(name).expect("a name");
++        let source = crate::Source {
++            pages: pages.to_vec(),
++            memory: memory.to_vec(),
++            fail_after: None,
++            reads: AtomicU64::new(0),
++        };
++        worker(place, "worker-0", Some(key(1)))
++            .save_memory(&layer, &source)
++            .expect("save");
++        layer
++    }
++
++    fn pool(place: &Place) -> Vec<u8> {
++        std::fs::read(place.dir.path().join("pool")).expect("the pool")
++    }
++
++    /// What seals the layer whose index is in `pool`, read as an attacker
++    /// with the key would: the salt and the layer's tag are in its index.
++    fn seal_of(pool: &[u8], data_bytes: u64) -> LayerSeal {
++        let at = (0..pool.len())
++            .step_by(4096)
++            .find(|at| &pool[*at..at + 4] == b"VXME")
++            .expect("a sealed index");
++        let tag = u64::from_le_bytes(pool[at + 8..at + 16].try_into().expect("8 bytes"));
++        let salt: [u8; 16] = pool[at + 88..at + 104].try_into().expect("16 bytes");
++        key(1).layer(&salt, tag, data_bytes)
++    }
++
++    /// Where slice `index` of `memory`, sealed as `seal` does, lies in `pool`.
++    fn lies(pool: &[u8], seal: &LayerSeal, memory: &[u8], index: usize) -> usize {
++        let mut slice = memory[index * 16384..(index + 1) * 16384].to_vec();
++        seal.seal(index as u64, &mut slice);
++        (0..pool.len())
++            .step_by(4096)
++            .find(|at| pool.get(*at..at + 16384) == Some(&slice[..]))
++            .expect("the sealed slice lies in the pool")
++    }
++
++    #[test]
++    fn a_sealed_layer_comes_back_whole_and_none_of_it_lies_open_in_the_pool() {
++        let place = Place::small();
++        let size = 32 * MIB;
++        let memory = pattern(81, size as usize);
++        let pages = [run(0, 3 * 4096), run(MIB + 4096, 28 * MIB)];
++        let layer = saved(&place, "point-sealed", &pages, &memory);
++        let pool = pool(&place);
++        for run in &pages {
++            for page in (run.from.0..run.from.0 + run.size.0).step_by(64 * 4096) {
++                let page = &memory[page as usize..page as usize + 4096];
++                assert!(
++                    !pool.chunks(4096).any(|lying| lying == page),
++                    "no page of the machine's memory is in the pool as it was"
++                );
++            }
++        }
++        let sink = Running::asking(size, &[20 * MIB, 4096, 29 * MIB + 3 * 4096]);
++        worker(&place, "worker-1", Some(key(1)))
++            .bring_memory_early(&layer, &sink, &[])
++            .expect("bring");
++        whole(&sink, &pages, &memory);
++    }
++
++    #[test]
++    fn a_sealed_layer_no_machine_runs_on_yet_comes_back_whole() {
++        let place = Place::small();
++        let size = 12 * MIB;
++        let memory = pattern(82, size as usize);
++        let pages = [run(0, size)];
++        let layer = saved(&place, "point-sealed-whole", &pages, &memory);
++        let sink = crate::Sink {
++            memory: Mutex::new(vec![0; size as usize]),
++            written: Mutex::new(Vec::new()),
++            finished: AtomicBool::new(false),
++        };
++        worker(&place, "worker-1", Some(key(1)))
++            .bring_memory(&layer, &sink)
++            .expect("bring");
++        assert!(sink.finished.load(Ordering::SeqCst));
++        assert!(
++            *sink.memory.lock().expect("sink") == memory,
++            "it came back as it was"
++        );
++    }
++
++    /// A key changed: what slept before still wakes, and what sleeps from
++    /// then on is sealed with the new key alone.
++    #[test]
++    fn a_layer_sealed_with_an_older_key_opens_and_the_newest_key_seals() {
++        use virtax_storage::engine::seal::MemoryKeys;
++        let place = Place::small();
++        let size = 4 * MIB;
++        let memory = pattern(86, size as usize);
++        let older = saved(&place, "point-sealed-older", &[run(0, size)], &memory);
++        let hex = |byte: u8| format!("{byte:02x}").repeat(32);
++        let rotated = || MemoryKeys::from_hex(&[hex(2), hex(1)]).expect("two keys");
++        let worker = place.worker_with("worker-1", place.base() as Arc<dyn PoolIo>, 32);
++        worker.seal_memory_with(rotated());
++        let sink = Running::asking(size, &[4096]);
++        worker
++            .bring_memory_early(&older, &sink, &[])
++            .expect("bring what was sealed with the older key");
++        whole(&sink, &[run(0, size)], &memory);
++
++        let newer = MemoryLayerName::try_from("point-sealed-newer").expect("a name");
++        let source = crate::Source {
++            pages: vec![run(0, size)],
++            memory: memory.clone(),
++            fail_after: None,
++            reads: AtomicU64::new(0),
++        };
++        worker.save_memory(&newer, &source).expect("save");
++        let sink = Running::asking(size, &[4096]);
++        let brought =
++            self::worker(&place, "worker-2", Some(key(1))).bring_memory_early(&newer, &sink, &[]);
++        assert!(
++            matches!(brought, Err(EngineError::Corrupt(..))),
++            "{brought:?}"
++        );
++        let sink = Running::asking(size, &[4096]);
++        self::worker(&place, "worker-3", Some(key(2)))
++            .bring_memory_early(&newer, &sink, &[])
++            .expect("the newest key opens it");
++        whole(&sink, &[run(0, size)], &memory);
++    }
++
++    #[test]
++    fn a_sealed_layer_does_not_open_without_its_key() {
++        let place = Place::small();
++        let size = 8 * MIB;
++        let memory = pattern(83, size as usize);
++        let layer = saved(&place, "point-sealed-keyless", &[run(0, size)], &memory);
++        for other in [None, Some(key(2))] {
++            let sink = Running::asking(size, &[4096]);
++            let brought = worker(&place, "worker-1", other).bring_memory_early(&layer, &sink, &[]);
++            assert!(
++                matches!(brought, Err(EngineError::Corrupt(..))),
++                "{brought:?}"
++            );
++            assert!(
++                sink.written.lock().expect("sink").is_empty(),
++                "nothing is handed in"
++            );
++            assert!(!sink.finished.load(Ordering::SeqCst));
++        }
++    }
++
++    /// Who changes one bit of a sealed slice, where it lies in the pool, does
++    /// not change what a machine gets: it gets nothing of that slice.
++    #[test]
++    fn a_changed_bit_of_a_sealed_slice_is_never_handed_in() {
++        let place = Place::small();
++        let size = 16 * MIB;
++        let memory = pattern(84, size as usize);
++        let layer = saved(&place, "point-sealed-changed", &[run(0, size)], &memory);
++        let mut pool = pool(&place);
++        let seal = seal_of(&pool, size);
++        let index = 10 * 64 + 5;
++        let at = lies(&pool, &seal, &memory, index);
++        pool[at + 100] ^= 0x04;
++        std::fs::write(place.dir.path().join("pool"), &pool).expect("changed");
++        for asked in [index as u64 * 16384 + 4096, 3 * MIB] {
++            let sink = Running::asking(size, &[asked]);
++            let brought =
++                worker(&place, "worker-1", Some(key(1))).bring_memory_early(&layer, &sink, &[]);
++            assert!(
++                matches!(brought, Err(EngineError::Corrupt(..))),
++                "{brought:?}"
++            );
++            let slice = index as u64 * 16384..(index as u64 + 1) * 16384;
++            let written = sink.written.lock().expect("sink");
++            assert!(
++                written
++                    .iter()
++                    .all(|(from, len)| from + len <= slice.start || *from >= slice.end),
++                "nothing of the changed slice is handed in"
++            );
++        }
++    }
++
++    /// Slices moved about in the pool, each whole and sealed with the right
++    /// key, open nowhere but where they were sealed.
++    #[test]
++    fn sealed_slices_that_swapped_places_are_never_handed_in() {
++        let place = Place::small();
++        let size = 8 * MIB;
++        let memory = pattern(85, size as usize);
++        let layer = saved(&place, "point-sealed-swapped", &[run(0, size)], &memory);
++        let mut pool = pool(&place);
++        let seal = seal_of(&pool, size);
++        let (one, two) = (
++            lies(&pool, &seal, &memory, 70),
++            lies(&pool, &seal, &memory, 71),
++        );
++        let first = pool[one..one + 16384].to_vec();
++        pool.copy_within(two..two + 16384, one);
++        pool[two..two + 16384].copy_from_slice(&first);
++        std::fs::write(place.dir.path().join("pool"), &pool).expect("swapped");
++        let sink = Running::asking(size, &[70 * 16384]);
++        let brought =
++            worker(&place, "worker-1", Some(key(1))).bring_memory_early(&layer, &sink, &[]);
++        assert!(
++            matches!(brought, Err(EngineError::Corrupt(..))),
++            "{brought:?}"
++        );
++        let written = sink.written.lock().expect("sink");
++        assert!(
++            written
++                .iter()
++                .all(|(from, len)| from + len <= 70 * 16384 || *from >= 72 * 16384),
++            "neither slice is handed in"
++        );
++    }
++
++    /// A worker without a key saves as virtax does, and one with a key
++    /// still brings what was saved so.
++    #[test]
++    fn a_worker_with_a_key_brings_what_was_saved_open_only_when_told_to() {
++        use virtax_storage::engine::seal::MemoryKeys;
++        let place = Place::small();
++        let size = 8 * MIB;
++        let memory = pattern(86, size as usize);
++        let pages = [run(0, size)];
++        let layer = super::saved(&place, "point-open", &pages, &memory);
++        assert!(
++            !pool(&place)
++                .chunks(4096)
++                .any(|block| &block[..4] == b"VXME")
++        );
++        // Whoever writes the pool could put an open layer in a sealed one's
++        // place: a worker with a key refuses it, and hands in nothing.
++        let sink = Running::asking(size, &[4096]);
++        let brought =
++            worker(&place, "worker-1", Some(key(1))).bring_memory_early(&layer, &sink, &[]);
++        assert!(
++            matches!(brought, Err(EngineError::Corrupt(..))),
++            "{brought:?}"
++        );
++        assert!(sink.written.lock().expect("sink").is_empty());
++        // Told to, as while machines that slept before sealing still sleep.
++        let open = place.worker_with("worker-2", place.base() as Arc<dyn PoolIo>, 32);
++        open.seal_memory_with(MemoryKeys::from(Arc::unwrap_or_clone(key(1))).bringing_open(true));
++        let sink = Running::asking(size, &[4096]);
++        open.bring_memory_early(&layer, &sink, &[]).expect("bring");
++        whole(&sink, &pages, &memory);
++    }
++
++    /// A sealed save cut off, then tried again by a worker with no key: it
++    /// starts again from the first piece, and never takes what was sealed
++    /// for memory of its own.
++    #[test]
++    fn a_save_with_no_key_never_goes_on_from_a_sealed_one() {
++        let place = Place::small();
++        let size = 24 * MIB;
++        let memory = pattern(87, size as usize);
++        let pages = vec![run(0, size)];
++        let layer = MemoryLayerName::try_from("point-cut").expect("a name");
++        let source = |fail_after| crate::Source {
++            pages: pages.clone(),
++            memory: memory.clone(),
++            fail_after,
++            reads: AtomicU64::new(0),
++        };
++        assert!(
++            worker(&place, "worker-0", Some(key(1)))
++                .save_memory(&layer, &source(Some(16 * MIB)))
++                .is_err()
++        );
++        let open = source(None);
++        worker(&place, "worker-0", None)
++            .save_memory(&layer, &open)
++            .expect("save");
++        assert_eq!(
++            open.reads.load(Ordering::SeqCst),
++            size,
++            "it read all of the memory again"
++        );
++        let sink = crate::Sink {
++            memory: Mutex::new(vec![0; size as usize]),
++            written: Mutex::new(Vec::new()),
++            finished: AtomicBool::new(false),
++        };
++        worker(&place, "worker-1", None)
++            .bring_memory(&layer, &sink)
++            .expect("bring");
++        assert!(
++            *sink.memory.lock().expect("sink") == memory,
++            "it came back as it was"
++        );
++    }
++}
+diff --git a/worker/storage/tests/engine/pin.rs b/worker/storage/tests/engine/pin.rs
+index ced0d406d7ad41efee129f382fcbbdc3e3d268e5..5dda2f8c63ab399a698d7141716953552ea393de 100644
+--- a/worker/storage/tests/engine/pin.rs
++++ b/worker/storage/tests/engine/pin.rs
+@@ -254,6 +254,56 @@ fn point() -> PointId {
+     PointId::from("p-0")
+ }
+ 
++/// The assets beside a sealed state are bound to it: changed in the pool,
++/// with the checksum virtax keeps of them mended, they are refused, and
++/// nothing of them is unpacked as the machine's.
++#[test]
++fn the_assets_beside_a_sealed_state_are_refused_once_changed() {
++    use virtax_storage::engine::seal::MemoryKey;
++    let place = Place::small();
++    let key = || Arc::new(MemoryKey::new([5; 32]));
++    let state = pattern(74, MIB as usize + 3);
++    let assets = pattern(75, 2 * MIB as usize);
++    let file = place.dir.path().join("taken-on.assets");
++    std::fs::write(&file, &assets).expect("the assets");
++    let keeping = place.worker("worker-0");
++    keeping.seal_memory_with(key());
++    keeping
++        .keep_state_seeing(
++            &point(),
++            &state,
++            Some(&SeenFile {
++                assets: ASSETS.to_owned(),
++                file,
++            }),
++        )
++        .expect("keep");
++    let _ = keeping.stop();
++    let path = place.dir.path().join("pool");
++    let mut pool = std::fs::read(&path).expect("the pool");
++    let header = (0..pool.len())
++        .step_by(4096)
++        .find(|at| &pool[*at..at + 4] == b"VXSE")
++        .expect("a sealed state");
++    let len =
++        u64::from_le_bytes(pool[header + 16..header + 24].try_into().expect("8 bytes")) as usize;
++    let at = header + 4096 + len.next_multiple_of(4096);
++    let assets_len =
++        u64::from_le_bytes(pool[header + 32..header + 40].try_into().expect("8 bytes")) as usize;
++    pool[at + 1000] ^= 1;
++    let crc = crc32c::crc32c(&pool[at..at + assets_len]);
++    pool[header + 40..header + 44].copy_from_slice(&crc.to_le_bytes());
++    let block = crc32c::crc32c(&pool[header..header + 4092]);
++    pool[header + 4092..header + 4096].copy_from_slice(&block.to_le_bytes());
++    std::fs::write(&path, &pool).expect("changed");
++    let other = place.worker("worker-1");
++    other.seal_memory_with(key());
++    assert!(matches!(
++        other.fetch_state_seeing(&point(), true),
++        Err(EngineError::Corrupt(..))
++    ));
++}
++
+ fn pinned_state() -> AnyLayer {
+     AnyLayer::State(point())
+ }

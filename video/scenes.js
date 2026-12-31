@@ -1,7 +1,8 @@
 // The video, drawn from the second it is at: seek(t) draws the picture, and render asks for each. The numbers are in
 // facts.js; the terminals show recordings (record.py). `cues` tells sound.py what happens when.
-// The scenes in their order, and their seconds: first that it runs, how fast, and what a kill does; then why, and how.
-const LONG = { name: 6, request: 14.6, kill: 18.3, need: 11.5, race: 16.4, replay: 16, built: 25.5, tried: 20.5, answers: 23.9, credits: 10, end: 6.5 };
+// The scenes in their order, and their seconds: first what sealing stops, then that it runs, how fast, and what a kill
+// does; then why, and how.
+const LONG = { name: 6, sealed: 21, request: 14.6, kill: 18.3, need: 6.5, race: 16.4, replay: 16, built: 25.5, tried: 20.5, answers: 18.9, credits: 10, end: 6 };
 const AT = {};
 let filmLength = 0;
 for (const [name, long] of Object.entries(LONG)) { AT[name] = filmLength; filmLength = Math.round((filmLength + long) * 100) / 100; }
@@ -42,8 +43,8 @@ ours.go(AT.name, nameAt(330, 13.6), 0.9, 0.5).paint(AT.name, named, 0.7, 0.3);
 cue(AT.name + 0.6, 'name');
 function name(t) {
   const at = t - AT.name;
-  write('Big virtax machines that sleep when idle,', 960, 630, 54, { align: 'center', bold: true, alpha: during(at, 0.6, LONG.name) });
-  write('and can answer about a second after being asked.', 960, 704, 54, { align: 'center', bold: true, alpha: during(at, 0.7, LONG.name) });
+  write('Big virtax machines that sleep sealed,', 960, 630, 54, { align: 'center', bold: true, alpha: during(at, 0.6, LONG.name) });
+  write('and answer about a second after being asked.', 960, 704, 54, { align: 'center', bold: true, alpha: during(at, 0.7, LONG.name) });
   write('Team demidemi, virtax holiday hackathon 2026', 960, 985, 34, { align: 'center', color: 'soft', alpha: during(at, 1.2, LONG.name - 0.1) });
 }
 
@@ -52,16 +53,14 @@ const NEEDED = Math.round(facts.needs.share * ALL), needed = new Set([13 * ACROS
 ours.go(AT.need, grid(960, 440, 25), 0.9, 0.5);
 theirs.paint(AT.need, plain(CELL.theirs, 0), 0.4);
 ours.paint(AT.need, plain(CELL.theirs, 0.9), 0.8, 0.5);
-const PICKED = AT.need + 8;
+const PICKED = AT.need + 3;
 ours.paint(PICKED, (nth) => (needed.has(nth) ? [...CELL.learned, 1] : [...CELL.theirs, 0.22]), 0.5);
 cue(PICKED, 'pick');
-say('need', 0.3, 5.3, 'It works <ours>inside virtax</ours>, where copies share memory.');
-say('need', 5.4, 11.6, `Redis, with ${facts.needs.all} of data, touches about <ours>${facts.needs.answer}</ours> to answer one question.`);
+say('need', 0.3, 6.6, `Redis, with ${facts.needs.all} of data, touches about <ours>${facts.needs.answer}</ours> to answer one question.`);
 function need(t) {
   const alpha = during(t, PICKED + 0.1, AT.race + 0.1);
   for (const nth of needed) { const at = grid(960, 440, 25)(nth); glow(at.x, at.y, 120, COLOR.ours, alpha * 0.8); ring(at.x, at.y, (t - PICKED - 0.1) / 1, COLOR.ours, 120); }
-  write('all of its memory', 440, 455, 36, { align: 'right', color: 'soft', alpha: during(t, AT.need + 5.6, AT.race) });
-  ['kernel module', 'storage engine', 'worker'].forEach((part, nth) => { const come = during(t, AT.need + 1 + nth * 0.5, AT.need + 5.3), x = 460 + nth * 340; panel(x, 836, 320, 70, come, COLOR.panel, COLOR.ours); write(part, x + 160, 882, 34, { align: 'center', bold: true, color: 'ours', alpha: come }); });
+  write('all of its memory', 440, 455, 36, { align: 'right', color: 'soft', alpha: during(t, AT.need + 0.6, AT.race) });
   write('<ours>what one answer needs</ours>', 1480, 455, 36, { alpha });
 }
 
@@ -135,7 +134,7 @@ theirs.go(-2, nameAt(330, 13.6)).paint(-2, plain(CELL.empty, 0)).go(AT.request, 
 function requestCues() {
   for (const way of ['released', 'learning']) curl[way] = Number(recordings[`request-${way}`].events.map(([, what]) => what).join('').match(/200, ([\d.]+) s/)[1]);
   cue(SENT, 'request'); cue(SENT + curl.learning, 'answer'); cue(SENT + curl.released, 'late');
-  say('request', 0.1, 5, '<good>Real recordings</good> from our server: a web server with 2.5 million items sleeps.');
+  say('request', 0.1, 5, 'And it wakes fast. <good>Recorded</good>: a web server with 2.5 million items sleeps.');
   say('request', 5, 7.5, 'Somebody asks for one item.');
   say('request', 7.5, 11.5, 'Same server. Each is the middle one of 7 wakes.');
   const { slow } = facts;
@@ -197,6 +196,65 @@ function kill(t) {
   write('The terminal is real. The squares are a sketch of what happens meanwhile.', 600, 850, 28, { color: 'soft', alpha });
 }
 
+// 3. Someone who can reach the pool, against a sleeping machine: recorded, on virtax as released and sealed. ---------
+// A search of the whole pool says nothing for over a minute: each such wait is shown in a second, and says how long it
+// was. All else is twice as fast as it was, and says so.
+ours.paint(AT.sealed, plain(CELL.empty, 0), 0.4); theirs.paint(AT.sealed, plain(CELL.empty, 0), 0.4);
+const OPEN = [AT.sealed + 1.0, AT.sealed + 8.4], SHUT = [AT.sealed + 8.4, AT.sealed + 17], seal = {}, QUICKER = 2;
+/** Knots [time in the recording, seconds into its part of the scene]: long waits squeezed into `into` seconds, and
+ * the rest `QUICKER` times as fast. */
+function squeezed(it, into) {
+  const ran = it.marks('ran'), over = it.marks('over'), knots = [[0, 0]], waits = [];
+  let r = 0, f = 0;
+  ran.forEach((from, nth) => {
+    const to = over[nth];
+    if (to - from < 2.5) return;
+    const a = from + 0.3, b = to - 0.2;
+    f += (a - r) / QUICKER; knots.push([a, f]);
+    waits.push({ from: f, to: f + into, seconds: to - from });
+    f += into; knots.push([b, f]); r = b;
+  });
+  const film = (time) => { for (let k = knots.length - 1; k >= 0; k--) if (time >= knots[k][0]) { const [r, f] = knots[k], next = knots[k + 1]; return next ? f + (time - r) * (next[1] - f) / (next[0] - r) : f + (time - r) / QUICKER; } return time / QUICKER; };
+  const back = (at) => { for (let k = knots.length - 1; k >= 0; k--) if (at >= knots[k][1]) { const [r, f] = knots[k], next = knots[k + 1]; return next ? r + (at - f) * (next[0] - r) / (next[1] - f) : r + (at - f) * QUICKER; } return at * QUICKER; };
+  return { film, back, waits, long: film(it.marks('end').at(-1)) };
+}
+function sealedCues() {
+  for (const [way, [from, to]] of [['released', OPEN], ['sealed', SHUT]]) {
+    const it = tape[`sealed-${way}`], text = recordings[`sealed-${way}`].events.map(([, what]) => what).join('');
+    const squeeze = squeezed(it, 0.9), lead = Math.max(0, (to - from - squeeze.long) / 2);
+    seal[way] = { it, from: from + Math.min(lead, 0.3), squeeze, found: Number(text.match(/found (\d+) times/)[1]) };
+    seal[way].at = (time) => seal[way].from + squeeze.film(time);
+  }
+  const open = seal.released, shut = seal.sealed;
+  open.seen = open.at(open.it.marks('over')[0]); open.changed = open.at(open.it.marks('over')[1]); open.woke = open.at(open.it.marks('over')[2]);
+  shut.seen = shut.at(shut.it.marks('over')[0]); shut.flipped = shut.at(shut.it.marks('over')[1]); shut.refused = shut.at(shut.it.marks('over')[2]);
+  cue(open.seen, 'late'); cue(open.woke, 'late'); cue(shut.seen, 'answer'); cue(shut.refused, 'ok', { nth: 3 });
+  say('sealed', 0.2, 4.5, '<good>Recorded</good>: someone who can read storage, while Redis sleeps.');
+  say('sealed', 4.5, 8.6, `virtax: <bad>found ${open.found} times</bad>. Changed, it wakes with their change.`);
+  say('sealed', 8.6, 16.6, `<ours>Himbernate seals it.</ours> Found ${shut.found} times, and one changed bit <good>stops the wake</good>.`);
+  say('sealed', 16.8, 21, `Sealing costs a wake within ${facts.sealCost}, at 200 MB/s.`);
+}
+function sealed(t) {
+  const alpha = during(t, AT.sealed, AT.request + 0.05), open = seal.released, shut = seal.sealed, now = t < SHUT[0] ? open : shut;
+  const rows = [
+    ['<theirs>virtax 0.1.22</theirs>', t < open.seen ? 'searching the pool' : `<bad>found ${open.found} times</bad>`, t < open.woke ? (t > open.changed ? 'changed, checksums mended' : '') : '<bad>woke holding the change</bad>', OPEN[0]],
+    ['<ours>Himbernate, sealed</ours>', t < shut.seen ? 'searching the pool' : `<good>found ${shut.found} times</good>`, t < shut.refused ? (t > shut.flipped ? 'one bit changed, checksums mended' : '') : '<good>wake refused</good>', SHUT[0]],
+  ];
+  rows.forEach(([who, found, woke, from], nth) => {
+    const come = alpha * ease((t - from) / 0.4), y = 150 + nth * 360;
+    panel(40, y, 520, 300, come, null, nth ? COLOR.ours : COLOR.theirs);
+    write(who, 300, y + 70, 40, { align: 'center', bold: true, alpha: come });
+    write(found, 300, y + 160, 36, { align: 'center', bold: true, color: 'soft', alpha: come });
+    write(woke, 300, y + 232, 32, { align: 'center', bold: true, color: 'soft', alpha: come * (woke ? 1 : 0) });
+  });
+  const at = t - now.from, wait = now.squeeze.waits.find((one) => at >= one.from && at < one.to);
+  const speed = wait ? `<ours>${Math.round(wait.seconds)} s of waiting, in a second</ours>` : `${QUICKER} times faster than it was`;
+  recorder(600, 60, 1260, 760, speed, t, alpha);
+  const shown = t < SHUT[0] ? during(t, OPEN[0], SHUT[0], 0.15) : during(t, SHUT[0], AT.request + 0.05, 0.15);
+  now.it.draw(now.squeeze.back(Math.max(0, at)), 630, 160, 26, 40, alpha * shown);
+  write(`A Redis machine of 1 GiB holds a made-up value in memory only, and sleeps. The attacker's tool is test/seal/tamper.py.`, 960, 876, 26, { align: 'center', color: 'soft', alpha });
+}
+
 // 8. What else we did to it: as many squares as times. ----------------------------------------------------------------
 const EACH = 2.95, tryAt = (nth) => AT.tried + 0.5 + nth * EACH, GATHER = tryAt(5), SHAPES = [[20, 38], [8, 84], [3, 176], [3, 200], [16, 46]];
 const spot = (kind, nth) => {
@@ -249,7 +307,6 @@ for (const [squares, strokes, color] of [[theirs, bar('slow', 0), CELL.theirs], 
 ROWS.forEach((one, nth) => cue(rowAt(nth), 'bar', { nth, long: one.slow }));
 say('answers', 0.3, 4.9, 'Seconds from waking the machine to its first right answer.');
 say('answers', 5.1, 10.1, 'Each is the middle of 4 to 44 wakes, on the same server.');
-say('answers', 18.9, 24, 'The script that measured them, and all results, are in the repo.');
 function answers(t) {
   const alpha = during(t, AT.answers + 0.3, AT.credits + 0.05);
   panel(80, ROWS[2].y - 26, 1760, 106, during(t, AT.answers + 10.1, AT.answers + 18.9), null, COLOR.ours);
@@ -327,7 +384,7 @@ function built(t) {
     set(COLOR.ours, alpha * (p < 1 ? 1 : 0.95)); const size = mix(11, 32, p); draw.beginPath(); draw.roundRect(mix(a.x, b.x, p) - size / 2, mix(a.y, b.y, p) - Math.sin(p * Math.PI) * 60 - size / 2, size, size, 4); draw.fill();
   });
   write('checksum right', gate.x, gate.y + 88, 30, { align: 'center', bold: true, color: 'good', alpha: alpha * checked });
-  write('Not a program on top of virtax: <ours>eight patches to virtax itself</ours>', 960, 92, 42, { align: 'center', bold: true, alpha: shown * ease((t - B - 0.6) / 0.4) });
+  write('Not a program on top of virtax: <ours>ten patches to virtax itself</ours>', 960, 92, 42, { align: 'center', bold: true, alpha: shown * ease((t - B - 0.6) / 0.4) });
 }
 
 // 11. What is not ours. -----------------------------------------------------------------------------------------------
@@ -362,16 +419,16 @@ ours.go(AT.end, nameAt(330, 13.6), 0.9, 0.4).paint(AT.end - 0.2, named, 0.35, 0.
 cue(AT.end + 0.7, 'name');
 function end(t) {
   const at = t - AT.end;
-  write('A machine does not need all its memory to answer.', 960, 580, 52, { align: 'center', bold: true, alpha: ease((at - 0.9) / 0.4) });
-  write('Only what it uses first.', 960, 654, 52, { align: 'center', bold: true, color: 'ours', alpha: ease((at - 1.5) / 0.4) });
+  write('Sealed while it sleeps.', 960, 580, 52, { align: 'center', bold: true, alpha: ease((at - 0.9) / 0.4) });
+  write('Awake before its memory is back.', 960, 654, 52, { align: 'center', bold: true, color: 'ours', alpha: ease((at - 1.5) / 0.4) });
   write(facts.repo, 960, 800, 44, { font: 'Mono', align: 'center', alpha: ease((at - 2) / 0.4) });
 }
 
 // All of it. ----------------------------------------------------------------------------------------------------------
-const DRAW = { name, need, race, replay, request, kill, tried, answers, built, credits, end };
+const DRAW = { name, need, race, replay, request, kill, sealed, tried, answers, built, credits, end };
 async function prepare() {
   for (const [name, recording] of Object.entries(recordings)) tape[name] = await Recorded.read(recording);
-  requestCues(); killCues();
+  requestCues(); killCues(); sealedCues();
   // The steps were added scene by scene, but for the kill, whose times come from its recording.
   for (const squares of [ours, theirs]) { squares.places.sort((a, b) => a.at - b.at); squares.paints.sort((a, b) => a.at - b.at); }
   captions.sort((a, b) => a.from - b.from); cues.sort((a, b) => a.time - b.time);

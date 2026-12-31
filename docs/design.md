@@ -71,6 +71,23 @@ On a disk with the speed of a network volume, the waiting moved from the process
 - What a machine used first is read in as few reads as lie close together, at most 16 at once. If it used half of a piece or more, all of the piece is read.
 - A pool in a bucket is still read in whole pieces: each read there takes long, however small it is.
 
+### Step 9: seal what sleeps (patch 10)
+
+A sleeping machine's memory lies in the pool as it was in the machine, guarded by CRC-32C, which anyone who can write the pool can work out again. On our server a value held only in a Redis machine's memory was in the pool 16 times as plain text once it slept, and with it changed there and the checksums mended, virtax 0.1.22 woke the machine holding the change ([results](results.md#sealed-memory-31-december-2026)).
+
+- With `memory_key` in a worker's storage settings, a file of 32 bytes, each save of a layer of memory draws a salt of 16 random bytes, and from the key and the salt a key for that layer (HKDF with SHA-256). Each 16 KiB slice is encrypted with AES-256-GCM as it is read from the module, with its place in the layer as its nonce, and the layer's tag, its length and that place as what the tag also covers. A slice moved to another place or another layer does not open.
+- The slices' 16-byte tags lie where patch 8 keeps its checksums. The index starts with `VXME`, not `VXMM`, and holds which key (8 bytes of a hash of it, never the key), the salt and a tag of its own over the header and the body: how the pages lie and each piece's checksum. A build without seals finds no layer there, so it can never hand a machine what was sealed as if it were its memory.
+- The pieces' CRC-32C stay, of what was sealed: a piece damaged by chance is still caught before anything is opened.
+- A bring checks the key and the index's tag before it tells the module of a single page, so a changed layer is refused before any machine runs on it. Then each slice is opened as it is handed in, those a machine waits for first. A slice that does not open fails the bring, as a wrong checksum does (step 5), and nothing of it reaches the module.
+- A save that was cut off starts again from its first piece, with a new salt: an earlier try's pieces were sealed with another, and no nonce is ever used with two different slices under one key.
+- The machine's processor and device state, kept beside its memory, is sealed the same way as one piece, with a salt of its own; its header starts with `VXSE` instead of `VXSV`. A pin keeps it sealed on the worker's disk too, and opens it as it is read.
+- **Where the key comes from.** Every worker must hold the same key, or a machine that slept on one cannot wake on another. virtax's installer already gives every node the cluster's own key (`kek`, which virtax seals its secrets with). With `seal_memory = N` under `[cluster]`, the installer draws memory keys from it with virtax's own `kek::derive` (HKDF with SHA-256, purpose `himbernate memory key N`) and writes them into each worker's `storage.toml`, a root-only file that already holds bucket keys. No new secret travels, and a pool copied to another cluster does not open there.
+- **Changing the key.** A worker holds a list of keys, newest first: the newest seals, and a layer opens with the key its index names. Raising `seal_memory` adds a key and keeps the old ones, so nothing that slept before is lost; a key file works the same way, one key a line.
+- **No downgrade.** A worker with keys refuses a layer or a state saved open: otherwise whoever writes the pool could put an open index, with checksums anyone can work out, in a sealed one's place. `bring_open_memory` (installer: `seal_memory_brings_open`) lets it bring them, for as long as machines that slept before sealing are still asleep.
+- **No resume across a seal.** A sealed save writes a record that says nothing is done, before it seals a byte and at every flush, so a later try, sealed or not, starts again from the first piece and never takes ciphertext for memory.
+- **The state is bound to what is beside it.** A state is sealed with a key drawn for states alone (purpose `himbernate sealed state 1`), bound to its header: the point, its length, and the name, length, checksum and SHA-256 of the assets kept beside it. The assets are checked against that sum as they are read, after the state has opened.
+- Without a key, layers are saved as before.
+
 ## What could go wrong
 
 | Risk | What we do about it |

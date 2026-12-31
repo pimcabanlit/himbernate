@@ -22,7 +22,7 @@ parts = ("sleep", "running", "answered", "hundred", "whole")
 print("| Program | Way | Wakes | " + " | ".join(parts) + " | 100 answers awake |")
 print("|---|---|---:|" + "---:|" * (len(parts) + 1))
 for program in dict.fromkeys(row["program"] for row in rows):
-    for way in ("released", "early", "learning"):
+    for way in ("released", "early", "learning", "sealed"):
         later = [row for row in rows if row["program"] == program and row["way"] == way and row["wake"] > 1]
         if not later:
             continue

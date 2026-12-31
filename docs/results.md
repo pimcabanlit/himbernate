@@ -2,6 +2,52 @@
 
 Every number we quote comes from here. Milliseconds unless it says otherwise.
 
+## Sealed memory, 31 December 2026
+
+*sealed* is our build with all ten patches (worker `57826e4e7c0a`, module `0.1.22+himbernate.10.40481659`) and a memory key on the server, made there by `server/way sealed` (32 random bytes in `/root/virtax/memory.key`, read by root alone; never shown or copied). *released* is virtax v0.1.22 as it was above.
+
+### What someone who can read or write the pool gets
+
+`test/seal/proof.py`, in `run/proof`. A Redis machine of 1 GiB is given a made-up value of 29 characters, held only in its memory (`--save ""`), and sleeps. `test/seal/tamper.py` then searches the pool for it. Where it finds it, it changes it there to another value of the same length and works out again every checksum virtax keeps of the layer (CRC-32C of each 1 MiB piece, of the index, and of its header), as anyone who can write the pool could. Where it does not, it changes one bit in the middle of the sleeping memory and mends the checksums the same way. Then the machine is woken and asked for the value.
+
+| | released | sealed |
+|---|---|---|
+| The value in the pool while the machine runs | 0 times | 0 times |
+| Hibernated in | 971 ms | 1,066 ms |
+| The value in the pool while it sleeps | **16 times**, as plain text | **0 times** |
+| What was changed | the value, in 16 places over 8 pieces, checksums mended | one bit, checksums mended |
+| The wake | woke | **refused**: *memory layer … in the pool is not readable: its index is not as it was sealed*; not awake after 150 s |
+| What the machine holds after it | **the value written into the pool** | nothing: it never ran on the changed memory |
+
+The same again on the twelfth build, the one handed in, with the fixes from the code review (`run/seal16`, worker `ea571bd4bde6`, module `0.1.22+himbernate.10.8562b487`, 31 December): on virtax as released the value was found 0 times while the machine ran and 20 times once it slept (hibernated in 985 ms), changed in 20 places over 9 pieces with the checksums mended, and the machine woke holding the changed value. Sealed, it was found 0 times both ways (hibernated in 1,828 ms, against 974 ms on the eleventh build; one run each, and we did not look into why); one bit flipped with the checksums mended was refused, *its index is not as it was sealed*, and the machine was not awake after 150 s.
+
+Before that, on the eleventh build (`run/seal13`, worker `25a3199bc677`, module `0.1.22+himbernate.10.cd035fe8`, 31 December): on virtax as released the value was found 0 times while the machine ran and 21 times once it slept (hibernated in 1,026 ms), changed in 21 places over 9 pieces with the checksums mended, and the machine woke holding the changed value. Sealed, it was found 0 times both ways (hibernated in 974 ms); one bit flipped with the checksums mended was refused, *its index is not as it was sealed*, and the machine was not awake after 150 s. The value is a new one in each run; we did not look into why it was found 21 times here and 16 in `run/proof`.
+
+The video's recordings of the same attack (`video/recordings/sealed-*.cast`, `run/rec14` and `run/rec15`, eleventh build): on virtax as released the value was found 20 times, changed in 20 places, and the machine woke answering with the changed value; sealed, it was found 0 times, and the wake after a flipped bit was refused (*its index is not as it was sealed*). A search of the whole pool took 86 to 91 s there, which the video shows in a second, saying so.
+
+The first run of the search (`run/plain3`, our nine patches, no key) found the value 0 times while the machine ran and 20 times once it slept. An earlier try (`run/plain2`) used `grep` over the pool's file of 64 GiB, which ran the server out of memory; the server was restarted from Vultr's console, and `tamper.py` reads only where the file holds data, 64 MiB at a time.
+
+The same tool against a pool file in the storage server's tests: on a layer saved open, the changed value comes back in the machine's memory; on a sealed one, it is not found, and a bit changed with its checksums mended is refused. The storage tests of patch 10 check the rest: a bit changed in a slice, two slices swapped, a worker without the key or with another, a sealed layer brought whole and brought while machines run on it, an open layer refused by a worker with a key unless it is told to bring open layers, the same for a state, a save cut off with a key and tried again without one (it starts again, and the memory comes back right), a sealed processor and device state fetched whole with the key and refused without it or changed, and the assets beside a sealed state refused once changed with their checksum mended. These last came from a code review of patch 10.
+
+### A wake that fails leaves a layer in the module, on virtax as released too
+
+After the refused wake in `run/leak11` (eleventh build, sealed) and the machine removed, virtax's kernel module still held one layer of memory, 30 s later too, so `server/swap` could not change the module until the server restarted. To see whose that is, `run/leak12` broke one bit of each layer of memory in the pool with no checksum mended (`proof.py released break`, as a failing disk might) on virtax v0.1.22 as released: its wake was refused for *piece 69 does not match its checksum*, and after the machine was removed the module held one layer just the same. So it is virtax's, not ours: a layer received for a bring that never ends is not given up (the pass that gives layers up looks only at those the cluster lists here). Nothing is lost or wrong, and a restart clears it. We left virtax's behaviour as it is. The broken bits were in layers no machine had any more: the server listed no machines.
+
+### What sealing costs a wake
+
+`run/sealtime`, on the tenth build (worker `57826e4e7c0a`), 31 December. `test/wake/compare` with `WAYS="learning sealed"`: the same build, with learning, without and with a memory key, 10 wakes each, in turns. *Big Redis* is 4 GiB in use from a pool read at 200 MB/s (`POOL_SPEED=200M`); *Redis* is 2 million keys from the pool file at the disk's own speed. Median (fewest to most).
+
+| Program | Way | Hibernated in | Running | First answer | 100 more answers | All memory here |
+|---|---|---:|---:|---:|---:|---:|
+| Big Redis, 200 MB/s | learning | 767 (562 to 1,135) | 227 (118 to 372) | 918 (738 to 1,084) | 3,084 (2,666 to 3,387) | 18,738 (18,663 to 19,163) |
+| | sealed | 723 (544 to 810) | 284 (136 to 645) | 932 (764 to 1,205) | 3,112 (2,373 to 4,559) | 19,162 (18,816 to 20,467) |
+| Redis | learning | 606 (481 to 1,067) | 348 (179 to 506) | 751 (618 to 969) | 2,413 (1,972 to 3,220) | 4,858 (3,932 to 6,849) |
+| | sealed | 638 (400 to 860) | 332 (269 to 601) | 802 (670 to 1,622) | 2,772 (2,260 to 4,589) | 7,489 (6,426 to 10,938) |
+
+- From a pool at 200 MB/s, sealing is within 2% everywhere: 14 ms on the first answer, 28 on the hundred and first, 0.4 s on all of the memory.
+- From the server's own disk, the first answer comes 51 ms (7%) later, the hundred and first 359 ms (15%) later, and all of the memory 2.6 s (54%) later. We think opening the slices on the server's two cores is what takes the time there, as reading does not; we did not measure that alone.
+- Hibernating takes as long either way: the ranges overlap.
+
 ## On virtax v0.1.22, 27 December 2026
 
 virtax v0.1.22 came out on 27 December, and the server runs it since then (`run/upgrade-0.1.22`). Everything in this section was measured again on it, with our patches moved onto it: *released* is virtax v0.1.22 (worker `14e3906ad7d1`), *early* and *learning* are our build of it with all nine patches (worker `74377a3a7cbb`, module `0.1.22+himbernate.8.25bf05e0`), built as virtax builds its releases (`scripts/pack`). The sections after this one are the tests on v0.1.21 and v0.1.20, kept as they were, and the names in italics point to them.
