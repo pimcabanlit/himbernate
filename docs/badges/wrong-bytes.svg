@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="204" height="22" role="img" aria-label="wrong bytes: none, in every test">
+<title>wrong bytes: none, in every test</title>
+<clipPath id="r"><rect width="204" height="22" rx="4"/></clipPath>
+<g clip-path="url(#r)"><rect width="84" height="22" fill="#4a4a55"/><rect x="84" width="120" height="22" fill="#4d9a5b"/></g>
+<g fill="#fff" font-family="Verdana,DejaVu Sans,sans-serif" font-size="11" text-anchor="middle">
+<text x="42.0" y="15">wrong bytes</text><text x="144.0" y="15">none, in every test</text></g>
+</svg>

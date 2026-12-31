@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""Draws the badges at the top of README into docs/badges/, as SVG files kept in the repo, so README calls no outside
+service. Every number on them is from docs/results.md:
+- first answer: README's table, 2.7 times (Node) to 31 times (the bigger Redis at 100 MB/s), "On virtax v0.1.22".
+- sealing costs: "What sealing costs a wake", within 2% from a pool at 200 MB/s.
+- attack: "What someone who can read or write the pool gets", run/seal16: found 20 times, and 0 times sealed.
+- wrong bytes: "Safety", no byte was wrong in any test.
+"""
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+BADGES = [
+    ("virtax", "v0.1.22 + 10 patches", "#3b6fb6"),
+    ("memory", "sealed, AES-256-GCM", "#b7791f"),
+    ("first answer", "2.7 to 31 times as soon", "#b7791f"),
+    ("sealing costs", "within 2% at 200 MB/s", "#4d9a5b"),
+    ("attack on the pool", "found 20 times, sealed 0", "#4d9a5b"),
+    ("wrong bytes", "none, in every test", "#4d9a5b"),
+    ("virtax holiday hackathon", "2026", "#3b3b4f"),
+]
+
+
+def wide(text):
+    """About how wide Verdana 11 px draws `text`."""
+    return sum(3.6 if c in " .,:;|il" else 9.2 if c in "mwMW%" else 7.8 if c.isupper() else 7.0 if c.isdigit() else 6.3 for c in text) + 14
+
+
+def badge(label, value, color):
+    a, b = round(wide(label)), round(wide(value))
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="{a + b}" height="22" role="img" aria-label="{escape(label)}: {escape(value)}">
+<title>{escape(label)}: {escape(value)}</title>
+<clipPath id="r"><rect width="{a + b}" height="22" rx="4"/></clipPath>
+<g clip-path="url(#r)"><rect width="{a}" height="22" fill="#4a4a55"/><rect x="{a}" width="{b}" height="22" fill="{color}"/></g>
+<g fill="#fff" font-family="Verdana,DejaVu Sans,sans-serif" font-size="11" text-anchor="middle">
+<text x="{a / 2}" y="15">{escape(label)}</text><text x="{a + b / 2}" y="15">{escape(value)}</text></g>
+</svg>
+"""
+
+
+out = Path(__file__).resolve().parent.parent / "docs" / "badges"
+out.mkdir(exist_ok=True)
+for label, value, color in BADGES:
+    (out / f"{label.replace(' ', '-')}.svg").write_text(badge(label, value, color))
+    print(f"![{label}: {value}](docs/badges/{label.replace(' ', '-')}.svg)")

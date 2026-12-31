@@ -2,6 +2,10 @@
 
 **Big virtax machines that sleep sealed, so no one who can reach their storage can read or change their memory, and that answer within a second or so of being woken, not after all their memory is loaded.**
 
+**[Sealed while it sleeps](#sealed-while-it-sleeps)** · **[Wake times](#awake-before-its-memory-is-back)** · **[Why it is hard](#why-it-is-hard)** · **[How it is built](#how-it-is-built)** · **[How to run it](#how-to-run-it)** · [What is new](#what-is-new-and-what-is-not-ours) · [Results](docs/results.md) · [Design](docs/design.md) · [Patches](patches/)
+
+![virtax: v0.1.22 + 10 patches](docs/badges/virtax.svg) ![memory: sealed, AES-256-GCM](docs/badges/memory.svg) ![first answer: 2.7 to 31 times as soon](docs/badges/first-answer.svg) ![sealing costs: within 2% at 200 MB/s](docs/badges/sealing-costs.svg) ![attack on the pool: found 20 times, sealed 0](docs/badges/attack-on-the-pool.svg) ![wrong bytes: none, in every test](docs/badges/wrong-bytes.svg) ![virtax holiday hackathon: 2026](docs/badges/virtax-holiday-hackathon.svg)
+
 *Himbing* (Tagalog for deep sleep) + *hibernate*. Team demidemi's entry for the [virtax holiday hackathon](https://virtax.dev/hackathon/), 21 December 2026 to 2 January 2027.
 
 ## Sealed while it sleeps
@@ -38,6 +42,17 @@ The ciphers are standard on purpose: AES-256-GCM and HKDF, as virtax already use
 | A web request that wakes a Node machine, also at 200 MB a second | 6,252 ms | **954 ms** | 6.6 times, [but 1 of 44 took 6 s, and 1 of 30 took 10 s after a longer idle time](#not-solved) |
 
 Medians of 4 to 44 wakes, with 2.3 to 3.1 GiB in use (Node 1.0 to 1.1; the bigger Redis says 3.2 GiB), on a server with 2 CPUs, all measured on 27 December 2026. [How this was measured, and what is not better](docs/results.md).
+
+## Why it is hard
+
+Firecracker, QEMU and Cloud Hypervisor run a machine before its memory is back with Linux's `userfaultfd`. That cannot work in virtax: its kernel module backs a machine's memory itself, so a machine's page faults never reach `userfaultfd`. So the waiting had to go into virtax's own module (Zig and C), and every part around it had to change with it.
+
+- **A running machine cannot go back.** Once it runs on memory that is still arriving, a broken pool or a killed storage server can't send it back to the start. A page it lacks is waited for, brought again, or ends the machine loudly with the reason. It is never handed over as zeros.
+- **Machines share memory.** virtax keeps a machine's memory in layers that its copies share. A layer still arriving has to serve the machine and every copy made from it, and survive the machine being put back to sleep or copied halfway.
+- **Nothing may wait under a lock.** A processor held in the kernel waits for storage, and storage must never need what that processor holds. Otherwise the machine and the server's other machines stop.
+- **One page must not cost a megabyte.** virtax checks memory in pieces of 1 MiB. We added a checksum for each 16 KiB so that one missing page costs one small read, and kept the layout readable by virtax as released.
+- **Two processors, shared.** The rest of the memory loads while the machine runs, on the same small server, and gives way when the machine wants a processor.
+- **Sealing must not undo all that.** AES-GCM over a whole layer would make an early wake wait for all of it. We seal and check each 16 KiB, so a machine woken early checks only what it waits for. The index is checked before the module hears of a single page. A copy saved without the seal is refused, and a cut-off save is never continued without its key. The keys come from the cluster key every node already holds, and can be changed while machines sleep.
 
 ## What it does
 
