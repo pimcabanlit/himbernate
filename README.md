@@ -6,8 +6,6 @@
 
 ![virtax: v0.1.22 + 10 patches](docs/badges/virtax.svg) ![memory: sealed, AES-256-GCM](docs/badges/memory.svg) ![first answer: 2.7 to 31 times as soon](docs/badges/first-answer.svg) ![sealing costs: within 2% at 200 MB/s](docs/badges/sealing-costs.svg) ![attack on the pool: found 20 times, sealed 0](docs/badges/attack-on-the-pool.svg) ![wrong bytes: none, in every test](docs/badges/wrong-bytes.svg) ![virtax holiday hackathon: 2026](docs/badges/virtax-holiday-hackathon.svg)
 
-*Himbing* (Tagalog for deep sleep) + *hibernate*. Team demidemi's entry for the [virtax holiday hackathon](https://virtax.dev/hackathon/), 21 December 2026 to 2 January 2027.
-
 ## Sealed while it sleeps
 
 A sleeping virtax machine leaves all of its memory in the pool (a file, a volume or a bucket) exactly as it was: its keys, its sessions, its data. All that guards it there is a CRC-32C checksum, and anyone can work that out again. We tried both attacks on our server (`test/seal/proof.py`, on 31 December):
