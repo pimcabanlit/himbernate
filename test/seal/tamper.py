@@ -7,7 +7,7 @@
     tamper.py POOL flip LAYER         changes one bit in the middle of LAYER's data, and mends its checksums
     tamper.py POOL flip-sealed        the same, in every sealed layer
 
-What virtax checks of memory in the pool is CRC-32C, which anyone can work out again. A sealed layer (VXMS)
+What virtax checks of memory in the pool is CRC-32C, which anyone can work out again. A sealed layer (VXME)
 holds no TEXT to find, and a tag for each 16 KiB that only the key makes.
 """
 import os
@@ -142,7 +142,7 @@ def memory_layers(fd, segments):
             layer = Layer(fd, name, segments)
         except (KeyError, StopIteration, struct.error):
             continue
-        if layer.magic in (b"VXMM", b"VXMS"):
+        if layer.magic in (b"VXMM", b"VXME"):
             layers[name] = layer
     return layers
 
@@ -154,7 +154,7 @@ def main():
     segments, found = scan(fd, wanted)
     layers = memory_layers(fd, segments)
     for name, layer in sorted(layers.items()):
-        print(f"layer {name}: {'sealed' if layer.magic == b'VXMS' else 'open'}, {layer.data_bytes >> 20} MiB")
+        print(f"layer {name}: {'sealed' if layer.magic == b'VXME' else 'open'}, {layer.data_bytes >> 20} MiB")
     if what == "find":
         for at in found:
             owner = next((name for name, layer in layers.items() if layer.stream_of(at) is not None), None)
@@ -175,7 +175,7 @@ def main():
             print(f"changed {name} in {len({a // PIECE for a in at})} pieces, and mended its checksums")
         print(f"changed {sum(1 for _ in found)} places")
     elif what in ("flip", "flip-sealed"):
-        names = rest[:1] if what == "flip" else [name for name, layer in layers.items() if layer.magic == b"VXMS"]
+        names = rest[:1] if what == "flip" else [name for name, layer in layers.items() if layer.magic == b"VXME"]
         for name in names:
             layer = layers[name]
             stream = layer.data_at + layer.data_bytes // 2

@@ -1,6 +1,6 @@
 # Himbernate
 
-**Big virtax machines that sleep when idle and answer within a second or so of being asked, not after all their memory is loaded.**
+**Big virtax machines that sleep sealed, so no one who can reach their storage can read or change their memory, and that answer within a second or so of being woken, not after all their memory is loaded.**
 
 *Himbing* (Tagalog for deep sleep) + *hibernate*. Team demidemi's entry for the [virtax holiday hackathon](https://virtax.dev/hackathon/), 21 December 2026 to 2 January 2027.
 
@@ -17,6 +17,26 @@
 
 Medians of 4 to 44 wakes, with 2.3 to 3.1 GiB in use (Node 1.0 to 1.1; the bigger Redis says 3.2 GiB), on a server with 2 CPUs, all measured on 27 December 2026. [How this was measured, and what is not better](docs/results.md).
 
+## Sealed while it sleeps
+
+A sleeping virtax machine leaves all of its memory in the pool (a file, a volume or a bucket) exactly as it was: its keys, its sessions, its data. All that guards it there is a CRC-32C checksum, and anyone can work that out again. We tried both attacks on our server (`test/seal/proof.py`, on 31 December):
+
+| A Redis machine holding a made-up value only in memory, asleep | virtax 0.1.22 | Himbernate, sealed |
+|---|---|---|
+| Search the storage for the value | **found 16 times**, as plain text | found 0 times |
+| Change it there, and fix virtax's checksums as anyone could | **the machine wakes holding the changed value** | the wake is refused: *its index is not as it was sealed* |
+
+With a memory key, Himbernate seals each 16 KiB of a sleeping machine's memory with AES-256-GCM, under a key used for that sleep alone. Each 16 KiB carries a tag that only the key can make. It is checked as it comes back, the parts the machine is waiting for first, so a machine that wakes early still never sees a byte it didn't have. A guest can encrypt its own disks, but only the host can protect its memory while it sleeps. Sealing costs a wake little: from a pool read at 200 MB/s, a big Redis answers first in 932 ms sealed and 918 ms open. From the server's own disk, Redis answers 51 ms later sealed, and the last of its memory arrives 2.6 s later. [How this was measured](docs/results.md#sealed-memory-31-december-2026).
+
+The ciphers are standard on purpose: AES-256-GCM and HKDF, as virtax already uses for its own secrets. What is new is fitting them into a wake that starts before the memory is there:
+
+- **Checked before anything runs.** The layer's index carries a tag of its own, and it is checked before the kernel module hears of a single page. A changed layer is refused before a machine runs on it, not halfway through.
+- **Opened in the order it is needed.** Each 16 KiB has its own tag, matching the 16 KiB reads that wake a machine early. A page the machine waits for is opened alone, not the 1 MiB around it.
+- **Nothing can be moved or replayed.** Each 16 KiB is bound to its place, its layer and the layer's length. A save that was cut off starts again with a new salt, so a nonce is never used twice under one key.
+- **The key is already there.** `seal_memory = 1` draws one key for every worker from the cluster key virtax's installer already gives each node. No new secret is handed out, and raising the number changes the key without losing anything that slept before.
+- **The processor and device state is sealed too.**
+- **No silent mix-ups.** virtax as released finds no layer in a sealed index, and says so. It never reads sealed bytes as memory.
+
 ## What it does
 
 A virtax machine that sleeps (hibernates) frees its server. But waking it on a worker without its memory "takes as long as bringing the memory there from the pool", in the words of [virtax's documentation](https://docs.virtax.dev/build/hibernate.md): all of it, though a Redis with 2.2 GiB of data touches about 4 MiB to answer one question. The more a machine holds and the slower the storage, the longer it is away.
@@ -27,7 +47,8 @@ Himbernate changes virtax itself, so that:
 2. **It learns.** The module notes what a machine touches first after a wake. That is kept with the sleeping machine, and the next wake loads it first. A copy of the machine starts with what its parent learned.
 3. **It reads only what is needed.** Each 16 KiB of a sleeping machine's memory has a checksum of its own, so a page the machine waits for no longer costs reading the whole 1 MiB around it. virtax as released can still read what we save, and we read what it saved: a machine that slept on one woke on the other, six times, with every byte right.
 4. **It stays out of the way.** The rest of the memory loads behind the running machine, and steps back whenever the machine wants a processor.
-5. **It never hands over a wrong byte.** Each checksum is checked before the machine can see it. Kill the storage server or the worker halfway, put the machine back to sleep halfway, or copy it halfway: it goes on, with the right memory. If a page can never come, the machine fails loudly, and its sleeping copy stays as it was.
+5. **It sleeps sealed** (with a memory key). Whoever reads the pool reads nothing of a machine's memory, and whoever changes it gets a machine that refuses to wake, never one that wakes with the change. A worker without the key refuses the machine too. Without a key, memory is kept as virtax keeps it.
+6. **It never hands over a wrong byte.** Each checksum is checked before the machine can see it. Kill the storage server or the worker halfway, put the machine back to sleep halfway, or copy it halfway: it goes on, with the right memory. If a page can never come, the machine fails loudly, and its sleeping copy stays as it was.
 
 ```mermaid
 sequenceDiagram
@@ -50,7 +71,7 @@ sequenceDiagram
 
 ## How it is built
 
-Nine patches on virtax v0.1.22, in [`patches/`](patches/): about 9,600 new lines, nearly half of them tests.
+Ten patches on virtax v0.1.22, in [`patches/`](patches/): about 11,000 new lines, nearly half of them tests.
 
 | Patch | Where in virtax |
 |---|---|
@@ -63,6 +84,7 @@ Nine patches on virtax v0.1.22, in [`patches/`](patches/): about 9,600 new lines
 | [7. Read what a machine waits for once, and little ahead of it on a slow pool](patches/0007-Read-what-a-machine-waits-for-once-and-little-ahead-.patch) | Storage engine |
 | [8. Read of a piece of memory what a machine needs, not all of it](patches/0008-Read-of-a-piece-of-memory-what-a-machine-needs-not-a.patch) | Storage engine |
 | [9. Check machines on arriving layers against a plain copy, on random schedules](patches/0009-Check-machines-on-arriving-layers-against-a-plain-co.patch) | Kernel module's tests (Rust), only a test |
+| [10. Seal memory in the pool: whoever reads it reads nothing, whoever writes it changes nothing](patches/0010-Seal-memory-in-the-pool-whoever-reads-it-reads-nothi.patch) | Storage engine, and virtax's installer (`memory_key`) |
 
 What we did to break it, on a real server: 100 sleeps and wakes in a row, a program writing all the while; 9 copies made halfway; the worker killed halfway 12 times, and the storage server 27 times; 15 wakes with the server nearly full. No byte was wrong. **virtax's own soak of sleeping and waking passes** on our build with a slowed disk: 168 random steps, 65 of them starting a machine before its memory was there. virtax's own tests for its module (118 of them, on the server), storage and worker pass too. And patch 9 is a tester of our own that runs the module on random schedules and checks every byte against a plain copy: 28,800 schedules on ours, which also caught a mistake of ours before any other test did, and 43,200 on virtax as released. [All of it](docs/results.md).
 
@@ -88,7 +110,7 @@ server/swap ours /root/himbernate-build
 python3 test/wake/programs.py himbernate 5 redis
 ```
 
-`server/swap release` puts virtax's own release back, and the same `programs.py` measures that. `[own] start_early = false` in `/etc/virtax/worker.toml` turns Himbernate off, `[own] learn = false` only the learning.
+`server/way sealed /root/himbernate-build` turns sealing on: it makes a key of 32 random bytes in `/root/virtax/memory.key` the first time, and names it as `memory_key` in `/etc/virtax/storage.toml` A cluster set up with virtax's installer needs no key file: `seal_memory = 1` under `[cluster]` gives every worker the same key, drawn from the cluster's own key that every node already holds, so no new secret is handed out, and another cluster's pool does not open. Raising it to 2 changes the key: what sleeps from then on is sealed with the new one, and what slept before still wakes. A key file can hold several keys the same way, one a line, newest first. `python3 test/seal/proof.py sealed` then plays the attacker, and `test/seal/tamper.py` is the attacker's tool. `server/swap release` puts virtax's own release back, and the same `programs.py` measures that. `[own] start_early = false` in `/etc/virtax/worker.toml` turns Himbernate off, `[own] learn = false` only the learning.
 
 | To | Run |
 |---|---|
@@ -104,6 +126,8 @@ A program that wants all of its memory at once gets little from an early start. 
 
 Our random tester found that virtax 0.1.22 itself, without our patches, now and then loses a write: once in 43,200 schedules. On ours it happened twice in 28,800. It needs what the schedules before it left behind, or a timing, and we have not found its cause. [The details](docs/results.md#random-schedules-against-a-plain-copy).
 
+Sealing covers a sleeping machine's memory and its processor and device state, not its disks, which the guest can encrypt itself. There is one key for the whole cluster, not one per tenant, so it protects against whoever reaches the pool, not against the cluster's own operator. A wake refused for a changed layer is asked again every 0.2 s until the wake's time runs out, as virtax does with any layer it cannot read; the machine never runs.
+
 Not tried: moving a machine to another server while its memory is still arriving (we have one server; a move waits for all of it first), a pool in a bucket, and virtax's `put_away`, which is off unless set.
 
 ## What is new, and what is not ours
@@ -114,6 +138,7 @@ Everything in this repo was made during the hackathon, by Pim and Claude.
 - **Running a machine before its memory has arrived** is not our idea: Firecracker, QEMU and Cloud Hypervisor do it, with Linux's `userfaultfd`.
 - **Recording what a woken machine touches, and loading that first,** is known from research on Firecracker: [REAP](https://arxiv.org/abs/2101.09355) (2021) and [FaaSnap](https://www.sysnet.ucsd.edu/~voelker/pubs/faasnap-eurosys22.pdf) (2022). We used the ideas, not their code.
 - **The video's narrator** is a computer's voice, from the open model [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) by hexgrad (Apache-2.0).
+- **Encrypting what a sleeping machine leaves behind** is not new elsewhere: AWS Lambda SnapStart encrypts its snapshots, and AMD SEV and Intel TDX keep memory encrypted even while the machine runs. The cipher is AES-256-GCM from RustCrypto, which virtax already uses to seal its own secrets, with HKDF and SHA-256. What we built is sealing inside virtax's pool, in pieces small enough that a machine woken early checks only what it waits for.
 - **What we built is both, inside virtax,** where machines share layers of memory with their copies: the waiting is in virtax's kernel module instead of `userfaultfd`, what was learned goes with the sleeping machine and to its copies, and loading gives way to the machine it is for.
 
 ## Licence
