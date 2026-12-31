@@ -165,7 +165,7 @@ def sealed():
         forget_files()
         run("vx machine wake $M --wait && vx machine exec $M -- redis-cli GET session:42", env)
     else:
-        run("$T flip-sealed | cut -c1-60", env)
+        run("$T flip-sealed | tail -1 | cut -c1-60", env)
         time.sleep(0.5)
         forget_files()
         mark("wake")

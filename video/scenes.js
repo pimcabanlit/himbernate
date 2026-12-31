@@ -198,19 +198,36 @@ function kill(t) {
 }
 
 // 7b. Someone who can reach the pool, against a sleeping machine: recorded, on virtax as released and sealed. --------
-// Each recording is shown in its own part of the scene, sped up to fit if it has to be, and says so.
+// A search of the whole pool says nothing for over a minute: each such wait is shown in a second, and says how long it
+// was. All else is at the speed it had.
 const OPEN = [AT.sealed + 0.2, AT.sealed + 8.6], SHUT = [AT.sealed + 8.6, AT.sealed + 14.9], seal = {};
+/** Knots [time in the recording, seconds into its part of the scene]: long waits squeezed into `into` seconds. */
+function squeezed(it, into) {
+  const ran = it.marks('ran'), over = it.marks('over'), knots = [[0, 0]], waits = [];
+  let lost = 0;
+  ran.forEach((from, nth) => {
+    const to = over[nth];
+    if (to - from < 2.5) return;
+    const a = from + 0.3, b = to - 0.2;
+    const at = a - lost;
+    knots.push([a, at]); knots.push([b, at + into]); lost += b - a - into;
+    waits.push({ from: at, to: at + into, seconds: to - from });
+  });
+  const film = (time) => { for (let k = knots.length - 1; k >= 0; k--) if (time >= knots[k][0]) { const [r, f] = knots[k], next = knots[k + 1]; return next ? f + (time - r) * (next[1] - f) / (next[0] - r) : f + (time - r); } return time; };
+  const back = (at) => { for (let k = knots.length - 1; k >= 0; k--) if (at >= knots[k][1]) { const [r, f] = knots[k], next = knots[k + 1]; return next ? r + (at - f) * (next[0] - r) / (next[1] - f) : r + (at - f); } return at; };
+  return { film, back, waits, long: film(it.marks('end').at(-1)) };
+}
 function sealedCues() {
   for (const [way, [from, to]] of [['released', OPEN], ['sealed', SHUT]]) {
-    const it = tape[`sealed-${way}`], long = it.marks('end').at(-1), text = recordings[`sealed-${way}`].events.map(([, what]) => what).join('');
-    seal[way] = { it, from, faster: Math.max(1, long / (to - from - 0.6)), found: Number(text.match(/found (\d+) times/)[1]) };
-    seal[way].at = (time) => from + time / seal[way].faster;
+    const it = tape[`sealed-${way}`], text = recordings[`sealed-${way}`].events.map(([, what]) => what).join('');
+    const squeeze = squeezed(it, 0.9), lead = Math.max(0, (to - from - squeeze.long) / 2);
+    seal[way] = { it, from: from + Math.min(lead, 0.3), squeeze, found: Number(text.match(/found (\d+) times/)[1]) };
+    seal[way].at = (time) => seal[way].from + squeeze.film(time);
   }
   const open = seal.released, shut = seal.sealed;
-  open.changed = open.at(open.it.marks('ran')[1]); open.woke = open.at(open.it.marks('over').at(-1));
-  shut.flipped = shut.at(shut.it.marks('ran')[1]); shut.refused = shut.at(shut.it.marks('over').at(-1));
-  open.seen = open.at(open.it.marks('over')[0]); shut.seen = shut.at(shut.it.marks('over')[0]);
-  cue(open.seen, 'bar', { nth: 0, long: 4 }); cue(open.woke, 'late'); cue(shut.seen, 'answer'); cue(shut.refused, 'ok', { nth: 3 });
+  open.seen = open.at(open.it.marks('over')[0]); open.changed = open.at(open.it.marks('over')[1]); open.woke = open.at(open.it.marks('over')[2]);
+  shut.seen = shut.at(shut.it.marks('over')[0]); shut.flipped = shut.at(shut.it.marks('over')[1]); shut.refused = shut.at(shut.it.marks('over')[2]);
+  cue(open.seen, 'late'); cue(open.woke, 'late'); cue(shut.seen, 'answer'); cue(shut.refused, 'ok', { nth: 3 });
   say('sealed', 0.2, 4.1, '<good>Recorded</good>: someone who can read the storage, while Redis sleeps.');
   say('sealed', 4.1, 8.7, `On virtax, they <bad>find its data ${open.found} times</bad>, change it, and it wakes holding their change.`);
   say('sealed', 8.7, 15, `<ours>Himbernate seals it.</ours> Found ${shut.found} times, and one changed bit <good>stops the wake</good>.`);
@@ -228,10 +245,12 @@ function sealed(t) {
     write(found, 300, y + 160, 36, { align: 'center', bold: true, color: 'soft', alpha: come });
     write(woke, 300, y + 232, 32, { align: 'center', bold: true, color: 'soft', alpha: come * (woke ? 1 : 0) });
   });
-  const speed = now.faster > 1.05 ? `${now.faster.toFixed(1)} times faster than it was` : 'real speed';
-  recorder(600, 60, 1260, 760, now === shut ? `<ours>sealed</ours> · ${speed}` : `<theirs>as released</theirs> · ${speed}`, t, alpha);
-  now.it.draw((t - now.from) * now.faster, 630, 160, 26, 40, alpha * (t < SHUT[0] ? during(t, OPEN[0], SHUT[0], 0.15) : during(t, SHUT[0], AT.need + 0.05, 0.15)));
-  write('A Redis machine of 1 GiB holds a made-up value in memory only, and sleeps. The attacker uses test/seal/tamper.py.', 960, 876, 26, { align: 'center', color: 'soft', alpha });
+  const at = t - now.from, wait = now.squeeze.waits.find((one) => at >= one.from && at < one.to);
+  const speed = wait ? `<ours>${Math.round(wait.seconds)} s of waiting, in a second</ours>` : 'real speed';
+  recorder(600, 60, 1260, 760, speed, t, alpha);
+  const shown = t < SHUT[0] ? during(t, OPEN[0], SHUT[0], 0.15) : during(t, SHUT[0], AT.need + 0.05, 0.15);
+  now.it.draw(now.squeeze.back(Math.max(0, at)), 630, 160, 26, 40, alpha * shown);
+  write(`A Redis machine of 1 GiB holds a made-up value in memory only, and sleeps. The attacker's tool is test/seal/tamper.py.`, 960, 876, 26, { align: 'center', color: 'soft', alpha });
 }
 
 // 8. What else we did to it: as many squares as times. ----------------------------------------------------------------
