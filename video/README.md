@@ -7,7 +7,7 @@ Drawn from code and from recordings of our server. Nobody else's music, pictures
 | `record.py` | Records a terminal on the server: what it showed, and when |
 | `keep` | Puts the recordings from a job's log in `recordings/all.js`, and each in a `.cast` file of its own |
 | `recordings/*.cast` | The recordings as they are, unedited: `asciinema play video/recordings/request-learning.cast` |
-| `record.py sealed WAY` | The attack on a sleeping machine (`sealed-released`, `sealed-sealed`): a wait of more than 2.5 s, a search of the whole pool, is shown in under a second, and the window says how long it was |
+| `record.py sealed WAY` | The attack on a sleeping machine (`sealed-released`, `sealed-sealed`): a wait of more than 2.5 s, a search of the whole pool, is shown in under a second, and the window says how long it was; the rest plays twice as fast, and the window says so |
 | `facts.js` | Every number shown, with its place in `docs/results.md` |
 | `tools.js`, `scenes.js`, `page.html` | Draw the picture of any second. Open `page.html#play` to see it run, without sound |
 | `render` | Makes the mp4: 1920x1080, 60 pictures a second, BT.709 |

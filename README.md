@@ -4,19 +4,6 @@
 
 *Himbing* (Tagalog for deep sleep) + *hibernate*. Team demidemi's entry for the [virtax holiday hackathon](https://virtax.dev/hackathon/), 21 December 2026 to 2 January 2027.
 
-| First right answer after a wake | virtax 0.1.22 | Himbernate | |
-|---|---:|---:|---:|
-| Redis, 2 million keys | 3,270 ms | **543 ms** | 6.0 times as soon |
-| PostgreSQL, 10 million rows | 5,075 ms | **1,171 ms** | 4.3 times |
-| Node, 2.5 million objects | 1,665 ms | **622 ms** | 2.7 times |
-| **On a slower disk,** 200 MB a second: Redis | 12,872 ms | **785 ms** | 16 times |
-| PostgreSQL | 17,370 ms | **2,678 ms** | 6.5 times |
-| **A bigger Redis,** 3 million keys, at 200 MB a second | 19,040 ms | **761 ms** | 25 times |
-| The same at 100 MB a second | 37,514 ms | **1,220 ms** | 31 times |
-| A web request that wakes a Node machine, also at 200 MB a second | 6,252 ms | **954 ms** | 6.6 times, [but 1 of 44 took 6 s, and 1 of 30 took 10 s after a longer idle time](#not-solved) |
-
-Medians of 4 to 44 wakes, with 2.3 to 3.1 GiB in use (Node 1.0 to 1.1; the bigger Redis says 3.2 GiB), on a server with 2 CPUs, all measured on 27 December 2026. [How this was measured, and what is not better](docs/results.md).
-
 ## Sealed while it sleeps
 
 A sleeping virtax machine leaves all of its memory in the pool (a file, a volume or a bucket) exactly as it was: its keys, its sessions, its data. All that guards it there is a CRC-32C checksum, and anyone can work that out again. We tried both attacks on our server (`test/seal/proof.py`, on 31 December):
@@ -36,6 +23,21 @@ The ciphers are standard on purpose: AES-256-GCM and HKDF, as virtax already use
 - **The key is already there.** `seal_memory = 1` draws one key for every worker from the cluster key virtax's installer already gives each node. No new secret is handed out, and raising the number changes the key without losing anything that slept before.
 - **No way around it.** A worker with a key brings only what was sealed, so no one can put an unsealed copy in a sealed one's place. A save that was cut off is never continued without its key. The processor and device state is sealed too, bound to the files kept beside it.
 - **No silent mix-ups.** virtax as released finds no layer in a sealed index, and says so. It never reads sealed bytes as memory.
+
+## Awake before its memory is back
+
+| First right answer after a wake | virtax 0.1.22 | Himbernate | |
+|---|---:|---:|---:|
+| Redis, 2 million keys | 3,270 ms | **543 ms** | 6.0 times as soon |
+| PostgreSQL, 10 million rows | 5,075 ms | **1,171 ms** | 4.3 times |
+| Node, 2.5 million objects | 1,665 ms | **622 ms** | 2.7 times |
+| **On a slower disk,** 200 MB a second: Redis | 12,872 ms | **785 ms** | 16 times |
+| PostgreSQL | 17,370 ms | **2,678 ms** | 6.5 times |
+| **A bigger Redis,** 3 million keys, at 200 MB a second | 19,040 ms | **761 ms** | 25 times |
+| The same at 100 MB a second | 37,514 ms | **1,220 ms** | 31 times |
+| A web request that wakes a Node machine, also at 200 MB a second | 6,252 ms | **954 ms** | 6.6 times, [but 1 of 44 took 6 s, and 1 of 30 took 10 s after a longer idle time](#not-solved) |
+
+Medians of 4 to 44 wakes, with 2.3 to 3.1 GiB in use (Node 1.0 to 1.1; the bigger Redis says 3.2 GiB), on a server with 2 CPUs, all measured on 27 December 2026. [How this was measured, and what is not better](docs/results.md).
 
 ## What it does
 
