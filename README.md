@@ -8,7 +8,7 @@ When a machine wakes, it does not have to wait for gigabytes of memory to return
 
 The result: machines answer within about a second of waking, without giving up memory integrity or exposing their sleeping state to anyone who can access the storage pool.
 
-**Demo video:** VIDEO_LINK · **virtax with our ten patches on it:** [pimcabanlit/virtax](https://github.com/pimcabanlit/virtax), branch `himbernate` ([the ten commits](https://github.com/pimcabanlit/virtax/commits/himbernate))
+**Demo video (3 minutes):** [youtu.be/40X4ttU1DzQ](https://youtu.be/40X4ttU1DzQ) · **virtax with our ten patches on it:** [pimcabanlit/virtax](https://github.com/pimcabanlit/virtax), branch `himbernate` ([the ten commits](https://github.com/pimcabanlit/virtax/commits/himbernate))
 
 **[Sealed while it sleeps](#sealed-while-it-sleeps)** · **[Wake performance](#awake-before-its-memory-is-back)** · **[Why it is hard](#why-it-is-hard)** · **[How it works](#what-it-does)** · **[Implementation](#how-it-is-built)** · **[How to run it](#how-to-run-it)** · [What is new](#what-is-new-and-what-is-not-ours) · [Results](docs/results.md) · [Design](docs/design.md) · [Patches](patches/)
 
