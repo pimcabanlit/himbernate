@@ -200,6 +200,7 @@ function kill(t) {
 // 7b. Someone who can reach the pool, against a sleeping machine: recorded, on virtax as released and sealed. --------
 // A search of the whole pool says nothing for over a minute: each such wait is shown in a second, and says how long it
 // was. All else is at the speed it had.
+ours.paint(AT.sealed, plain(CELL.empty, 0), 0.4); theirs.paint(AT.sealed, plain(CELL.empty, 0), 0.4);
 const OPEN = [AT.sealed + 0.2, AT.sealed + 8.6], SHUT = [AT.sealed + 8.6, AT.sealed + 14.9], seal = {};
 /** Knots [time in the recording, seconds into its part of the scene]: long waits squeezed into `into` seconds. */
 function squeezed(it, into) {
@@ -228,8 +229,8 @@ function sealedCues() {
   open.seen = open.at(open.it.marks('over')[0]); open.changed = open.at(open.it.marks('over')[1]); open.woke = open.at(open.it.marks('over')[2]);
   shut.seen = shut.at(shut.it.marks('over')[0]); shut.flipped = shut.at(shut.it.marks('over')[1]); shut.refused = shut.at(shut.it.marks('over')[2]);
   cue(open.seen, 'late'); cue(open.woke, 'late'); cue(shut.seen, 'answer'); cue(shut.refused, 'ok', { nth: 3 });
-  say('sealed', 0.2, 4.1, '<good>Recorded</good>: someone who can read the storage, while Redis sleeps.');
-  say('sealed', 4.1, 8.7, `On virtax, they <bad>find its data ${open.found} times</bad>, change it, and it wakes holding their change.`);
+  say('sealed', 0.2, 4.1, '<good>Recorded</good>: someone who can read storage, while Redis sleeps.');
+  say('sealed', 4.1, 8.7, `virtax: <bad>found ${open.found} times</bad>. Changed, it wakes with their change.`);
   say('sealed', 8.7, 15, `<ours>Himbernate seals it.</ours> Found ${shut.found} times, and one changed bit <good>stops the wake</good>.`);
 }
 function sealed(t) {
